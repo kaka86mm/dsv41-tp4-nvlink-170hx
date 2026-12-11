@@ -1,11 +1,11 @@
 {
-  "version": "v0.1.0",
+  "version": "v0.2.0",
   "hardware": {
     "gpus": "4x NVIDIA CMP 170HX 80GB (122/128/128/124 SMs, 79.30 GiB usable)",
     "topology": "Dual-NV12 islands (GPU 0<->1 NUMA 0, GPU 2<->3 NUMA 1) + cross-socket QPI (no cross-island P2P), 4x PCIe Gen3 x16",
     "power_limit_w": 270,
     "vf_offset_mhz": 0,
-    "peak_temp_c": "73-76",
+    "peak_temp_c": "70-73",
     "thermal_slowdown_us": 0
   },
   "model": {
@@ -23,7 +23,8 @@
     "hiernv12_230w_bf16_8g_l1": {"64K": 9663, "128K": 9999, "256K": 9542, "512K": 8931},
     "hiernv12_270w_bf16_64g_l1": {"64K": 9974.3, "128K": 9508.8, "256K": 8538.5, "512K": 8503.8},
     "hiernv12_230w_dense_h2int8_64g_l1": {"64K": 10095.0, "128K": 10054.5, "256K": 9005.3, "512K": 8839.6},
-    "prod_270w_dense_h2int8_64g_l1": {"64K": 9802.7, "128K": 10288.7, "256K": 9569.6, "512K": 8370.5}
+    "prod_270w_dense_h2int8_64g_l1": {"64K": 9802.7, "128K": 10288.7, "256K": 9569.6, "512K": 8370.5},
+    "prod_v020_hiernv12_v7": {"64K": 10319.9, "128K": 10683.6, "256K": 10145.2, "512K": 9257.6}
   },
   "decode_full_batch_tok_s": {
     "baseline_230w_pynccl": {
@@ -54,12 +55,28 @@
       "16": {"prose": 1234.3, "code": 2393.2, "counting": 2982.5, "step_ms_prose": 21.52},
       "24": {"prose": 1514.0, "code": 2494.2, "counting": 2898.5, "step_ms_prose": 25.99},
       "32": {"prose": 1697.8, "code": 3004.8, "counting": 3395.2, "step_ms_prose": 31.20}
+    },
+    "prod_v020_hiernv12_v7": {
+      "1": {"prose": 227.3, "code": 526.3, "counting": 579.2, "step_ms_prose": 9.72},
+      "2": {"prose": 357.0, "code": 792.0, "counting": 955.7, "step_ms_prose": 11.41},
+      "3": {"prose": 470.0, "code": 1090.5, "counting": 1272.4, "step_ms_prose": 13.09},
+      "4": {"prose": 595.8, "code": 1202.6, "counting": 1562.9, "step_ms_prose": 13.79},
+      "6": {"prose": 813.8, "code": 1552.9, "counting": 2062.2, "step_ms_prose": 14.87},
+      "8": {"prose": 1028.1, "code": 1899.2, "counting": 2472.6, "step_ms_prose": 15.58},
+      "12": {"prose": 1284.3, "code": 2382.1, "counting": 2843.5, "step_ms_prose": 16.52},
+      "16": {"prose": 1314.8, "code": 2654.5, "counting": 3292.3, "step_ms_prose": 20.23},
+      "24": {"prose": 1645.1, "code": 3113.2, "counting": 3570.5, "step_ms_prose": 24.02},
+      "32": {"prose": 1878.2, "code": 3467.0, "counting": 4037.7, "step_ms_prose": 28.10}
     }
   },
   "verification": {
+    "rank_bit_diff_all_23_sizes": 0,
+    "staggered_race_stress_40x": "PASS (M=24,36,42,60,72,156,180,192)",
+    "concurrent_exact_math_h1_int8": "c=6: 6/6 PASS, c=24: 24/24 PASS",
     "needle_81k": "PASS (TITAN-8924-ZETA)",
     "needle_105k": "PASS (HELIOS-9517-APEX, L2 NVMe reboot hit: 1.87s / 56,574 tok/s)",
-    "multimodal_cold_s": 0.979,
+    "needle_115k_v7": "PASS (115,252 tok in 7.32s, TITAN-V7R2-CLEAN-739104)",
+    "multimodal_cold_s": 0.98,
     "lmcache_l1_prefix_hit_speedup": "13.6x (4.106s -> 0.302s)",
     "oom_and_error_count": 0,
     "xid_count": 0

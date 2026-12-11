@@ -739,7 +739,7 @@ def _detect_dual_nv12_islands(world_size: int) -> bool:
         return False
 
 
-HIER_IPC_HEADER_BYTES = 64 * 1024
+HIER_IPC_HEADER_BYTES = 128 * 1024
 HIER_MAX_CHUNKS = 16
 
 HIER_CUDA_SRC = r"""
@@ -773,8 +773,9 @@ namespace hiernv12 {
 
 constexpr int MAX_BLOCKS = 32;
 constexpr int MAX_CHUNKS = 16;
+constexpr int MAX_FD_TILES = 4;
 constexpr int64_t HEADER_BYTES = 256 * 1024;
-constexpr int64_t IPC_HEADER_BYTES = 64 * 1024;
+constexpr int64_t IPC_HEADER_BYTES = 128 * 1024;
 
 struct alignas(128) Flag {
   uint32_t v;
@@ -799,6 +800,14 @@ struct HostHeader {
   Flag ag_done_ch0[2];
   Flag ag_done_ch1[2];
   Flag err[4];
+  // HierNv12 v7 isolated flag banks (placed after err[4] to preserve err_offset)
+  Flag flat_v7_arrive[2][4];
+  Flag h1_i8_ch0[2][MAX_BLOCKS];
+  Flag h1_i8_ch1[2][MAX_BLOCKS];
+  Flag h1_fd_ch0[2][MAX_BLOCKS][MAX_FD_TILES];
+  Flag h1_fd_ch1[2][MAX_BLOCKS][MAX_FD_TILES];
+  Flag h1_bfd_ch0[2][16][MAX_FD_TILES];
+  Flag h1_bfd_ch1[2][16][MAX_FD_TILES];
 };
 static_assert(sizeof(HostHeader) <= HEADER_BYTES, "HostHeader too large");
 
@@ -808,6 +817,12 @@ struct IpcHeader {
   Flag rs_ready[2][MAX_BLOCKS];
   Flag ag_ready[2][MAX_BLOCKS];
   Flag ag_out[2][MAX_BLOCKS];
+  Flag i8_in_ready[2][MAX_BLOCKS];
+  Flag i8_out_ready[2][MAX_BLOCKS];
+  Flag fd_in_ready[2][MAX_BLOCKS];
+  Flag fd_out_ready[2][MAX_BLOCKS];
+  Flag bfd_in_ready[2][16];
+  Flag bfd_out_ready[2][16];
 };
 static_assert(sizeof(IpcHeader) <= IPC_HEADER_BYTES, "IpcHeader too large");
 
@@ -836,6 +851,69 @@ __device__ __forceinline__ void st_cg_16(V* dst, const V& v) {
   const uint4 u = *reinterpret_cast<const uint4*>(&v);
   asm volatile("st.global.cg.v4.u32 [%0], {%1, %2, %3, %4};"
                :: "l"(dst), "r"(u.x), "r"(u.y), "r"(u.z), "r"(u.w) : "memory");
+}
+
+__device__ __forceinline__ void st_cg_8(void* dst, uint2 u) {
+  asm volatile("st.global.cg.v2.u32 [%0], {%1, %2};"
+               :: "l"(dst), "r"(u.x), "r"(u.y) : "memory");
+}
+
+__device__ __forceinline__ void st_cg_2(void* dst, uint16_t v) {
+  asm volatile("st.global.cg.u16 [%0], %1;" :: "l"(dst), "h"(v) : "memory");
+}
+
+__device__ __forceinline__ void st_rel_cta_shared(uint32_t* p, uint32_t v) {
+  const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+  asm volatile("st.release.cta.shared.u32 [%0], %1;" :: "r"(saddr), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ uint32_t ld_acq_cta_shared(const uint32_t* p) {
+  const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(p));
+  uint32_t v;
+  asm volatile("ld.acquire.cta.shared.u32 %0, [%1];" : "=r"(v) : "r"(saddr) : "memory");
+  return v;
+}
+
+struct __align__(16) BF16x8 {
+  __nv_bfloat162 p[4];
+};
+
+__device__ __forceinline__ BF16x8 add_bf16x8(const BF16x8& a, const BF16x8& b) {
+  BF16x8 o;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    float2 fa = __bfloat1622float2(a.p[k]);
+    float2 fb = __bfloat1622float2(b.p[k]);
+    o.p[k] = __float22bfloat162_rn(make_float2(fa.x + fb.x, fa.y + fb.y));
+  }
+  return o;
+}
+
+__device__ __forceinline__ BF16x8 add4_bf16x8(const BF16x8& v0, const BF16x8& v1,
+                                              const BF16x8& v2, const BF16x8& v3) {
+  BF16x8 o;
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    float2 f0 = __bfloat1622float2(v0.p[k]);
+    float2 f1 = __bfloat1622float2(v1.p[k]);
+    float2 f2 = __bfloat1622float2(v2.p[k]);
+    float2 f3 = __bfloat1622float2(v3.p[k]);
+    o.p[k] = __float22bfloat162_rn(make_float2(
+        ((f0.x + f1.x) + f2.x) + f3.x,
+        ((f0.y + f1.y) + f2.y) + f3.y));
+  }
+  return o;
+}
+
+__device__ __forceinline__ bool spin_eq_tight(uint32_t* f, uint32_t gen,
+                                              unsigned long long spin_cycles) {
+  const long long t0 = clock64();
+  while (ld_acq(f) != gen) {
+    if ((unsigned long long)(clock64() - t0) > spin_cycles) {
+      return true;
+    }
+  }
+  return false;
 }
 
 __device__ __forceinline__ bool spin_eq(uint32_t* f, uint32_t gen,
@@ -1082,6 +1160,644 @@ hier_striped_zc(const Vec<T, N>* __restrict__ inp,
     out[send_off + i] = src_out[i];
   }
   if (tid == 0) seq_h1[b] = gen;
+}
+
+// =========================================================================
+// HierNv12 v7 Kernels (0-spill, sm_80 verified, rank_bit_diff == 0)
+// =========================================================================
+
+// v7 FLAT (<= 16 KiB BF16, M=1 decode): 0-spill scalar reg cache, NUMA-local flags,
+// L1-coalesced peer reads, BF162 vector math, tight spin.
+__global__ void __launch_bounds__(640, 2)
+flat_oneshot_4_v7(const BF16x8* __restrict__ inp,
+                  BF16x8* __restrict__ out,
+                  uint8_t* __restrict__ local_ipc,
+                  uint8_t* __restrict__ peer_ipc,
+                  uint8_t* __restrict__ host0,
+                  uint8_t* __restrict__ host1,
+                  uint32_t* __restrict__ seq_flat_v7,
+                  int rank,
+                  int64_t nunits,
+                  int64_t flat_slot_bytes,
+                  unsigned long long spin_cycles) {
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+  const uint32_t gen = seq_flat_v7[0] + 1u;
+  const int p = static_cast<int>(gen & 1u);
+
+  const int island = rank >> 1;
+  const int local_idx = rank & 1;
+  uint8_t* my_seg = (island == 0) ? host0 : host1;
+  uint8_t* peer_seg = (island == 0) ? host1 : host0;
+  HostHeader* mhh = reinterpret_cast<HostHeader*>(my_seg);
+  HostHeader* phh = reinterpret_cast<HostHeader*>(peer_seg);
+
+  BF16x8* mine = reinterpret_cast<BF16x8*>(
+      my_seg + HEADER_BYTES + static_cast<int64_t>(p * 2 + local_idx) * flat_slot_bytes);
+  BF16x8* dst_nv12 = reinterpret_cast<BF16x8*>(
+      peer_ipc + IPC_HEADER_BYTES + static_cast<int64_t>(p) * flat_slot_bytes);
+
+  BF16x8 v_first;
+  if (tid < nunits) {
+    v_first = inp[tid];
+    st_cg_16(&mine[tid], v_first);
+    st_cg_16(&dst_nv12[tid], v_first);
+  }
+  for (int64_t i = tid + nt; i < nunits; i += nt) {
+    BF16x8 v = inp[i];
+    st_cg_16(&mine[i], v);
+    st_cg_16(&dst_nv12[i], v);
+  }
+
+  __shared__ int aborted;
+  if (tid == 0) aborted = 0;
+  __syncthreads();
+  if (tid == 0) st_rel(&mhh->flat_v7_arrive[p][rank].v, gen);
+  if (tid < 4 && tid != rank) {
+    uint32_t* flag_ptr = ((tid >> 1) == island)
+        ? &mhh->flat_v7_arrive[p][tid].v
+        : &phh->flat_v7_arrive[p][tid].v;
+    if (spin_eq_tight(flag_ptr, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    if (tid == 0) seq_flat_v7[0] = gen;
+    return;
+  }
+
+  const BF16x8* src_partner = reinterpret_cast<const BF16x8*>(
+      local_ipc + IPC_HEADER_BYTES + static_cast<int64_t>(p) * flat_slot_bytes);
+  const BF16x8* src_peer0 = reinterpret_cast<const BF16x8*>(
+      peer_seg + HEADER_BYTES + static_cast<int64_t>(p * 2 + 0) * flat_slot_bytes);
+  const BF16x8* src_peer1 = reinterpret_cast<const BF16x8*>(
+      peer_seg + HEADER_BYTES + static_cast<int64_t>(p * 2 + 1) * flat_slot_bytes);
+
+  if (tid < nunits) {
+    BF16x8 v_part = src_partner[tid];
+    BF16x8 v_r0 = src_peer0[tid];
+    BF16x8 v_r1 = src_peer1[tid];
+    BF16x8 v0 = (island == 0) ? ((local_idx == 0) ? v_first : v_part) : v_r0;
+    BF16x8 v1 = (island == 0) ? ((local_idx == 1) ? v_first : v_part) : v_r1;
+    BF16x8 v2 = (island == 1) ? ((local_idx == 0) ? v_first : v_part) : v_r0;
+    BF16x8 v3 = (island == 1) ? ((local_idx == 1) ? v_first : v_part) : v_r1;
+    out[tid] = add4_bf16x8(v0, v1, v2, v3);
+  }
+  for (int64_t i = tid + nt; i < nunits; i += nt) {
+    BF16x8 v_self = inp[i];
+    BF16x8 v_part = src_partner[i];
+    BF16x8 v_r0 = src_peer0[i];
+    BF16x8 v_r1 = src_peer1[i];
+    BF16x8 v0 = (island == 0) ? ((local_idx == 0) ? v_self : v_part) : v_r0;
+    BF16x8 v1 = (island == 0) ? ((local_idx == 1) ? v_self : v_part) : v_r1;
+    BF16x8 v2 = (island == 1) ? ((local_idx == 0) ? v_self : v_part) : v_r0;
+    BF16x8 v3 = (island == 1) ? ((local_idx == 1) ? v_self : v_part) : v_r1;
+    out[i] = add4_bf16x8(v0, v1, v2, v3);
+  }
+  if (tid == 0) seq_flat_v7[0] = gen;
+}
+
+// v7 H1_INT8 (single-kernel zero-copy per-32 block symmetric INT8, bd=0, 0-spill)
+__global__ void __launch_bounds__(1024, 1)
+hier_striped_int8_v7(const BF16x8* __restrict__ inp,
+                     BF16x8* __restrict__ out,
+                     uint8_t* __restrict__ local_q_scratch,
+                     uint8_t* __restrict__ local_ipc,
+                     uint8_t* __restrict__ peer_ipc,
+                     uint8_t* __restrict__ my_host,
+                     uint8_t* __restrict__ peer_host,
+                     uint32_t* __restrict__ seq_h1_i8,
+                     int rank,
+                     int64_t nunits,
+                     int64_t split_u,
+                     int64_t ipc_h1_base,
+                     int64_t ipc_slot_bytes,
+                     int64_t h1_base_off,
+                     int64_t h1_slot_bytes,
+                     unsigned long long spin_cycles) {
+  const int b = blockIdx.x;
+  const int nb = gridDim.x;
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+
+  const uint32_t gen = seq_h1_i8[b] + 1u;
+  const int p = static_cast<int>(gen & 1u);
+  const int island = rank >> 1;
+  const int is_ch0 = rank & 1;
+
+  IpcHeader* lh = reinterpret_cast<IpcHeader*>(local_ipc);
+  IpcHeader* ph = reinterpret_cast<IpcHeader*>(peer_ipc);
+  HostHeader* mhh = reinterpret_cast<HostHeader*>(my_host);
+  HostHeader* phh = reinterpret_cast<HostHeader*>(peer_host);
+
+  const int64_t send_off = is_ch0 ? split_u : 0;
+  const int64_t send_len = is_ch0 ? (nunits - split_u) : split_u;
+  const int64_t my_off = is_ch0 ? 0 : split_u;
+  const int64_t my_len = is_ch0 ? split_u : (nunits - split_u);
+
+  const int64_t n_sb_s = send_len >> 5;
+  const int64_t sb_s_per = (n_sb_s + nb - 1) / nb;
+  const int64_t s_lo = (static_cast<int64_t>(b) * sb_s_per) << 5;
+  const int64_t s_hi_raw = (static_cast<int64_t>(b + 1) * sb_s_per) << 5;
+  const int64_t s_hi = s_hi_raw < send_len ? s_hi_raw : send_len;
+  BF16x8* dst_in = reinterpret_cast<BF16x8*>(
+      peer_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+  for (int64_t i = s_lo + tid; i < s_hi; i += nt) {
+    st_cg_16(&dst_in[i], inp[send_off + i]);
+  }
+
+  __shared__ int aborted;
+  if (tid == 0) aborted = 0;
+  __syncthreads();
+  if (tid == 0) {
+    st_rel(&ph->i8_in_ready[p][b].v, gen);
+    if (spin_eq_tight(&lh->i8_in_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    if (tid == 0) seq_h1_i8[b] = gen;
+    return;
+  }
+
+  const BF16x8* src_in = reinterpret_cast<const BF16x8*>(
+      local_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+  const int64_t n_sb = my_len >> 5;
+  const int64_t sb_per = (n_sb + nb - 1) / nb;
+  const int64_t sb_lo = static_cast<int64_t>(b) * sb_per;
+  const int64_t sb_hi = (sb_lo + sb_per) < n_sb ? (sb_lo + sb_per) : n_sb;
+
+  const int warp_in_blk = tid >> 5;
+  const int warps_per_blk = nt >> 5;
+  const int lane = tid & 31;
+
+  const int64_t h_off = h1_base_off + static_cast<int64_t>(p * 2 + is_ch0) * h1_slot_bytes;
+  uint8_t* my_qh = my_host + h_off;
+  const uint8_t* peer_qh = peer_host + h_off;
+
+  for (int64_t sb = sb_lo + warp_in_blk; sb < sb_hi; sb += warps_per_blk) {
+    const int64_t i = (sb << 5) + lane;
+    BF16x8 vp = src_in[i];
+    BF16x8 vl = inp[my_off + i];
+    float f[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      float2 fp = __bfloat1622float2(vp.p[k]);
+      float2 fl = __bfloat1622float2(vl.p[k]);
+      float v0 = fp.x + fl.x;
+      float v1 = fp.y + fl.y;
+      f[2 * k] = v0;
+      f[2 * k + 1] = v1;
+      amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const float inv_sc = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+    const __half sc_h = __float2half((amax > 1e-12f) ? (amax / 127.0f) : 0.0f);
+
+    uint32_t w0 = 0u, w1 = 0u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+      int q0 = max(-127, min(127, __float2int_rn(f[k] * inv_sc)));
+      int q1 = max(-127, min(127, __float2int_rn(f[k + 4] * inv_sc)));
+      w0 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0))) << (k * 8);
+      w1 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << (k * 8);
+    }
+    uint8_t* h_sb = my_qh + sb * 272;
+    uint8_t* l_sb = local_q_scratch + sb * 272;
+    uint2 qw = make_uint2(w0, w1);
+    st_cg_8(&reinterpret_cast<uint2*>(h_sb)[lane], qw);
+    reinterpret_cast<uint2*>(l_sb)[lane] = qw;
+    if ((lane & 3) == 0) {
+      st_cg_2(&reinterpret_cast<uint16_t*>(h_sb + 256)[lane >> 2], __half_as_ushort(sc_h));
+      reinterpret_cast<__half*>(l_sb + 256)[lane >> 2] = sc_h;
+    }
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    Flag* mf = is_ch0 ? &mhh->h1_i8_ch0[p][b] : &mhh->h1_i8_ch1[p][b];
+    Flag* pf = is_ch0 ? &phh->h1_i8_ch0[p][b] : &phh->h1_i8_ch1[p][b];
+    st_rel(&mf->v, gen);
+    if (spin_eq_tight(&pf->v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    if (tid == 0) seq_h1_i8[b] = gen;
+    return;
+  }
+
+  BF16x8* dst_out = reinterpret_cast<BF16x8*>(
+      peer_ipc + ipc_h1_base + static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+
+  for (int64_t sb = sb_lo + warp_in_blk; sb < sb_hi; sb += warps_per_blk) {
+    const int64_t i = (sb << 5) + lane;
+    const uint8_t* l_sb = local_q_scratch + sb * 272;
+    const uint8_t* p_sb = peer_qh + sb * 272;
+    const uint2 lw = reinterpret_cast<const uint2*>(l_sb)[lane];
+    const uint2 pw = reinterpret_cast<const uint2*>(p_sb)[lane];
+    const float lsc = __half2float(reinterpret_cast<const __half*>(l_sb + 256)[lane >> 2]);
+    const float psc = __half2float(reinterpret_cast<const __half*>(p_sb + 256)[lane >> 2]);
+
+    BF16x8 o;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      uint32_t lu = (k == 0) ? lw.x : lw.y;
+      uint32_t pu = (k == 0) ? pw.x : pw.y;
+      float lm0 = static_cast<float>(static_cast<int8_t>(lu & 0xffu)) * lsc;
+      float lm1 = static_cast<float>(static_cast<int8_t>((lu >> 8) & 0xffu)) * lsc;
+      float lm2 = static_cast<float>(static_cast<int8_t>((lu >> 16) & 0xffu)) * lsc;
+      float lm3 = static_cast<float>(static_cast<int8_t>((lu >> 24) & 0xffu)) * lsc;
+      float pm0 = static_cast<float>(static_cast<int8_t>(pu & 0xffu)) * psc;
+      float pm1 = static_cast<float>(static_cast<int8_t>((pu >> 8) & 0xffu)) * psc;
+      float pm2 = static_cast<float>(static_cast<int8_t>((pu >> 16) & 0xffu)) * psc;
+      float pm3 = static_cast<float>(static_cast<int8_t>((pu >> 24) & 0xffu)) * psc;
+      float s0 = (island == 0) ? (lm0 + pm0) : (pm0 + lm0);
+      float s1 = (island == 0) ? (lm1 + pm1) : (pm1 + lm1);
+      float s2 = (island == 0) ? (lm2 + pm2) : (pm2 + lm2);
+      float s3 = (island == 0) ? (lm3 + pm3) : (pm3 + lm3);
+      o.p[2 * k] = __float22bfloat162_rn(make_float2(s0, s1));
+      o.p[2 * k + 1] = __float22bfloat162_rn(make_float2(s2, s3));
+    }
+    out[my_off + i] = o;
+    st_cg_16(&dst_out[i], o);
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    st_rel(&ph->i8_out_ready[p][b].v, gen);
+    if (spin_eq_tight(&lh->i8_out_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    if (tid == 0) seq_h1_i8[b] = gen;
+    return;
+  }
+
+  const BF16x8* src_out = reinterpret_cast<const BF16x8*>(
+      local_ipc + ipc_h1_base + static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+  for (int64_t i = s_lo + tid; i < s_hi; i += nt) {
+    out[send_off + i] = src_out[i];
+  }
+  if (tid == 0) seq_h1_i8[b] = gen;
+}
+
+// v7 H1_INT8_FD (warp-specialized full-duplex PCIe TX/RX INT8, 0-spill, bd=0)
+__global__ void __launch_bounds__(1024, 1)
+hier_striped_int8_fd_v7(const BF16x8* __restrict__ inp,
+                        BF16x8* __restrict__ out,
+                        uint8_t* __restrict__ local_q_scratch,
+                        uint8_t* __restrict__ local_ipc,
+                        uint8_t* __restrict__ peer_ipc,
+                        uint8_t* __restrict__ my_host,
+                        uint8_t* __restrict__ peer_host,
+                        uint32_t* __restrict__ seq_h1_fd,
+                        int rank,
+                        int64_t nunits,
+                        int64_t split_u,
+                        int64_t ipc_h1_base,
+                        int64_t ipc_slot_bytes,
+                        int64_t h1_base_off,
+                        int64_t h1_slot_bytes,
+                        int ntiles,
+                        unsigned long long spin_cycles) {
+  const int b = blockIdx.x;
+  const int nb = gridDim.x;
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+
+  const uint32_t gen = seq_h1_fd[b] + 1u;
+  const int p = static_cast<int>(gen & 1u);
+  const int island = rank >> 1;
+  const int is_ch0 = rank & 1;
+
+  IpcHeader* lh = reinterpret_cast<IpcHeader*>(local_ipc);
+  IpcHeader* ph = reinterpret_cast<IpcHeader*>(peer_ipc);
+  HostHeader* mhh = reinterpret_cast<HostHeader*>(my_host);
+  HostHeader* phh = reinterpret_cast<HostHeader*>(peer_host);
+
+  const int64_t send_off = is_ch0 ? split_u : 0;
+  const int64_t send_len = is_ch0 ? (nunits - split_u) : split_u;
+  const int64_t my_off = is_ch0 ? 0 : split_u;
+  const int64_t my_len = is_ch0 ? split_u : (nunits - split_u);
+
+  const int64_t n_sb_s = send_len >> 5;
+  const int64_t sb_s_per = (n_sb_s + nb - 1) / nb;
+  const int64_t s_lo = (static_cast<int64_t>(b) * sb_s_per) << 5;
+  const int64_t s_hi_raw = (static_cast<int64_t>(b + 1) * sb_s_per) << 5;
+  const int64_t s_hi = s_hi_raw < send_len ? s_hi_raw : send_len;
+  BF16x8* dst_in = reinterpret_cast<BF16x8*>(
+      peer_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+  for (int64_t i = s_lo + tid; i < s_hi; i += nt) {
+    st_cg_16(&dst_in[i], inp[send_off + i]);
+  }
+
+  __shared__ int aborted;
+  __shared__ uint32_t local_tile_done[MAX_FD_TILES];
+  if (tid == 0) aborted = 0;
+  if (tid < MAX_FD_TILES) local_tile_done[tid] = 0;
+  __syncthreads();
+  if (tid == 0) {
+    st_rel(&ph->fd_in_ready[p][b].v, gen);
+    if (spin_eq_tight(&lh->fd_in_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    if (tid == 0) seq_h1_fd[b] = gen;
+    return;
+  }
+
+  const BF16x8* src_in = reinterpret_cast<const BF16x8*>(
+      local_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+  const int64_t n_sb = my_len >> 5;
+  const int64_t sb_per = (n_sb + nb - 1) / nb;
+  const int64_t sb_lo = static_cast<int64_t>(b) * sb_per;
+  const int64_t sb_hi = (sb_lo + sb_per) < n_sb ? (sb_lo + sb_per) : n_sb;
+  const int64_t sb_cnt = (sb_hi > sb_lo) ? (sb_hi - sb_lo) : 0;
+
+  const int64_t h_off = h1_base_off + static_cast<int64_t>(p * 2 + is_ch0) * h1_slot_bytes;
+  uint8_t* my_qh = my_host + h_off;
+  const uint8_t* peer_qh = peer_host + h_off;
+  BF16x8* dst_out = reinterpret_cast<BF16x8*>(
+      peer_ipc + ipc_h1_base + static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+
+  const int T = ntiles;
+  const int64_t t_per = (sb_cnt + T - 1) / T;
+  const int half_nt = nt >> 1;
+  const int lane = tid & 31;
+
+  if (tid < half_nt) {
+    const int pwarp = tid >> 5;
+    for (int t = 0; t < T; ++t) {
+      const int64_t lo = sb_lo + static_cast<int64_t>(t) * t_per;
+      const int64_t hi = (lo + t_per) < sb_hi ? (lo + t_per) : sb_hi;
+      for (int64_t sb = lo + pwarp; sb < hi; sb += 16) {
+        const int64_t i = (sb << 5) + lane;
+        BF16x8 vp = src_in[i];
+        BF16x8 vl = inp[my_off + i];
+        float f[8];
+        float amax = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          float2 fp = __bfloat1622float2(vp.p[k]);
+          float2 fl = __bfloat1622float2(vl.p[k]);
+          float v0 = fp.x + fl.x;
+          float v1 = fp.y + fl.y;
+          f[2 * k] = v0;
+          f[2 * k + 1] = v1;
+          amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+        }
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        const float inv_sc = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+        const __half sc_h = __float2half((amax > 1e-12f) ? (amax / 127.0f) : 0.0f);
+        uint32_t w0 = 0u, w1 = 0u;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          int q0 = max(-127, min(127, __float2int_rn(f[k] * inv_sc)));
+          int q1 = max(-127, min(127, __float2int_rn(f[k + 4] * inv_sc)));
+          w0 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q0))) << (k * 8);
+          w1 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q1))) << (k * 8);
+        }
+        uint8_t* h_sb = my_qh + sb * 272;
+        uint8_t* l_sb = local_q_scratch + sb * 272;
+        uint2 qw = make_uint2(w0, w1);
+        st_cg_8(&reinterpret_cast<uint2*>(h_sb)[lane], qw);
+        reinterpret_cast<uint2*>(l_sb)[lane] = qw;
+        if ((lane & 3) == 0) {
+          reinterpret_cast<__half*>(h_sb + 256)[lane >> 2] = sc_h;
+          reinterpret_cast<__half*>(l_sb + 256)[lane >> 2] = sc_h;
+        }
+      }
+      asm volatile("bar.sync 1, 512;" ::: "memory");
+      if (tid == 0) {
+        __threadfence_block();
+        st_rel_cta_shared(&local_tile_done[t], 1u);
+        Flag* mf = is_ch0 ? &mhh->h1_fd_ch0[p][b][t] : &mhh->h1_fd_ch1[p][b][t];
+        st_rel(&mf->v, gen);
+      }
+    }
+  } else {
+    const int ctid = tid - half_nt;
+    const int cwarp = ctid >> 5;
+    for (int t = 0; t < T; ++t) {
+      const int64_t lo = sb_lo + static_cast<int64_t>(t) * t_per;
+      const int64_t hi = (lo + t_per) < sb_hi ? (lo + t_per) : sb_hi;
+      if (ctid == 0) {
+        Flag* pf = is_ch0 ? &phh->h1_fd_ch0[p][b][t] : &phh->h1_fd_ch1[p][b][t];
+        if (spin_eq_tight(&pf->v, gen, spin_cycles)) aborted = 1;
+        while (!aborted && ld_acq_cta_shared(&local_tile_done[t]) == 0u) {}
+      }
+      asm volatile("bar.sync 2, 512;" ::: "memory");
+      if (aborted) break;
+      for (int64_t sb = lo + cwarp; sb < hi; sb += 16) {
+        const int64_t i = (sb << 5) + lane;
+        const uint8_t* l_sb = local_q_scratch + sb * 272;
+        const uint8_t* p_sb = peer_qh + sb * 272;
+        const uint2 lw = reinterpret_cast<const uint2*>(l_sb)[lane];
+        const uint2 pw = reinterpret_cast<const uint2*>(p_sb)[lane];
+        const float lsc = __half2float(reinterpret_cast<const __half*>(l_sb + 256)[lane >> 2]);
+        const float psc = __half2float(reinterpret_cast<const __half*>(p_sb + 256)[lane >> 2]);
+        BF16x8 o;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+          uint32_t lu = (k == 0) ? lw.x : lw.y;
+          uint32_t pu = (k == 0) ? pw.x : pw.y;
+          float lm0 = static_cast<float>(static_cast<int8_t>(lu & 0xffu)) * lsc;
+          float lm1 = static_cast<float>(static_cast<int8_t>((lu >> 8) & 0xffu)) * lsc;
+          float lm2 = static_cast<float>(static_cast<int8_t>((lu >> 16) & 0xffu)) * lsc;
+          float lm3 = static_cast<float>(static_cast<int8_t>((lu >> 24) & 0xffu)) * lsc;
+          float pm0 = static_cast<float>(static_cast<int8_t>(pu & 0xffu)) * psc;
+          float pm1 = static_cast<float>(static_cast<int8_t>((pu >> 8) & 0xffu)) * psc;
+          float pm2 = static_cast<float>(static_cast<int8_t>((pu >> 16) & 0xffu)) * psc;
+          float pm3 = static_cast<float>(static_cast<int8_t>((pu >> 24) & 0xffu)) * psc;
+          float s0 = (island == 0) ? (lm0 + pm0) : (pm0 + lm0);
+          float s1 = (island == 0) ? (lm1 + pm1) : (pm1 + lm1);
+          float s2 = (island == 0) ? (lm2 + pm2) : (pm2 + lm2);
+          float s3 = (island == 0) ? (lm3 + pm3) : (pm3 + lm3);
+          o.p[2 * k] = __float22bfloat162_rn(make_float2(s0, s1));
+          o.p[2 * k + 1] = __float22bfloat162_rn(make_float2(s2, s3));
+        }
+        out[my_off + i] = o;
+        st_cg_16(&dst_out[i], o);
+      }
+    }
+  }
+
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    if (tid == 0) seq_h1_fd[b] = gen;
+    return;
+  }
+
+  if (tid == 0) {
+    st_rel(&ph->fd_out_ready[p][b].v, gen);
+    if (spin_eq_tight(&lh->fd_out_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    if (tid == 0) seq_h1_fd[b] = gen;
+    return;
+  }
+
+  const BF16x8* src_out = reinterpret_cast<const BF16x8*>(
+      local_ipc + ipc_h1_base + static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+  for (int64_t i = s_lo + tid; i < s_hi; i += nt) {
+    out[send_off + i] = src_out[i];
+  }
+  if (tid == 0) seq_h1_fd[b] = gen;
+}
+
+// v7 H1_BF16_FD (lossless BF16 warp-specialized full-duplex PCIe TX/RX, 0-spill, bd=0)
+__global__ void __launch_bounds__(1024, 1)
+hier_striped_bf16_fd_v7(const BF16x8* __restrict__ inp,
+                        BF16x8* __restrict__ out,
+                        BF16x8* __restrict__ local_scratch,
+                        uint8_t* __restrict__ local_ipc,
+                        uint8_t* __restrict__ peer_ipc,
+                        uint8_t* __restrict__ my_host,
+                        uint8_t* __restrict__ peer_host,
+                        uint32_t* __restrict__ seq_h1_fd,
+                        int rank,
+                        int64_t nunits,
+                        int64_t split_u,
+                        int64_t ipc_h1_base,
+                        int64_t ipc_slot_bytes,
+                        int64_t h1_base_off,
+                        int64_t h1_slot_bytes,
+                        int ntiles,
+                        unsigned long long spin_cycles) {
+  const int b = blockIdx.x;
+  const int nb = gridDim.x;
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+
+  const uint32_t gen = seq_h1_fd[b] + 1u;
+  const int p = static_cast<int>(gen & 1u);
+  const int island = rank >> 1;
+  const int is_ch0 = rank & 1;
+
+  IpcHeader* lh = reinterpret_cast<IpcHeader*>(local_ipc);
+  IpcHeader* ph = reinterpret_cast<IpcHeader*>(peer_ipc);
+  HostHeader* mhh = reinterpret_cast<HostHeader*>(my_host);
+  HostHeader* phh = reinterpret_cast<HostHeader*>(peer_host);
+
+  const int64_t send_off = is_ch0 ? split_u : 0;
+  const int64_t send_len = is_ch0 ? (nunits - split_u) : split_u;
+  const int64_t my_off = is_ch0 ? 0 : split_u;
+  const int64_t my_len = is_ch0 ? split_u : (nunits - split_u);
+
+  const int64_t s_per = (send_len + nb - 1) / nb;
+  const int64_t s_lo = static_cast<int64_t>(b) * s_per;
+  const int64_t s_hi = (s_lo + s_per) < send_len ? (s_lo + s_per) : send_len;
+  BF16x8* dst_in = reinterpret_cast<BF16x8*>(
+      peer_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+  for (int64_t i = s_lo + tid; i < s_hi; i += nt) {
+    st_cg_16(&dst_in[i], inp[send_off + i]);
+  }
+
+  __shared__ int aborted;
+  __shared__ uint32_t local_tile_done[MAX_FD_TILES];
+  if (tid == 0) aborted = 0;
+  if (tid < MAX_FD_TILES) local_tile_done[tid] = 0;
+  __syncthreads();
+  if (tid == 0) {
+    st_rel(&ph->bfd_in_ready[p][b].v, gen);
+    if (spin_eq_tight(&lh->bfd_in_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    if (tid == 0) seq_h1_fd[b] = gen;
+    return;
+  }
+
+  const BF16x8* src_in = reinterpret_cast<const BF16x8*>(
+      local_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+  const int64_t m_per = (my_len + nb - 1) / nb;
+  const int64_t m_lo = static_cast<int64_t>(b) * m_per;
+  const int64_t m_hi = (m_lo + m_per) < my_len ? (m_lo + m_per) : my_len;
+  const int64_t m_cnt = (m_hi > m_lo) ? (m_hi - m_lo) : 0;
+
+  const int64_t h_off = h1_base_off + static_cast<int64_t>(p * 2 + is_ch0) * h1_slot_bytes;
+  BF16x8* my_hbuf = reinterpret_cast<BF16x8*>(my_host + h_off);
+  const BF16x8* peer_hbuf = reinterpret_cast<const BF16x8*>(peer_host + h_off);
+  BF16x8* dst_out = reinterpret_cast<BF16x8*>(
+      peer_ipc + ipc_h1_base + static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+
+  const int T = ntiles;
+  const int64_t t_per = (m_cnt + T - 1) / T;
+  const int half_nt = nt >> 1;
+
+  if (tid < half_nt) {
+    for (int t = 0; t < T; ++t) {
+      const int64_t lo = m_lo + static_cast<int64_t>(t) * t_per;
+      const int64_t hi = (lo + t_per) < m_hi ? (lo + t_per) : m_hi;
+      for (int64_t i = lo + tid; i < hi; i += half_nt) {
+        BF16x8 s = add_bf16x8(src_in[i], inp[my_off + i]);
+        local_scratch[i] = s;
+        st_cg_16(&my_hbuf[i], s);
+      }
+      asm volatile("bar.sync 1, 512;" ::: "memory");
+      if (tid == 0) {
+        __threadfence_block();
+        st_rel_cta_shared(&local_tile_done[t], 1u);
+        Flag* mf = is_ch0 ? &mhh->h1_bfd_ch0[p][b][t] : &mhh->h1_bfd_ch1[p][b][t];
+        st_rel(&mf->v, gen);
+      }
+    }
+  } else {
+    const int ctid = tid - half_nt;
+    for (int t = 0; t < T; ++t) {
+      const int64_t lo = m_lo + static_cast<int64_t>(t) * t_per;
+      const int64_t hi = (lo + t_per) < m_hi ? (lo + t_per) : m_hi;
+      if (ctid == 0) {
+        Flag* pf = is_ch0 ? &phh->h1_bfd_ch0[p][b][t] : &phh->h1_bfd_ch1[p][b][t];
+        if (spin_eq_tight(&pf->v, gen, spin_cycles)) aborted = 1;
+        while (!aborted && ld_acq_cta_shared(&local_tile_done[t]) == 0u) {}
+      }
+      asm volatile("bar.sync 2, 512;" ::: "memory");
+      if (aborted) break;
+      for (int64_t i = lo + ctid; i < hi; i += half_nt) {
+        BF16x8 local_s = local_scratch[i];
+        BF16x8 phv = peer_hbuf[i];
+        BF16x8 o = (island == 0) ? add_bf16x8(local_s, phv) : add_bf16x8(phv, local_s);
+        out[my_off + i] = o;
+        st_cg_16(&dst_out[i], o);
+      }
+    }
+  }
+
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    if (tid == 0) seq_h1_fd[b] = gen;
+    return;
+  }
+
+  if (tid == 0) {
+    st_rel(&ph->bfd_out_ready[p][b].v, gen);
+    if (spin_eq_tight(&lh->bfd_out_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    if (tid == 0) seq_h1_fd[b] = gen;
+    return;
+  }
+
+  const BF16x8* src_out = reinterpret_cast<const BF16x8*>(
+      local_ipc + ipc_h1_base + static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+  for (int64_t i = s_lo + tid; i < s_hi; i += nt) {
+    out[send_off + i] = src_out[i];
+  }
+  if (tid == 0) seq_h1_fd[b] = gen;
 }
 
 template <typename T, int N>
@@ -1382,7 +2098,8 @@ hier_nv12_rs_int8(const Vec<__nv_bfloat16, 8>* __restrict__ inp,
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
     const float inv_sc = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
-    const float sc = (amax > 1e-12f) ? (amax / 127.0f) : 0.0f;
+    const __half sc_h = __float2half((amax > 1e-12f) ? (amax / 127.0f) : 0.0f);
+    const float sc_q = __half2float(sc_h);
 
     uint32_t w0 = 0u, w1 = 0u;
     Vec<__nv_bfloat16, 8> sq;
@@ -1391,21 +2108,21 @@ hier_nv12_rs_int8(const Vec<__nv_bfloat16, 8>* __restrict__ inp,
       int q = __float2int_rn(f[k] * inv_sc);
       q = max(-127, min(127, q));
       w0 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q))) << (k * 8);
-      down(static_cast<float>(q) * sc, &sq.d[k]);
+      down(static_cast<float>(q) * sc_q, &sq.d[k]);
     }
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       int q = __float2int_rn(f[k + 4] * inv_sc);
       q = max(-127, min(127, q));
       w1 |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(q))) << (k * 8);
-      down(static_cast<float>(q) * sc, &sq.d[k + 4]);
+      down(static_cast<float>(q) * sc_q, &sq.d[k + 4]);
     }
     // Store symmetric dequantized local half-sum so all 4 ranks produce bit-identical outputs (bd=0).
     my_slice_buf[i] = sq;
     uint8_t* sb_ptr = q_base + sb * 272;
     reinterpret_cast<uint2*>(sb_ptr)[lane] = make_uint2(w0, w1);
     if ((lane & 3) == 0) {
-      reinterpret_cast<__half*>(sb_ptr + 256)[lane >> 2] = __float2half(sc);
+      reinterpret_cast<__half*>(sb_ptr + 256)[lane >> 2] = sc_h;
     }
   }
 }
@@ -1463,13 +2180,17 @@ hier_nv12_add_ag_int8(const Vec<__nv_bfloat16, 8>* __restrict__ my_slice_buf,
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       float fm = up(vm.d[k]);
-      float fp = static_cast<float>(static_cast<int8_t>((pq.x >> (k * 8)) & 0xffu)) * sc;
+      __nv_bfloat16 fp_bf;
+      down(static_cast<float>(static_cast<int8_t>((pq.x >> (k * 8)) & 0xffu)) * sc, &fp_bf);
+      float fp = up(fp_bf);
       down((island == 0) ? (fm + fp) : (fp + fm), &o.d[k]);
     }
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       float fm = up(vm.d[k + 4]);
-      float fp = static_cast<float>(static_cast<int8_t>((pq.y >> (k * 8)) & 0xffu)) * sc;
+      __nv_bfloat16 fp_bf;
+      down(static_cast<float>(static_cast<int8_t>((pq.y >> (k * 8)) & 0xffu)) * sc, &fp_bf);
+      float fp = up(fp_bf);
       down((island == 0) ? (fm + fp) : (fp + fm), &o.d[k + 4]);
     }
     out[my_off + i] = o;
@@ -1787,6 +2508,116 @@ void launch_flat(at::Tensor inp, at::Tensor out,
   } else {
     TORCH_CHECK(false, "unsupported dtype ", inp.dtype());
   }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_flat_v7(at::Tensor inp, at::Tensor out,
+                    int64_t local_ipc, int64_t peer_ipc,
+                    int64_t host0_dev, int64_t host1_dev,
+                    at::Tensor seq_flat_v7, int64_t rank,
+                    int64_t flat_slot_bytes, int64_t spin_cycles) {
+  const int64_t nunits = (inp.numel() * inp.element_size()) / 16;
+  auto stream = c10::cuda::getCurrentCUDAStream();
+  hiernv12::flat_oneshot_4_v7<<<1, 640, 0, stream>>>(
+      reinterpret_cast<const hiernv12::BF16x8*>(inp.data_ptr()),
+      reinterpret_cast<hiernv12::BF16x8*>(out.data_ptr()),
+      reinterpret_cast<uint8_t*>(local_ipc),
+      reinterpret_cast<uint8_t*>(peer_ipc),
+      reinterpret_cast<uint8_t*>(host0_dev),
+      reinterpret_cast<uint8_t*>(host1_dev),
+      reinterpret_cast<uint32_t*>(seq_flat_v7.data_ptr()),
+      static_cast<int>(rank), nunits, flat_slot_bytes,
+      static_cast<unsigned long long>(spin_cycles));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_h1_int8_v7(at::Tensor inp, at::Tensor out, at::Tensor q_scratch,
+                       int64_t local_ipc, int64_t peer_ipc,
+                       int64_t my_host_dev, int64_t peer_host_dev,
+                       at::Tensor seq_h1_i8, int64_t rank,
+                       int64_t split_pct, int64_t ipc_h1_base,
+                       int64_t ipc_slot_bytes,
+                       int64_t h1_base_off, int64_t h1_slot_bytes,
+                       int64_t blocks, int64_t spin_cycles) {
+  const int64_t nunits = (inp.numel() * inp.element_size()) / 16;
+  int64_t split_u = ((nunits * split_pct) / 100) & ~int64_t(31);
+  if (split_u < 32) split_u = 32;
+  if (split_u > nunits - 32) split_u = nunits - 32;
+  int64_t nb = blocks > hiernv12::MAX_BLOCKS ? hiernv12::MAX_BLOCKS : (blocks < 1 ? 1 : blocks);
+  auto stream = c10::cuda::getCurrentCUDAStream();
+  hiernv12::hier_striped_int8_v7<<<nb, 1024, 0, stream>>>(
+      reinterpret_cast<const hiernv12::BF16x8*>(inp.data_ptr()),
+      reinterpret_cast<hiernv12::BF16x8*>(out.data_ptr()),
+      reinterpret_cast<uint8_t*>(q_scratch.data_ptr()),
+      reinterpret_cast<uint8_t*>(local_ipc),
+      reinterpret_cast<uint8_t*>(peer_ipc),
+      reinterpret_cast<uint8_t*>(my_host_dev),
+      reinterpret_cast<uint8_t*>(peer_host_dev),
+      reinterpret_cast<uint32_t*>(seq_h1_i8.data_ptr()),
+      static_cast<int>(rank), nunits, split_u, ipc_h1_base, ipc_slot_bytes,
+      h1_base_off, h1_slot_bytes, static_cast<unsigned long long>(spin_cycles));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_h1_int8_fd_v7(at::Tensor inp, at::Tensor out, at::Tensor q_scratch,
+                          int64_t local_ipc, int64_t peer_ipc,
+                          int64_t my_host_dev, int64_t peer_host_dev,
+                          at::Tensor seq_h1_fd, int64_t rank,
+                          int64_t split_pct, int64_t ipc_h1_base,
+                          int64_t ipc_slot_bytes,
+                          int64_t h1_base_off, int64_t h1_slot_bytes,
+                          int64_t blocks, int64_t ntiles, int64_t spin_cycles) {
+  const int64_t nunits = (inp.numel() * inp.element_size()) / 16;
+  int64_t split_u = ((nunits * split_pct) / 100) & ~int64_t(31);
+  if (split_u < 32) split_u = 32;
+  if (split_u > nunits - 32) split_u = nunits - 32;
+  int T = static_cast<int>(ntiles);
+  if (T < 1) T = 1;
+  if (T > hiernv12::MAX_FD_TILES) T = hiernv12::MAX_FD_TILES;
+  int64_t nb = blocks > hiernv12::MAX_BLOCKS ? hiernv12::MAX_BLOCKS : (blocks < 1 ? 1 : blocks);
+  auto stream = c10::cuda::getCurrentCUDAStream();
+  hiernv12::hier_striped_int8_fd_v7<<<nb, 1024, 0, stream>>>(
+      reinterpret_cast<const hiernv12::BF16x8*>(inp.data_ptr()),
+      reinterpret_cast<hiernv12::BF16x8*>(out.data_ptr()),
+      reinterpret_cast<uint8_t*>(q_scratch.data_ptr()),
+      reinterpret_cast<uint8_t*>(local_ipc),
+      reinterpret_cast<uint8_t*>(peer_ipc),
+      reinterpret_cast<uint8_t*>(my_host_dev),
+      reinterpret_cast<uint8_t*>(peer_host_dev),
+      reinterpret_cast<uint32_t*>(seq_h1_fd.data_ptr()),
+      static_cast<int>(rank), nunits, split_u, ipc_h1_base, ipc_slot_bytes,
+      h1_base_off, h1_slot_bytes, T, static_cast<unsigned long long>(spin_cycles));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_h1_bf16_fd_v7(at::Tensor inp, at::Tensor out, at::Tensor scratch,
+                          int64_t local_ipc, int64_t peer_ipc,
+                          int64_t my_host_dev, int64_t peer_host_dev,
+                          at::Tensor seq_h1_fd, int64_t rank,
+                          int64_t split_pct, int64_t ipc_h1_base,
+                          int64_t ipc_slot_bytes,
+                          int64_t h1_base_off, int64_t h1_slot_bytes,
+                          int64_t blocks, int64_t ntiles, int64_t spin_cycles) {
+  const int64_t nunits = (inp.numel() * inp.element_size()) / 16;
+  int64_t split_u = (nunits * split_pct) / 100;
+  if (split_u < 1) split_u = 1;
+  if (split_u >= nunits) split_u = nunits - 1;
+  int T = static_cast<int>(ntiles);
+  if (T < 1) T = 1;
+  if (T > hiernv12::MAX_FD_TILES) T = hiernv12::MAX_FD_TILES;
+  int64_t nb = blocks > 16 ? 16 : (blocks < 1 ? 1 : blocks);
+  auto stream = c10::cuda::getCurrentCUDAStream();
+  hiernv12::hier_striped_bf16_fd_v7<<<nb, 1024, 0, stream>>>(
+      reinterpret_cast<const hiernv12::BF16x8*>(inp.data_ptr()),
+      reinterpret_cast<hiernv12::BF16x8*>(out.data_ptr()),
+      reinterpret_cast<hiernv12::BF16x8*>(scratch.data_ptr()),
+      reinterpret_cast<uint8_t*>(local_ipc),
+      reinterpret_cast<uint8_t*>(peer_ipc),
+      reinterpret_cast<uint8_t*>(my_host_dev),
+      reinterpret_cast<uint8_t*>(peer_host_dev),
+      reinterpret_cast<uint32_t*>(seq_h1_fd.data_ptr()),
+      static_cast<int>(rank), nunits, split_u, ipc_h1_base, ipc_slot_bytes,
+      h1_base_off, h1_slot_bytes, T, static_cast<unsigned long long>(spin_cycles));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2133,7 +2964,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("create_event", &create_event);
   m.def("destroy_event", &destroy_event);
   m.def("launch_flat", &launch_flat);
+  m.def("launch_flat_v7", &launch_flat_v7);
   m.def("launch_h1_striped_zc", &launch_h1_striped_zc);
+  m.def("launch_h1_int8_v7", &launch_h1_int8_v7);
+  m.def("launch_h1_int8_fd_v7", &launch_h1_int8_fd_v7);
+  m.def("launch_h1_bf16_fd_v7", &launch_h1_bf16_fd_v7);
   m.def("launch_h2_pipelined", &launch_h2_pipelined);
   m.def("launch_ag_flat", &launch_ag_flat);
   m.def("launch_ag_dma", &launch_ag_dma);
@@ -2321,11 +3156,17 @@ class HostShmAllreduce:
             if "VLLM_HOST_ALLREDUCE_MAX_SIZE" not in os.environ:
                 self.host_cap = max(self.host_cap, 40 * 1024 * 1024)
             self.hier_flat_max = int(os.environ.get("VLLM_HIER_AR_FLAT_MAX", str(32 * 1024)))
-            self.hier_h1_max = int(os.environ.get("VLLM_HIER_AR_H1_MAX", str(1024 * 1024)))
+            self.hier_h1_max = int(os.environ.get("VLLM_HIER_AR_H1_MAX", str(2 * 1024 * 1024)))
             self.hier_split_pct = int(os.environ.get("VLLM_HIER_AR_SPLIT_PCT", "50"))
-            self.hier_h1_blocks = int(os.environ.get("VLLM_HIER_AR_H1_BLOCKS", "4"))
-            self.hier_h2_blocks = int(os.environ.get("VLLM_HIER_AR_H2_BLOCKS", "16"))
-            self.hier_h2_chunks = int(os.environ.get("VLLM_HIER_AR_H2_CHUNKS", "12"))
+            self.hier_h1_blocks = int(os.environ.get("VLLM_HIER_AR_H1_BLOCKS", "16"))
+            self.hier_h1_int8_min = int(os.environ.get("VLLM_HIER_AR_H1_INT8_MIN", str(240 * 1024)))
+            self.hier_h1_int8_fd_min = int(os.environ.get("VLLM_HIER_AR_H1_INT8_FD_MIN", str(1536 * 1024)))
+            self.hier_h1_int8_blocks = int(os.environ.get("VLLM_HIER_AR_H1_INT8_BLOCKS", "32"))
+            self.hier_h1_fd_blocks = int(os.environ.get("VLLM_HIER_AR_H1_FD_BLOCKS", "24"))
+            self.hier_h1_bf16_fd_blocks = int(os.environ.get("VLLM_HIER_AR_H1_BF16_FD_BLOCKS", "16"))
+            self.hier_h1_fd_tiles = int(os.environ.get("VLLM_HIER_AR_H1_FD_TILES", "4"))
+            self.hier_h2_blocks = int(os.environ.get("VLLM_HIER_AR_H2_BLOCKS", "24"))
+            self.hier_h2_chunks = int(os.environ.get("VLLM_HIER_AR_H2_CHUNKS", "6"))
             self.hier_h2_int8 = int(os.environ.get("VLLM_HIER_AR_H2_INT8", "0"))
             self.hier_ag_flat_max = int(os.environ.get("VLLM_HIER_AG_FLAT_MAX", str(48 * 1024)))
             self.hier_ag_max = int(os.environ.get("VLLM_HIER_AG_MAX_SIZE", str(4 * 1024 * 1024)))
@@ -2370,9 +3211,10 @@ class HostShmAllreduce:
             vram_mib = (self.hier_ipc_total + 2 * self.hier_dma_slot_bytes) / (1 << 20)
             shm_mib = (2 * self.hier_host_total) / (1 << 20)
             logger.info_once(
-                "Host-shm all-reduce enabled in HierNv12 v6 mode for messages <= %d B "
-                "(world=4, islands=(0,1)+(2,3), split=%d/%d, flat<=%d B, "
-                "h1<=%d B [%d blk], h2 chunks=%d [%d blk, int8=%s], ag<=%d B/rank, shm=%.1f MiB, "
+                "Host-shm all-reduce enabled in HierNv12 v7 mode for messages <= %d B "
+                "(world=4, islands=(0,1)+(2,3), split=%d/%d, flat<=%d B [v7<=16K], "
+                "h1<=%d B [bf16:%d blk, int8>=%d B:%d blk, fd>=%d B:%d blk/%dt], "
+                "h2 chunks=%d [%d blk, int8=%s], ag<=%d B/rank, shm=%.1f MiB, "
                 "vram=%.1f MiB per GPU).",
                 self.host_cap,
                 self.hier_split_pct,
@@ -2380,6 +3222,11 @@ class HostShmAllreduce:
                 self.hier_flat_max,
                 self.hier_h1_max,
                 self.hier_h1_blocks,
+                self.hier_h1_int8_min,
+                self.hier_h1_int8_blocks,
+                self.hier_h1_int8_fd_min,
+                self.hier_h1_fd_blocks,
+                self.hier_h1_fd_tiles,
                 self.hier_h2_chunks,
                 self.hier_h2_blocks,
                 "on" if self.hier_h2_int8 else "off",
@@ -2679,36 +3526,120 @@ class HostShmAllreduce:
                 algo,
             )
         elif nbytes <= self.hier_flat_max or nbytes < 32:
-            self.mod.launch_flat(
-                src,
-                out,
-                self._hier_local_ipc,
-                self._hier_peer_ipc,
-                self._hier_host_devs[0],
-                self._hier_host_devs[1],
-                self._hier_seq_flat,
-                self.rank,
-                self.hier_flat_slot_bytes,
-                self.spin_cycles,
-            )
+            if nbytes <= 16384 and src.dtype == torch.bfloat16:
+                self.mod.launch_flat_v7(
+                    src,
+                    out,
+                    self._hier_local_ipc,
+                    self._hier_peer_ipc,
+                    self._hier_host_devs[0],
+                    self._hier_host_devs[1],
+                    self._hier_seq_flat_v7,
+                    self.rank,
+                    self.hier_flat_slot_bytes,
+                    self.spin_cycles,
+                )
+            else:
+                self.mod.launch_flat(
+                    src,
+                    out,
+                    self._hier_local_ipc,
+                    self._hier_peer_ipc,
+                    self._hier_host_devs[0],
+                    self._hier_host_devs[1],
+                    self._hier_seq_flat,
+                    self.rank,
+                    self.hier_flat_slot_bytes,
+                    self.spin_cycles,
+                )
         elif nbytes <= self.hier_h1_max:
-            self.mod.launch_h1_striped_zc(
-                src,
-                out,
-                self._hier_local_ipc,
-                self._hier_peer_ipc,
-                self._hier_my_host_dev,
-                self._hier_peer_host_dev,
-                self._hier_seq_h1,
-                self.rank,
-                self.hier_split_pct,
-                self.hier_ipc_h1_base,
-                self.hier_ipc_slot_bytes,
-                self.hier_h1_base_off,
-                self.hier_h1_slot_bytes,
-                self.hier_h1_blocks,
-                self.spin_cycles,
+            nunits = nbytes // 16
+            allow_i8 = (use_int8 is None or bool(use_int8))
+            can_i8 = (
+                allow_i8
+                and src.dtype == torch.bfloat16
+                and self.hier_h1_int8_min > 0
+                and nbytes >= self.hier_h1_int8_min
+                and (nunits % 32 == 0)
+                and nunits >= 64
             )
+            if can_i8 and self.hier_h1_int8_fd_min > 0 and nbytes >= self.hier_h1_int8_fd_min:
+                self.mod.launch_h1_int8_fd_v7(
+                    src,
+                    out,
+                    self._hier_my_slice,
+                    self._hier_local_ipc,
+                    self._hier_peer_ipc,
+                    self._hier_my_host_dev,
+                    self._hier_peer_host_dev,
+                    self._hier_seq_h1_fd,
+                    self.rank,
+                    self.hier_split_pct,
+                    self.hier_ipc_h1_base,
+                    self.hier_ipc_slot_bytes,
+                    self.hier_h1_base_off,
+                    self.hier_h1_slot_bytes,
+                    self.hier_h1_fd_blocks,
+                    self.hier_h1_fd_tiles,
+                    self.spin_cycles,
+                )
+            elif can_i8:
+                self.mod.launch_h1_int8_v7(
+                    src,
+                    out,
+                    self._hier_my_slice,
+                    self._hier_local_ipc,
+                    self._hier_peer_ipc,
+                    self._hier_my_host_dev,
+                    self._hier_peer_host_dev,
+                    self._hier_seq_h1_i8,
+                    self.rank,
+                    self.hier_split_pct,
+                    self.hier_ipc_h1_base,
+                    self.hier_ipc_slot_bytes,
+                    self.hier_h1_base_off,
+                    self.hier_h1_slot_bytes,
+                    self.hier_h1_int8_blocks,
+                    self.spin_cycles,
+                )
+            elif src.dtype == torch.bfloat16 and nbytes >= 786432:
+                self.mod.launch_h1_bf16_fd_v7(
+                    src,
+                    out,
+                    self._hier_my_slice,
+                    self._hier_local_ipc,
+                    self._hier_peer_ipc,
+                    self._hier_my_host_dev,
+                    self._hier_peer_host_dev,
+                    self._hier_seq_h1_bf16_fd,
+                    self.rank,
+                    self.hier_split_pct,
+                    self.hier_ipc_h1_base,
+                    self.hier_ipc_slot_bytes,
+                    self.hier_h1_base_off,
+                    self.hier_h1_slot_bytes,
+                    self.hier_h1_bf16_fd_blocks,
+                    self.hier_h1_fd_tiles,
+                    self.spin_cycles,
+                )
+            else:
+                self.mod.launch_h1_striped_zc(
+                    src,
+                    out,
+                    self._hier_local_ipc,
+                    self._hier_peer_ipc,
+                    self._hier_my_host_dev,
+                    self._hier_peer_host_dev,
+                    self._hier_seq_h1,
+                    self.rank,
+                    self.hier_split_pct,
+                    self.hier_ipc_h1_base,
+                    self.hier_ipc_slot_bytes,
+                    self.hier_h1_base_off,
+                    self.hier_h1_slot_bytes,
+                    self.hier_h1_blocks,
+                    self.spin_cycles,
+                )
         else:
             chunks = 4 if nbytes < 2 * 1024 * 1024 else self.hier_h2_chunks
             self._hier_h2_host_gen += 1
@@ -2919,7 +3850,11 @@ class HostShmAllreduce:
             self._hier_ev_rs = int(self.mod.create_event())
             self._hier_ev_h2d = int(self.mod.create_event())
             self._hier_seq_flat = torch.zeros(4, dtype=torch.int32, device=self.device)
+            self._hier_seq_flat_v7 = torch.zeros(4, dtype=torch.int32, device=self.device)
             self._hier_seq_h1 = torch.zeros(MAX_BLOCKS, dtype=torch.int32, device=self.device)
+            self._hier_seq_h1_i8 = torch.zeros(MAX_BLOCKS, dtype=torch.int32, device=self.device)
+            self._hier_seq_h1_fd = torch.zeros(MAX_BLOCKS, dtype=torch.int32, device=self.device)
+            self._hier_seq_h1_bf16_fd = torch.zeros(MAX_BLOCKS, dtype=torch.int32, device=self.device)
             self._hier_seq_h2 = torch.zeros(MAX_BLOCKS, dtype=torch.int32, device=self.device)
             self._hier_seq_ag_flat = torch.zeros(4, dtype=torch.int32, device=self.device)
             self._hier_seq_ag_dma = torch.zeros(MAX_BLOCKS, dtype=torch.int32, device=self.device)
