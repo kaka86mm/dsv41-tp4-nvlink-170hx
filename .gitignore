@@ -1,0 +1,10 @@
+# Local environment & runtime data
+.env
+*.env.local
+cache/
+lmcache-l2/
+*.jsonl
+*.log
+__pycache__/
+*.pyc
+.DS_Store

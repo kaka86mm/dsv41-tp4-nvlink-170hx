@@ -1,0 +1,28 @@
+dsv41-tp4-nvlink-170hx
+Copyright 2026 kaka86mm
+
+This repository is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It contains production read-only overlay modules, launch scripts, verification
+tools, and benchmark documentation built on top of the following upstream
+open-source projects:
+
+1. canoziia/vllm-sm80 (https://github.com/canoziia/vllm-sm80) — Apache License 2.0.
+   Base SM80 Ampere container images (ghcr.io/canoziia/vllm-sm80 and
+   ghcr.io/canoziia/vllm-sm80/lmcache-server), DeepSeek-V4.1-Flash MXFP4/FP8
+   kernels, DSpark adaptive verification, and LMCache integration.
+
+2. vLLM (https://github.com/vllm-project/vllm) — Apache License 2.0.
+   The Python modules under overlays/ modify and extend vLLM's distributed
+   device_communicators and DeepSeek-V4.1 NVIDIA model runner.
+
+3. LMCache (https://github.com/LMCache/LMCache) — Apache License 2.0.
+   Provides the L1 host-SHM and L2 NVMe tiered prefix cache server.
+
+4. kaka86mm/glm53-tp4-nvlink-170hx (https://github.com/kaka86mm/glm53-tp4-nvlink-170hx)
+   — Apache License 2.0.
+   Provides the Dual-NV12 + cross-QPI HierNv12 v6 collective communication
+   architecture and flashless CMP 170HX NVLink unlock patch.
+
+5. Model Weights (not redistributed in this repository; retain original licenses):
+   - DeepSeek-V4.1-Flash (official unmodified MXFP4/FP8 checkpoint)

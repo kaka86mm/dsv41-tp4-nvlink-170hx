@@ -1,0 +1,67 @@
+{
+  "version": "v0.1.0",
+  "hardware": {
+    "gpus": "4x NVIDIA CMP 170HX 80GB (122/128/128/124 SMs, 79.30 GiB usable)",
+    "topology": "Dual-NV12 islands (GPU 0<->1 NUMA 0, GPU 2<->3 NUMA 1) + cross-socket QPI (no cross-island P2P), 4x PCIe Gen3 x16",
+    "power_limit_w": 270,
+    "vf_offset_mhz": 0,
+    "peak_temp_c": "73-76",
+    "thermal_slowdown_us": 0
+  },
+  "model": {
+    "checkpoint": "DeepSeek-V4.1-Flash-1017 (official unmodified MXFP4/FP8, 474 GiB)",
+    "max_model_len": 1048576,
+    "speculative": "DSpark k=5 adaptive verification",
+    "kv_tiers": {
+      "l0_gpu_tokens": "1,190,368-1,411,079",
+      "l1_ram_gib": 64,
+      "l2_nvme_gib": 500
+    }
+  },
+  "cold_prefill_tok_s": {
+    "baseline_230w_pynccl": {"64K": 7448, "128K": 7819, "256K": 7610, "512K": 7221},
+    "hiernv12_230w_bf16_8g_l1": {"64K": 9663, "128K": 9999, "256K": 9542, "512K": 8931},
+    "hiernv12_270w_bf16_64g_l1": {"64K": 9974.3, "128K": 9508.8, "256K": 8538.5, "512K": 8503.8},
+    "hiernv12_230w_dense_h2int8_64g_l1": {"64K": 10095.0, "128K": 10054.5, "256K": 9005.3, "512K": 8839.6},
+    "prod_270w_dense_h2int8_64g_l1": {"64K": 9802.7, "128K": 10288.7, "256K": 9569.6, "512K": 8370.5}
+  },
+  "decode_full_batch_tok_s": {
+    "baseline_230w_pynccl": {
+      "1": {"prose": 189.3, "code": 435.6, "counting": 485.6},
+      "2": {"prose": 328.9, "code": 674.0, "counting": 815.6},
+      "4": {"prose": 501.4, "code": 1038.8, "counting": 1303.7},
+      "8": {"prose": 634.5, "code": 1521.4, "counting": 1932.2},
+      "16": {"prose": 957.0, "code": 2068.9, "counting": 2431.4},
+      "32": {"prose": 1324.1, "code": 2476.0, "counting": 2816.6}
+    },
+    "270w_pow2_before_dense_buckets": {
+      "1": {"prose": 214.6, "code": 521.0, "counting": 583.6},
+      "3": {"prose": 444.1, "code": 974.6, "counting": 1182.0},
+      "6": {"prose": 735.4, "code": 1378.7, "counting": 1798.8},
+      "12": {"prose": 1008.4, "code": 1947.2, "counting": 2386.5},
+      "16": {"prose": 1239.0, "code": 2488.1, "counting": 3043.9},
+      "24": {"prose": 1363.2, "code": 2178.2, "counting": 2487.5},
+      "32": {"prose": 1718.5, "code": 2845.4, "counting": 3213.0}
+    },
+    "prod_270w_dense_h2int8_64g_l1": {
+      "1": {"prose": 211.9, "code": 525.3, "counting": 576.9, "step_ms_prose": 9.65},
+      "2": {"prose": 385.1, "code": 765.8, "counting": 948.5, "step_ms_prose": 11.50},
+      "3": {"prose": 518.5, "code": 972.0, "counting": 1255.6, "step_ms_prose": 12.33},
+      "4": {"prose": 598.1, "code": 1139.8, "counting": 1542.8, "step_ms_prose": 13.47},
+      "6": {"prose": 800.8, "code": 1502.1, "counting": 1922.2, "step_ms_prose": 15.30},
+      "8": {"prose": 944.5, "code": 1811.8, "counting": 2292.1, "step_ms_prose": 17.04},
+      "12": {"prose": 1084.0, "code": 2183.3, "counting": 2623.7, "step_ms_prose": 21.30},
+      "16": {"prose": 1234.3, "code": 2393.2, "counting": 2982.5, "step_ms_prose": 21.52},
+      "24": {"prose": 1514.0, "code": 2494.2, "counting": 2898.5, "step_ms_prose": 25.99},
+      "32": {"prose": 1697.8, "code": 3004.8, "counting": 3395.2, "step_ms_prose": 31.20}
+    }
+  },
+  "verification": {
+    "needle_81k": "PASS (TITAN-8924-ZETA)",
+    "needle_105k": "PASS (HELIOS-9517-APEX, L2 NVMe reboot hit: 1.87s / 56,574 tok/s)",
+    "multimodal_cold_s": 0.979,
+    "lmcache_l1_prefix_hit_speedup": "13.6x (4.106s -> 0.302s)",
+    "oom_and_error_count": 0,
+    "xid_count": 0
+  }
+}
