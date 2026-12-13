@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Build both SM80 shared libraries from source and verify 0-byte register spill
+# across all compiled kernels via `ptxas -v`:
+#   1. overlays/libmxfp4_bf16tc.so  (Track B-v2 original 12-kernel BF16-TC MoE)
+#   2. overlays/libsm80_kernels.so  (Minimal 4-module HDLAB SM80 suite + _ext)
+#
+# Usage:
+#   bash kernels/build.sh                  # builds inside $VLLM_IMAGE via docker
+#   BUILD_NATIVE=1 bash kernels/build.sh   # builds directly with local nvcc
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+VLLM_IMAGE="${VLLM_IMAGE:-ghcr.io/canoziia/vllm-sm80:latest}"
+GENCODE="${GENCODE:--gencode arch=compute_80,code=sm_80}"
+
+if [ "${BUILD_NATIVE:-0}" != "1" ]; then
+  exec docker run --rm \
+    -e BUILD_NATIVE=1 \
+    -e GENCODE="${GENCODE}" \
+    -v "${REPO_DIR}:/src" \
+    --entrypoint bash \
+    "${VLLM_IMAGE}" \
+    -lc "cd /src && bash kernels/build.sh"
+fi
+
+LOG_B2="${SCRIPT_DIR}/build_bf16tc.log"
+LOG_HD="${SCRIPT_DIR}/build_hdlab_sm80.log"
+trap 'rm -f "${LOG_B2}" "${LOG_HD}"' EXIT
+
+echo "=== [1/2] Building overlays/libmxfp4_bf16tc.so (Track B-v2, 12 kernels) ==="
+nvcc -O3 -std=c++17 ${GENCODE} -Xcompiler -fPIC -Xptxas=-v -shared \
+  "${SCRIPT_DIR}/mxfp4_bf16tc_sm80.cu" \
+  -o "${REPO_DIR}/overlays/libmxfp4_bf16tc.so" 2>&1 | tee "${LOG_B2}"
+
+echo "=== [2/2] Building overlays/libsm80_kernels.so (HDLAB SM80 subset + _ext) ==="
+make -C "${SCRIPT_DIR}/hdlab_sm80" clean
+make -C "${SCRIPT_DIR}/hdlab_sm80" -j"$(nproc)" GENCODE="${GENCODE}" 2>&1 | tee "${LOG_HD}"
+cp "${SCRIPT_DIR}/hdlab_sm80/libsm80_kernels.so" "${REPO_DIR}/overlays/libsm80_kernels.so"
+make -C "${SCRIPT_DIR}/hdlab_sm80" clean
+
+echo "=== Verifying strict 0-byte stack/spill across all built SM80 kernels ==="
+python3 - "${LOG_B2}" "${LOG_HD}" <<'PY'
+import re, sys
+
+bad = []
+total = 0
+for path in sys.argv[1:]:
+    text = open(path, encoding="utf-8", errors="replace").read()
+    for m in re.finditer(
+        r"(\d+) bytes stack frame, (\d+) bytes spill stores, (\d+) bytes spill loads",
+        text,
+    ):
+        total += 1
+        st, ss, sl = map(int, m.groups())
+        if st or ss or sl:
+            bad.append((path, st, ss, sl))
+
+if total == 0:
+    raise SystemExit("ERROR: no ptxas kernel reports found in build logs")
+if bad:
+    for item in bad:
+        print(f"SPILL DETECTED: {item}", file=sys.stderr)
+    raise SystemExit(f"ERROR: {len(bad)}/{total} kernels had non-zero stack/spill")
+print(f"OK: {total}/{total} compiled SM80 kernels verified 0 B stack / 0 B spill.")
+PY
+
+rm -f "${LOG_B2}" "${LOG_HD}"
+ls -lh "${REPO_DIR}/overlays/libmxfp4_bf16tc.so" "${REPO_DIR}/overlays/libsm80_kernels.so"

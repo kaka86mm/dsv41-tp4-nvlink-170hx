@@ -4,7 +4,10 @@
 cache/
 lmcache-l2/
 *.jsonl
+!benchmarks/results/*.jsonl
 *.log
+*.o
+*.so
 __pycache__/
 *.pyc
 .DS_Store

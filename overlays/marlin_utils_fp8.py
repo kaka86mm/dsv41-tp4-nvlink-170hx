@@ -1,0 +1,722 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+
+import torch
+
+import vllm._custom_ops as ops
+from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.utils.marlin_utils import (
+    USE_FP32_REDUCE_DEFAULT,
+    marlin_moe_padded_intermediate,
+    marlin_pad_dim,
+    marlin_pad_qweight,
+    marlin_pad_scales,
+    marlin_padded_nk,
+    marlin_permute_bias,
+    marlin_permute_scales,
+    marlin_repacked_nk,
+    marlin_unpad_output,
+    should_use_atomic_add_reduce,
+)
+from vllm.model_executor.utils import replace_parameter
+from vllm.platforms import current_platform
+from vllm.scalar_type import scalar_types
+
+logger = init_logger(__name__)
+
+
+def is_fp8_marlin_supported():
+    return current_platform.has_device_capability(75)
+
+
+def fp8_fused_exponent_bias_into_scales(scales):
+    fp8_exponent = 4
+    if scales.dtype == torch.half:
+        target_exponent = 5
+    elif scales.dtype == torch.bfloat16:
+        target_exponent = 8
+    # exponent_bias_fp16 = 2 ** 4 - 2 ** 3 = 8
+    # exponent_bias_bf16 = 2 ** 7 - 2 ** 3 = 120
+    exponent_bias = 2 ** (target_exponent - 1) - 2 ** (fp8_exponent - 1)
+    s = torch.ones_like(scales) * 2
+    s = s**exponent_bias
+    return scales * s
+
+
+def apply_fp8_marlin_linear(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    workspace: torch.Tensor | None,
+    size_n: int,
+    size_k: int,
+    bias: torch.Tensor | None,
+    use_fp32_reduce: bool = USE_FP32_REDUCE_DEFAULT,
+) -> torch.Tensor:
+    # For GPUs that lack FP8 hardware support, we can leverage the
+    # Marlin kernel for fast weight-only FP8 quantization
+
+    reshaped_x = input.reshape(-1, input.shape[-1])
+    out_shape = input.shape[:-1] + (size_n,)
+
+    padded_n, padded_k = marlin_repacked_nk(weight, num_bits=8)
+    reshaped_x = marlin_pad_dim(reshaped_x, size_k, padded_k)
+
+    use_atomic_add = should_use_atomic_add_reduce(
+        m=reshaped_x.size(0),
+        n=padded_n,
+        k=padded_k,
+        device=input.device,
+        dtype=input.dtype,
+    )
+
+    output = torch.ops.vllm.marlin_gemm(
+        a=reshaped_x,
+        b_q_weight=weight,
+        b_bias=bias,
+        b_scales=weight_scale,
+        global_scale=None,
+        b_zeros=None,
+        workspace=workspace,
+        b_q_type_id=scalar_types.float8_e4m3fn.id,
+        size_m=reshaped_x.size(0),
+        size_n=padded_n,
+        size_k=padded_k,
+        use_atomic_add=use_atomic_add,
+        use_fp32_reduce=use_fp32_reduce,
+    )
+
+    output = marlin_unpad_output(output, size_n, padded_n)
+    return output.reshape(out_shape)
+
+
+def prepare_fp8_layer_for_marlin(
+    layer: torch.nn.Module,
+    size_k_first: bool = True,
+) -> None:
+    logger.warning_once(
+        "Your GPU does not have native support for FP8 computation but "
+        "FP8 quantization is being used. Weight-only FP8 compression will "
+        "be used leveraging the Marlin kernel. This may degrade "
+        "performance for compute-heavy workloads."
+    )
+    part_size_n = layer.output_size_per_partition
+    part_size_k = layer.input_size_per_partition
+    weight_block_size = getattr(layer, "weight_block_size", None)
+    group_size = -1 if weight_block_size is None else weight_block_size[1]
+    padded_n, padded_k = marlin_padded_nk(part_size_n, part_size_k, group_size)
+
+    if size_k_first:
+        assert layer.weight.shape == (part_size_k, part_size_n)
+    else:
+        assert layer.weight.shape == (part_size_n, part_size_k)
+
+    # WEIGHT
+    # Repack weights to marlin format
+    qweight = pack_fp8_to_int32(layer.weight, size_k_first)
+    if not size_k_first:
+        qweight = qweight.T.contiguous()
+    qweight = marlin_pad_qweight(qweight, part_size_n, part_size_k, padded_n, padded_k)
+
+    marlin_qweight = ops.gptq_marlin_repack(
+        b_q_weight=qweight,
+        size_k=padded_k,
+        size_n=padded_n,
+        num_bits=8,
+    )
+    replace_parameter(layer, "weight", marlin_qweight)
+
+    # WEIGHT SCALES
+    # Permute scales
+    if "weight_scale" in dir(layer):
+        scales = layer.weight_scale.to(layer.orig_dtype)
+    elif "weight_scale_inv" in dir(layer):
+        scales = layer.weight_scale_inv.to(layer.orig_dtype)
+
+    # marlin kernel only support channel-wise and group-wise quantization
+    # we need to convert the scales
+    if weight_block_size is None:
+        logical_widths = getattr(layer, "logical_widths", [])
+        if scales.nelement() == 1:
+            # tensor-wise quantization -> channel-wise quantization
+            # (1, 1) =>(repeat)=> (1, size_n)
+            scales = scales.view(1, 1).repeat_interleave(part_size_n, 1)
+        elif scales.nelement() == len(logical_widths):
+            # tensor-wise quantization with logical_widths ->
+            #    channel-wise quantization
+            assert sum(logical_widths) == part_size_n, (
+                f"Sum of logical_widths ({sum(logical_widths)}) must be equal "
+                f"to part_size_n ({part_size_n})"
+            )
+            lw_tensor = scales.new_tensor(logical_widths, dtype=torch.int64)
+            scales = scales.view(1, -1).repeat_interleave(lw_tensor, dim=1)
+        elif scales.nelement() > 1 and scales.nelement() != part_size_n:
+            assert part_size_n % scales.nelement() == 0
+            s_size = scales.nelement()
+            # tensor-wise quantization (for gate-up proj)
+            #     -> channel-wise quantization
+            # (1, s_size) =>(repeat)=> (1, size_n)
+            scales = scales.view(1, s_size)
+            scales = scales.repeat_interleave(part_size_n // s_size, 1)
+        else:
+            # channel-wise quantization
+            # (1, size_n)
+            scales = scales.view(1, part_size_n)
+    else:
+        # block-wise quantization -> group-wise quantization
+        # (size_k // block_size[1], ceil(size_n / block_size[0]))
+        #  =>(repeat)=> (size_k // block_size[1], size_n)
+        if not size_k_first:
+            scales = scales.T.contiguous()
+        block_n = weight_block_size[0]
+        scales = scales.repeat_interleave(block_n, 1)
+        # size_n may not divisible by block_size[0]
+        scales = scales[:, :part_size_n]
+
+    scales = marlin_pad_scales(
+        scales, part_size_n, part_size_k, padded_n, padded_k, group_size
+    )
+    marlin_scales = marlin_permute_scales(
+        s=scales, size_k=padded_k, size_n=padded_n, group_size=group_size
+    )
+    marlin_scales = fp8_fused_exponent_bias_into_scales(marlin_scales)
+    if hasattr(layer, "weight_scale"):
+        replace_parameter(layer, "weight_scale", marlin_scales)
+    elif hasattr(layer, "weight_scale_inv"):
+        replace_parameter(layer, "weight_scale_inv", marlin_scales)
+
+    if hasattr(layer, "bias") and layer.bias is not None:
+        assert layer.bias.shape == (part_size_n,)
+        bias = marlin_permute_bias(marlin_pad_dim(layer.bias, part_size_n, padded_n))
+        replace_parameter(layer, "bias", bias)
+
+
+def _moe_pad_shard_rows(x: torch.Tensor, n: int, padded_n: int) -> torch.Tensor:
+    """Zero-pad each gate/up shard of a `(E, 2 * n, ...)` tensor to padded_n
+    rows. FP8 zero decodes to 0.0, so the padded rows contribute nothing."""
+    if padded_n == n:
+        return x
+    e = x.size(0)
+    rest = x.shape[2:]
+    x = x.view(e, 2, n, *rest)
+    x = torch.nn.functional.pad(x, (0, 0) * len(rest) + (0, padded_n - n))
+    return x.reshape(e, 2 * padded_n, *rest)
+
+
+def _moe_pad_last(x: torch.Tensor, n: int, padded_n: int) -> torch.Tensor:
+    """Zero-pad the last dim of a `(E, ..., n)` tensor to padded_n."""
+    if padded_n == n:
+        return x
+    return torch.nn.functional.pad(x, (0, padded_n - n))
+
+
+def prepare_fp8_moe_layer_for_marlin(
+    layer: torch.nn.Module,
+    w13_weight: torch.Tensor,
+    w2_weight: torch.Tensor,
+    w13_weight_scale: torch.Tensor,
+    w2_weight_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Shuffle weights and scales into marlin format."""
+    logger.warning_once(
+        "Your GPU does not have native support for FP8 computation but "
+        "FP8 quantization is being used. Weight-only FP8 compression will "
+        "be used leveraging the Marlin kernel. This may degrade "
+        "performance for compute-heavy workloads."
+    )
+    e = layer.num_experts
+    k = layer.hidden_size
+    n = layer.intermediate_size_per_partition
+    w13_n = w13_weight.size(1)
+    weight_block_size = getattr(layer, "weight_block_size", None)
+    group_size = -1 if weight_block_size is None else weight_block_size[1]
+
+    # Pad a tile-misaligned intermediate size to a valid Marlin thread tile.
+    # FP8 zero decodes to 0.0, so padded weights drop out; the converted scales
+    # are padded to match below (the padded values are irrelevant).
+    padded_n = marlin_moe_padded_intermediate(n, group_size)
+    if padded_n != n:
+        w13_weight = _moe_pad_shard_rows(w13_weight, n, padded_n)
+        w2_weight = _moe_pad_last(w2_weight, n, padded_n)
+
+    # WEIGHT
+    # Repack weights to marlin format
+    def repack_weight(name: str, weight: torch.Tensor) -> torch.Tensor:
+        tensor_list = []
+        size_n, size_k = weight.size(1), weight.size(2)
+        for i in range(e):
+            qweight = pack_fp8_to_int32(weight[i], size_k_first=False)
+            qweight = qweight.T.contiguous()
+
+            marlin_qweight = ops.gptq_marlin_repack(
+                b_q_weight=qweight, size_k=size_k, size_n=size_n, num_bits=8
+            )
+            tensor_list.append(marlin_qweight)
+
+        return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+
+    w13_weight = repack_weight("w13", w13_weight)
+    w2_weight = repack_weight("w2", w2_weight)
+
+    # WEIGHT SCALES
+    # Permute scales (convert at the original size, then pad to the tile).
+    def permute_scales(scales: torch.Tensor, name: str) -> torch.Tensor:
+        scales = scales.to(layer.orig_dtype)
+        tensor_list = []
+        if "w13" in name:
+            size_n, size_k = w13_n, k
+        else:
+            size_n, size_k = k, n
+
+        # marlin kernel only support channel-wise and group-wise quantization
+        # we need to convert the scales
+        if weight_block_size is None:
+            if scales.nelement() == e:
+                # tensor-wise quantization -> channel-wise quantization
+                # (e, 1, 1) =>(repeat)=> (e, 1, size_n)
+                scales = scales.view(e, 1, 1).repeat_interleave(size_n, 2)
+            elif scales.nelement() > e and scales.nelement() != e * size_n:
+                assert (e * size_n) % scales.nelement() == 0
+                s_size = scales.nelement() // e
+                # tensor-wise quantization (for gate-up proj)
+                #     -> channel-wise quantization
+                # (e, 1, s_size) =>(repeat)=> (e, 1, size_n)
+                scales = scales.view(e, 1, s_size)
+                scales = scales.repeat_interleave(size_n // s_size, 2)
+            else:
+                # channel-wise quantization
+                # (e, 1, size_n)
+                scales = scales.view(e, 1, size_n)
+        else:
+            # block-wise quantization -> group-wise quantization
+            # (e, size_k // block_size[1], ceil(size_n / block_size[0]))
+            #  =>(repeat)=> (e, size_k // block_size[1], size_n)
+            scales = scales.permute(0, 2, 1)
+            block_n = weight_block_size[0]
+            scales = scales.repeat_interleave(block_n, 2)
+            # size_n may not divisible by block_size[0]
+            scales = scales[..., :size_n].contiguous()
+
+        # Pad the converted (E, G, size_n) scales to the padded thread tile.
+        if padded_n != n:
+            if "w13" in name:
+                g = scales.size(1)
+                scales = scales.view(e, g, 2, n)
+                scales = torch.nn.functional.pad(scales, (0, padded_n - n))
+                scales = scales.reshape(e, g, 2 * padded_n)
+                size_n = 2 * padded_n
+            else:
+                if group_size > 0:
+                    pad_groups = (padded_n - n) // group_size
+                    scales = torch.nn.functional.pad(scales, (0, 0, 0, pad_groups))
+                size_k = padded_n
+
+        for i in range(e):
+            marlin_scales = marlin_permute_scales(
+                s=scales[i], size_k=size_k, size_n=size_n, group_size=group_size
+            )
+            tensor_list.append(marlin_scales)
+
+        scales = torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+        scales = fp8_fused_exponent_bias_into_scales(scales)
+        return scales
+
+    w13_weight_scale = permute_scales(w13_weight_scale, "w13")
+    w2_weight_scale = permute_scales(w2_weight_scale, "w2")
+
+    return w13_weight, w2_weight, w13_weight_scale, w2_weight_scale
+
+
+def pack_fp8_to_int32(
+    fp8_tensor: torch.Tensor, size_k_first: bool = True
+) -> torch.Tensor:
+    """Repack FP8 weights to gptq format (packed int32 elements)."""
+    assert fp8_tensor.dtype == torch.float8_e4m3fn
+    assert fp8_tensor.ndim == 2
+
+    fp8_tensor = fp8_tensor.T if size_k_first else fp8_tensor
+    fp8_tensor = fp8_tensor.contiguous()
+    # fp8_tensor is contiguous and have shape (N, K) now
+    # with `.view(torch.int32)`, it become (N, K // 4)
+    int32_tensor = fp8_tensor.view(torch.int32)
+    return int32_tensor.T.contiguous() if size_k_first else int32_tensor
+
+
+def mxfp8_marlin_process_scales(marlin_scales: torch.Tensor) -> torch.Tensor:
+    """Reorder scales for e8m0 kernel layout and convert to float8_e8m0fnu."""
+    # fit the layout of fp8 dequantization
+    marlin_scales = marlin_scales.view(-1, 4)[:, [0, 2, 1, 3]].view(
+        marlin_scales.size(0), -1
+    )
+    marlin_scales = marlin_scales.to(torch.float8_e8m0fnu)
+    return marlin_scales
+
+
+_DEQUANT_BF16_SCRATCH: dict[tuple[int | None, int], torch.Tensor] = {}
+_DEQUANT_LAST_KEY: dict[tuple[int | None, int], tuple[int, int, int, int]] = {}
+
+
+def get_dequant_mxfp8_scratch(
+    dev: torch.device,
+    size_n: int,
+    size_k: int,
+    weight: torch.Tensor | None = None,
+    weight_scale: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, bool]:
+    key = (dev.index, torch.cuda.current_stream(dev).cuda_stream)
+    need = size_n * size_k
+    buf = _DEQUANT_BF16_SCRATCH.get(key)
+    w_tag = (
+        (weight.data_ptr(), weight_scale.data_ptr(), size_n, size_k)
+        if weight is not None and weight_scale is not None
+        else None
+    )
+    if buf is not None and buf.numel() >= need and w_tag is not None:
+        if _DEQUANT_LAST_KEY.get(key) == w_tag:
+            return buf[:need].view(size_n, size_k), True
+    if buf is None or buf.numel() < need:
+        # Cap initial/grown size on the default stream to cover largest TP=4
+        # DSV4.1 MXFP8 weight (5120 x 4096 = 20,971,520 bf16 = 40.0 MiB) in one
+        # allocation; auxiliary streams (e.g. 5.6 MiB compressor) allocate exact need.
+        is_def = (
+            torch.cuda.current_stream(dev).cuda_stream
+            == torch.cuda.default_stream(dev).cuda_stream
+        )
+        alloc = max(need, 20_971_520) if is_def else need
+        buf = torch.empty((alloc,), dtype=torch.bfloat16, device=dev)
+        _DEQUANT_BF16_SCRATCH[key] = buf
+    if w_tag is not None:
+        _DEQUANT_LAST_KEY[key] = w_tag
+    else:
+        _DEQUANT_LAST_KEY.pop(key, None)
+    return buf[:need].view(size_n, size_k), False
+
+
+_HDLAB_LT_LIB = None
+_HDLAB_LT_WS = {}
+_HDLAB_LT_LOGGED = False
+
+
+def hdlab_bf16_mm_lt_nt(
+    x_2d: torch.Tensor,
+    w_bf16: torch.Tensor,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Hybrid prefill BF16 NT GEMM: hdlab per-(dev,M,N,K) cached cublasLtMatmul
+    auto-tuner reusing PyTorch cuBLAS handle (0 extra context VRAM, 256 KiB ws)."""
+    global _HDLAB_LT_LIB, _HDLAB_LT_LOGGED
+    import os
+    m, k = x_2d.shape
+    n = w_bf16.shape[0]
+    if (
+        os.environ.get("VLLM_HDLAB_CUBLASLT_PREFILL", "0") == "1"
+        and m >= 768
+        and ((m & 255) == 0 or m in (1344, 2752))
+        and (n & 7) == 0
+        and (k & 7) == 0
+        and x_2d.dtype == torch.bfloat16
+        and w_bf16.dtype == torch.bfloat16
+        and w_bf16.is_contiguous()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        if _HDLAB_LT_LIB is None:
+            import ctypes as _ct
+            _so = os.environ.get("HDLAB_SM80_KERNELS_LIB", "/opt/hdlab/libsm80_kernels.so")
+            if os.path.isfile(_so):
+                _lib = _ct.CDLL(_so)
+                if hasattr(_lib, "sm80_bf16_gemm_lt_nt_ext"):
+                    _lib.sm80_bf16_gemm_lt_nt_ext.argtypes = [
+                        _ct.c_void_p, _ct.c_void_p, _ct.c_void_p,
+                        _ct.c_int, _ct.c_int, _ct.c_int,
+                        _ct.c_void_p, _ct.c_void_p, _ct.c_int, _ct.c_void_p,
+                    ]
+                    _lib.sm80_bf16_gemm_lt_nt_ext.restype = _ct.c_int
+                    _HDLAB_LT_LIB = _lib
+                else:
+                    _HDLAB_LT_LIB = False
+            else:
+                _HDLAB_LT_LIB = False
+        if _HDLAB_LT_LIB:
+            x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+            if (x_c.data_ptr() & 15) == 0 and (w_bf16.data_ptr() & 15) == 0:
+                use_out = (
+                    out is not None
+                    and out.dtype == torch.bfloat16
+                    and out.is_contiguous()
+                    and out.numel() == m * n
+                    and (out.data_ptr() & 15) == 0
+                )
+                out_2d = out.view(m, n) if use_out else torch.empty((m, n), dtype=torch.bfloat16, device=x_c.device)
+                _didx = x_c.device.index
+                _ws = _HDLAB_LT_WS.get(_didx)
+                if _ws is None:
+                    _ws = torch.empty((262144,), dtype=torch.uint8, device=x_c.device)
+                    _HDLAB_LT_WS[_didx] = _ws
+                st = torch.cuda.current_stream(x_c.device).cuda_stream
+                blas_h = torch.cuda.current_blas_handle()
+                rc = _HDLAB_LT_LIB.sm80_bf16_gemm_lt_nt_ext(
+                    x_c.data_ptr(), w_bf16.data_ptr(), out_2d.data_ptr(),
+                    int(m), int(n), int(k), blas_h, _ws.data_ptr(), 262144, st,
+                )
+                if rc == 0:
+                    if not _HDLAB_LT_LOGGED:
+                        _HDLAB_LT_LOGGED = True
+                        from vllm.logger import init_logger as _hd_init_logger
+                        _hd_init_logger(__name__).info(
+                            "VLLM_HDLAB_CUBLASLT_PREFILL ACTIVE (0-VRAM ext handle): M=%d N=%d K=%d",
+                            m, n, k,
+                        )
+                    return out_2d
+    if (
+        out is not None
+        and out.dtype == torch.bfloat16
+        and out.is_contiguous()
+        and out.numel() == m * n
+    ):
+        torch.mm(x_2d, w_bf16.t(), out=out.view(m, n))
+        return out.view(m, n)
+    return torch.mm(x_2d, w_bf16.t())
+
+def apply_mxfp8_marlin_linear(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    workspace: torch.Tensor | None,
+    size_n: int,
+    size_k: int,
+    bias: torch.Tensor | None = None,
+    use_fp32_reduce: bool = USE_FP32_REDUCE_DEFAULT,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    import os
+
+    reshaped_x = input.reshape(-1, input.shape[-1])
+    out_shape = input.shape[:-1] + (size_n,)
+
+    if (
+        reshaped_x.shape[0] >= 768
+        and bias is None
+        and reshaped_x.dtype == torch.bfloat16
+        and reshaped_x.shape[1] == size_k
+        and os.environ.get("VLLM_DSV41_PREFILL_MXFP8_CUBLAS", "0") == "1"
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from vllm.model_executor.layers.fused_moe.dsv4_mxfp4_decode import _ops_r2
+
+        r2 = _ops_r2()
+        if r2 is not None and hasattr(r2, "dequant_marlin_mxfp8"):
+            w_bf16, cached = get_dequant_mxfp8_scratch(
+                reshaped_x.device, size_n, size_k, weight, weight_scale
+            )
+            if not cached:
+                r2.dequant_marlin_mxfp8(weight, weight_scale, w_bf16, size_n, size_k)
+            return hdlab_bf16_mm_lt_nt(reshaped_x, w_bf16, out=out).reshape(out_shape)
+
+    padded_n, padded_k = marlin_repacked_nk(weight, num_bits=8)
+    reshaped_x = marlin_pad_dim(reshaped_x, size_k, padded_k)
+
+    use_atomic_add = should_use_atomic_add_reduce(
+        m=reshaped_x.size(0),
+        n=padded_n,
+        k=padded_k,
+        device=input.device,
+        dtype=input.dtype,
+    )
+
+    output = torch.ops.vllm.marlin_gemm(
+        a=reshaped_x,
+        b_q_weight=weight,
+        b_bias=bias,
+        b_scales=weight_scale,
+        global_scale=None,
+        b_zeros=None,
+        workspace=workspace,
+        b_q_type_id=scalar_types.float8_e4m3fn.id,
+        size_m=reshaped_x.size(0),
+        size_n=padded_n,
+        size_k=padded_k,
+        use_atomic_add=use_atomic_add,
+        use_fp32_reduce=use_fp32_reduce,
+    )
+
+    output = marlin_unpad_output(output, size_n, padded_n)
+    return output.reshape(out_shape)
+
+
+def prepare_mxfp8_layer_for_marlin(layer: torch.nn.Module) -> None:
+    """Repack MXFP8 weights and scales into Marlin kernel format.
+
+    Expects the layer to have:
+      - weight: [N, K] float8_e4m3fn
+      - weight_scale: [N, K//32] uint8 (e8m0 encoded)
+      - input_size_per_partition / output_size_per_partition
+    """
+    part_size_n = layer.output_size_per_partition
+    part_size_k = layer.input_size_per_partition
+    group_size = 32  # MX standard block size
+    padded_n, padded_k = marlin_padded_nk(part_size_n, part_size_k, group_size)
+
+    # WEIGHT - repack FP8 weights to Marlin format
+    qweight = pack_fp8_to_int32(layer.weight, size_k_first=False)
+    qweight = qweight.T.contiguous()
+    qweight = marlin_pad_qweight(qweight, part_size_n, part_size_k, padded_n, padded_k)
+
+    marlin_qweight = ops.gptq_marlin_repack(
+        b_q_weight=qweight,
+        size_k=padded_k,
+        size_n=padded_n,
+        num_bits=8,
+    )
+    replace_parameter(layer, "weight", marlin_qweight)
+
+    # WEIGHT SCALES
+    # Convert uint8 scales -> e8m0fnu -> param_dtype for permutation
+    # Scales are [N, K//32], need [K//32, N] for marlin_permute_scales
+    param_dtype = torch.get_default_dtype()
+    scales = layer.weight_scale.data[:part_size_n, : part_size_k // group_size]
+    scales = scales.contiguous()
+    scales = scales.view(torch.float8_e8m0fnu).to(param_dtype)
+    scales = scales.T.contiguous()
+    scales = marlin_pad_scales(
+        scales, part_size_n, part_size_k, padded_n, padded_k, group_size
+    )
+
+    # Permute scales to Marlin layout
+    marlin_scales = marlin_permute_scales(
+        s=scales,
+        size_k=padded_k,
+        size_n=padded_n,
+        group_size=group_size,
+    )
+
+    # Reorder for e8m0 kernel layout and convert back to e8m0fnu
+    marlin_scales = mxfp8_marlin_process_scales(marlin_scales)
+    replace_parameter(layer, "weight_scale", marlin_scales)
+
+    # BIAS
+    if hasattr(layer, "bias") and layer.bias is not None:
+        assert layer.bias.shape == (part_size_n,)
+        bias = marlin_permute_bias(marlin_pad_dim(layer.bias, part_size_n, padded_n))
+        replace_parameter(layer, "bias", bias)
+
+
+def prepare_mxfp8_moe_layer_for_marlin(
+    layer: torch.nn.Module,
+    w13: torch.Tensor,
+    w2: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2_scale: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Repack MXFP8 MoE weights and scales into Marlin kernel format.
+
+    Args:
+        layer: MoE layer.
+        w13: [E, 2*N, K] float8_e4m3fn weights.
+        w2:  [E, K, N] float8_e4m3fn weights.
+        w13_scale: [E, 2*N, K//32] uint8 e8m0 scales.
+        w2_scale:  [E, K, N//32] uint8 e8m0 scales.
+
+    Returns:
+        (w13, w2, w13_scale, w2_scale) in Marlin format.
+
+    """
+    group_size = 32
+    e = w13.shape[0]
+    k = w13.shape[2]
+    n = w2.shape[2]
+
+    # Pad a tile-misaligned intermediate size to a valid Marlin thread tile.
+    padded_n = marlin_moe_padded_intermediate(n, group_size)
+    if padded_n != n:
+        w13 = _moe_pad_shard_rows(w13, n, padded_n)
+        w13_scale = _moe_pad_shard_rows(w13_scale, n, padded_n)
+        w2 = _moe_pad_last(w2, n, padded_n)
+        w2_scale = _moe_pad_last(w2_scale, n // group_size, padded_n // group_size)
+        n = padded_n
+    w13_n = w13.shape[1]
+
+    param_dtype = torch.get_default_dtype()
+
+    def repack_weight(weight: torch.Tensor, name: str) -> torch.Tensor:
+        if "w13" in name:
+            size_n, size_k = w13_n, k
+        else:
+            size_n, size_k = k, n
+
+        assert weight.shape == (e, size_n, size_k)
+
+        tensor_list = []
+        for i in range(e):
+            qweight = pack_fp8_to_int32(weight[i], size_k_first=False)
+            qweight = qweight.T.contiguous()
+            marlin_qweight = ops.gptq_marlin_repack(
+                b_q_weight=qweight,
+                size_k=size_k,
+                size_n=size_n,
+                num_bits=8,
+            )
+            tensor_list.append(marlin_qweight)
+        return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+
+    w13 = repack_weight(w13, "w13")
+    w2 = repack_weight(w2, "w2")
+
+    def permute_scales(scales: torch.Tensor, name: str) -> torch.Tensor:
+        if "w13" in name:
+            size_n, size_k = w13_n, k
+        else:
+            size_n, size_k = k, n
+
+        tensor_list = []
+        for i in range(e):
+            s = scales[i][:size_n, : size_k // group_size].contiguous()
+            s = s.view(torch.float8_e8m0fnu).to(param_dtype)
+            s = s.T.contiguous()
+            marlin_s = marlin_permute_scales(
+                s=s,
+                size_k=size_k,
+                size_n=size_n,
+                group_size=group_size,
+            )
+            marlin_s = mxfp8_marlin_process_scales(marlin_s)
+            tensor_list.append(marlin_s)
+        return torch.cat([x.unsqueeze(0) for x in tensor_list], 0)
+
+    w13_scale = permute_scales(w13_scale, "w13")
+    w2_scale = permute_scales(w2_scale, "w2")
+
+    return w13, w2, w13_scale, w2_scale
+
+
+def marlin_quant_fp8_torch(weight, group_size):
+    size_n, size_k = weight.shape
+    if group_size != -1:
+        scales = weight.view(size_n, -1, group_size).abs().max(-1)[0] / 448
+        repeated_scales = scales.repeat_interleave(group_size, 1)
+        fp8_weight = (weight / repeated_scales).to(torch.float8_e4m3fn)
+        weight_ref = fp8_weight.to(weight.dtype) * repeated_scales
+    else:
+        scales = weight.view(size_n, 1, group_size).abs().max(-1)[0] / 448
+        repeated_scales = scales.repeat_interleave(size_k, 1)
+        fp8_weight = (weight / repeated_scales).to(torch.float8_e4m3fn)
+        weight_ref = fp8_weight.to(weight.dtype) * repeated_scales
+
+    packed_weight = pack_fp8_to_int32(fp8_weight, False).T.contiguous()
+    marlin_qweight = ops.gptq_marlin_repack(
+        b_q_weight=packed_weight,
+        size_k=size_k,
+        size_n=size_n,
+        num_bits=8,
+    )
+
+    marlin_scales = marlin_permute_scales(
+        s=scales.T,
+        size_k=size_k,
+        size_n=size_n,
+        group_size=group_size,
+    )
+
+    marlin_scales = fp8_fused_exponent_bias_into_scales(marlin_scales)
+
+    return weight_ref.T, marlin_qweight, marlin_scales

@@ -1550,8 +1550,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 from .specialized_decode.ampere.indexer import init_ampere_all_gather
 
                 init_ampere_all_reduce(vllm_config)
-                # The row-sharded indexers' gathers need the same peer access.
-                init_ampere_all_gather(vllm_config)
+                # The row-sharded indexers' gathers need full-mesh P2P peer access;
+                # skip when HierNv12 v9 adapter is active across Dual-NV12 islands.
+                from .ops import mhc as _mhc_ops
+                if not getattr(_mhc_ops._ampere_all_reduce, "is_hier_v9", False):
+                    init_ampere_all_gather(vllm_config)
         elif ampere_ar_supported:
             # Backbone uses sequence parallelism (e.g. TP2 x DP3 x EP6), but
             # local TP peers still support Lamport P2P for DSpark (EP=1, SP=False),
@@ -1564,7 +1567,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             from .specialized_decode.ampere.indexer import init_ampere_all_gather
 
             init_ampere_all_reduce(vllm_config)
-            init_ampere_all_gather(vllm_config)
+            # Site 2 of the same guard: the indexer gathers need full-mesh P2P
+            # peer access, which HierNv12 v9 does not have across Dual-NV12
+            # islands either -- skip them for the v9 adapter exactly like
+            # site 1 of this wiring does.
+            from .ops import mhc as _mhc_ops
+            if not getattr(_mhc_ops._ampere_all_reduce, "is_hier_v9", False):
+                init_ampere_all_gather(vllm_config)
             if self.use_sequence_parallel:
                 tp_size = get_tensor_model_parallel_world_size()
                 max_cg = max(
@@ -2450,6 +2459,20 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         r = tp_group.rank_in_group
         tp_dev_group = tp_group.device_group
         dma = self._pcie_dma_ring
+        # Track A: ride the HierNv12 host collectives when the copy-engine ring
+        # is not installed. Every supports_* predicate below is a pure function
+        # of dtype/nbytes, so all TP ranks branch identically.
+        if dma is None and os.environ.get("VLLM_HIER_PREFILL_RS_AG", "1") == "1":
+            _hostshm = getattr(
+                getattr(tp_group, "device_communicator", None), "hostshm_comm", None
+            )
+            if (
+                _hostshm is not None
+                and not getattr(_hostshm, "disabled", True)
+                and getattr(_hostshm, "_hier_mode", False)
+                and hasattr(_hostshm, "as_prefill_dma")
+            ):
+                dma = _hostshm.as_prefill_dma()
 
         M_pad = ((M + W - 1) // W) * W
         S = M_pad // W
@@ -2513,10 +2536,28 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             and not use_2mb_moe
         )
         q_scratch = (
-            torch.empty(S * H + (S * H // 32) * 2, dtype=torch.uint8, device=dev)
+            torch.empty(
+                0 if getattr(dma, "is_hier_prefill", False) else (S * H + (S * H // 32) * 2),
+                dtype=torch.uint8,
+                device=dev,
+            )
             if use_ag_int8
             else None
         )
+        if getattr(dma, "is_hier_prefill", False) and not getattr(
+            self, "_hier_prefill_dma_logged", False
+        ):
+            self._hier_prefill_dma_logged = True
+            logger.info(
+                "VLLM_HIER_PREFILL_RS_AG ACTIVE: M=%d S=%d ag_int8=%s rs_int8=%s "
+                "2mb_oproj=%s 2mb_moe=%s",
+                M,
+                S,
+                use_ag_int8,
+                getattr(getattr(dma, "_comm", None), "hier_rs_int8", False),
+                use_2mb_oproj,
+                use_2mb_moe,
+            )
 
         def _ag_bf16(shard: torch.Tensor, out_full: torch.Tensor) -> None:
             sc = shard.contiguous()
@@ -4569,8 +4610,22 @@ class DeepseekV41LLMForCausalLM(
             del w
 
         if (
+            os.environ.get("VLLM_DSV41_LM_HEAD_INT8", "0") == "1"
+            and isinstance(self.lm_head, ParallelLMHead)
+            and self.lm_head.weight.is_cuda
+            and not getattr(self.config, "tie_word_embeddings", False)
+        ):
+            from .dspark_fp8_head import bind_shared_int8_lm_head
+
+            embed_w = getattr(
+                getattr(self.model, "embed_tokens", None), "weight", None
+            )
+            bind_shared_int8_lm_head(self.lm_head, embed_weight=embed_w)
+
+        if (
             os.environ.get("VLLM_DSV41_MARLIN_CLEAN_REPACK", "0") == "1"
             or os.environ.get("VLLM_DSV41_OFFLOAD_VISION_EMBED", "0") == "1"
+            or os.environ.get("VLLM_DSV41_LM_HEAD_INT8", "0") == "1"
         ):
             gc.collect()
             if torch.cuda.is_available():

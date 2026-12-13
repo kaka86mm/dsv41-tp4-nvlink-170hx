@@ -1,103 +1,119 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="100%" role="img" aria-label="DeepSeek-V4.1-Flash 双 NV12 TP=4 性能对比图">
-  <rect width="1200" height="520" rx="16" fill="#0b101b" stroke="#1e293b" stroke-width="1.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="100%" role="img" aria-label="DeepSeek-V4.1-Flash 双 NV12 TP=4 v0.3.0 性能对比图">
+  <rect width="1200" height="540" rx="16" fill="#0b101b" stroke="#1e293b" stroke-width="1.5"/>
   <text x="36" y="40" fill="#f8fafc" font-family="-apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="21" font-weight="800">端到端性能演进（4× CMP 170HX 80GB · 纯 TP4 · DSpark k=5）</text>
 
   <g transform="translate(36, 56)" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="12.5">
     <rect x="0" y="0" width="14" height="14" rx="3" fill="#475569"/>
     <text x="20" y="12" fill="#94a3b8">原始基线（230W PyNCCL）</text>
     <rect x="205" y="0" width="14" height="14" rx="3" fill="#38bdf8"/>
-    <text x="225" y="12" fill="#cbd5e1">v0.1.0（270W HierNv12 v6）</text>
-    <rect x="430" y="0" width="14" height="14" rx="3" fill="#10b981"/>
-    <text x="450" y="12" fill="#6ee7b7" font-weight="700">v0.2.0（270W HierNv12 v7 零溢出全双工 + 61 密集图）</text>
+    <text x="225" y="12" fill="#cbd5e1">v0.2.0（270W HierNv12 v7）</text>
+    <rect x="435" y="0" width="14" height="14" rx="3" fill="#10b981"/>
+    <text x="455" y="12" fill="#6ee7b7" font-weight="700">v0.3.0（BF16-TC MoE + 分段预填图 + v8.1/v9 + Track E）</text>
   </g>
 
   <!-- Left Panel: Cold Prefill -->
-  <rect x="36" y="88" width="550" height="196" rx="12" fill="#111827" stroke="#1e293b" stroke-width="1"/>
-  <text x="56" y="114" fill="#f8fafc" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="15" font-weight="700">冷预填充吞吐（c=1，cached_tokens=0，tok/s）</text>
+  <rect x="36" y="88" width="550" height="210" rx="12" fill="#111827" stroke="#1e293b" stroke-width="1"/>
+  <text x="56" y="113" fill="#f8fafc" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="15" font-weight="700">冷预填充吞吐（c=1，cached_tokens=0，tok/s）</text>
 
   <text x="56" y="148" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12" font-weight="600">64K</text>
-  <rect x="108" y="133" width="227" height="10" rx="3" fill="#475569"/>
-  <text x="341" y="142" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11">7,448</text>
-  <rect x="108" y="146" width="314" height="12" rx="3" fill="#10b981"/>
-  <text x="428" y="156" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">10,320 (+38.6%)</text>
+  <rect x="108" y="128" width="154" height="6" rx="2" fill="#475569"/>
+  <text x="268" y="134" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="10">7,448</text>
+  <rect x="108" y="136" width="214" height="6" rx="2" fill="#38bdf8"/>
+  <text x="328" y="142" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="10">10,320</text>
+  <rect x="108" y="144" width="271" height="10" rx="3" fill="#10b981"/>
+  <text x="385" y="153" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">13,120 (+76.1%)</text>
 
-  <text x="56" y="186" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12" font-weight="600">128K</text>
-  <rect x="108" y="171" width="238" height="10" rx="3" fill="#475569"/>
-  <text x="352" y="180" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11">7,819</text>
-  <rect x="108" y="184" width="325" height="12" rx="3" fill="#10b981"/>
-  <text x="439" y="194" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">10,684 (+36.6%)</text>
+  <text x="56" y="189" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12" font-weight="600">128K</text>
+  <rect x="108" y="169" width="162" height="6" rx="2" fill="#475569"/>
+  <text x="276" y="175" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="10">7,819</text>
+  <rect x="108" y="177" width="221" height="6" rx="2" fill="#38bdf8"/>
+  <text x="335" y="183" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="10">10,684</text>
+  <rect x="108" y="185" width="279" height="10" rx="3" fill="#10b981"/>
+  <text x="393" y="194" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">13,478 (+72.4%)</text>
 
-  <text x="56" y="224" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12" font-weight="600">256K</text>
-  <rect x="108" y="209" width="232" height="10" rx="3" fill="#475569"/>
-  <text x="346" y="218" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11">7,610</text>
-  <rect x="108" y="222" width="309" height="12" rx="3" fill="#10b981"/>
-  <text x="423" y="232" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">10,145 (+33.3%)</text>
+  <text x="56" y="230" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12" font-weight="600">256K</text>
+  <rect x="108" y="210" width="157" height="6" rx="2" fill="#475569"/>
+  <text x="271" y="216" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="10">7,610</text>
+  <rect x="108" y="218" width="210" height="6" rx="2" fill="#38bdf8"/>
+  <text x="324" y="224" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="10">10,145</text>
+  <rect x="108" y="226" width="266" height="10" rx="3" fill="#10b981"/>
+  <text x="380" y="235" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">12,867 (+69.1%)</text>
 
-  <text x="56" y="262" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12" font-weight="600">512K</text>
-  <rect x="108" y="247" width="220" height="10" rx="3" fill="#475569"/>
-  <text x="334" y="256" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11">7,221</text>
-  <rect x="108" y="260" width="282" height="12" rx="3" fill="#10b981"/>
-  <text x="396" y="270" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">9,258 (+28.2%)</text>
+  <text x="56" y="271" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12" font-weight="600">512K</text>
+  <rect x="108" y="251" width="149" height="6" rx="2" fill="#475569"/>
+  <text x="263" y="257" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="10">7,221</text>
+  <rect x="108" y="259" width="192" height="6" rx="2" fill="#38bdf8"/>
+  <text x="306" y="265" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="10">9,258</text>
+  <rect x="108" y="267" width="245" height="10" rx="3" fill="#10b981"/>
+  <text x="359" y="276" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">11,833 (+63.9%)</text>
 
-  <!-- Right Panel: HierNv12 v6 -> v7 Leap -->
-  <rect x="610" y="88" width="554" height="196" rx="12" fill="#111827" stroke="#1e293b" stroke-width="1"/>
-  <text x="630" y="114" fill="#f8fafc" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="15" font-weight="700">HierNv12 v6 → v7 高并发吞吐跃升（tok/s，c=12..32）</text>
+  <!-- Right Panel: Track E T>0 Prob Sampling & AG -->
+  <rect x="610" y="88" width="554" height="210" rx="12" fill="#111827" stroke="#1e293b" stroke-width="1"/>
+  <text x="628" y="113" fill="#f8fafc" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="15" font-weight="700">Track E：T=1.0 本地概率采样与分块 AG（C=32 / M=192）</text>
 
-  <text x="630" y="148" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">c=12 prose</text>
-  <rect x="742" y="134" width="72" height="10" rx="3" fill="#38bdf8"/>
-  <text x="820" y="143" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11">1,084</text>
-  <rect x="742" y="147" width="86" height="12" rx="3" fill="#f59e0b"/>
-  <text x="834" y="157" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">1,284 (+18.5%)</text>
+  <text x="628" y="148" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">AG M=192</text>
+  <rect x="726" y="128" width="208" height="6" rx="2" fill="#475569"/>
+  <text x="940" y="134" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="10">3,633 us (NCCL Ring)</text>
+  <rect x="726" y="136" width="145" height="6" rx="2" fill="#f59e0b"/>
+  <text x="877" y="142" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="10">2,526 us (分块 AG 1.44×)</text>
+  <rect x="726" y="144" width="14" height="10" rx="3" fill="#10b981"/>
+  <text x="746" y="153" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">240 us (15.1× · 14.3 KB)</text>
 
-  <text x="630" y="186" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">c=16 code</text>
-  <rect x="742" y="172" width="160" height="10" rx="3" fill="#38bdf8"/>
-  <text x="908" y="181" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11">2,393</text>
-  <rect x="742" y="185" width="177" height="12" rx="3" fill="#f59e0b"/>
-  <text x="925" y="195" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">2,655 (+10.9%)</text>
+  <text x="628" y="191" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">C=32 count</text>
+  <rect x="726" y="175" width="198" height="8" rx="2" fill="#f59e0b"/>
+  <text x="930" y="182" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="10.5">3,817 (Path 2 top_p=.95)</text>
+  <rect x="726" y="186" width="211" height="10" rx="3" fill="#10b981"/>
+  <text x="943" y="195" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">4,075 (+6.8% · 追平T=0)</text>
 
-  <text x="630" y="224" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">c=24 code</text>
-  <rect x="742" y="210" width="166" height="10" rx="3" fill="#38bdf8"/>
-  <text x="914" y="219" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11">2,494</text>
-  <rect x="742" y="223" width="208" height="12" rx="3" fill="#f59e0b"/>
-  <text x="956" y="233" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">3,113 (+24.8%)</text>
+  <text x="628" y="232" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">C=32 code</text>
+  <rect x="726" y="216" width="111" height="8" rx="2" fill="#f59e0b"/>
+  <text x="843" y="223" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="10.5">2,139 (Path 2)</text>
+  <rect x="726" y="227" width="114" height="10" rx="3" fill="#10b981"/>
+  <text x="846" y="236" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">2,208 (+3.2%, -2.2 ms)</text>
 
-  <text x="630" y="262" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">c=32 count</text>
-  <rect x="742" y="248" width="226" height="10" rx="3" fill="#38bdf8"/>
-  <text x="974" y="257" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11">3,395</text>
-  <rect x="742" y="261" width="269" height="12" rx="3" fill="#f59e0b"/>
-  <text x="1017" y="271" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">4,038 (+18.9%)</text>
+  <text x="628" y="273" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">C=32 prose</text>
+  <rect x="726" y="257" width="88" height="8" rx="2" fill="#f59e0b"/>
+  <text x="820" y="264" fill="#fcd34d" font-family="ui-monospace, monospace" font-size="10.5">1,690 (Path 2)</text>
+  <rect x="726" y="268" width="90" height="10" rx="3" fill="#10b981"/>
+  <text x="822" y="277" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">1,736 (+2.7%, -1.7 ms)</text>
 
   <!-- Bottom Panel -->
-  <rect x="36" y="302" width="1128" height="192" rx="12" fill="#111827" stroke="#1e293b" stroke-width="1"/>
-  <text x="56" y="328" fill="#f8fafc" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="15" font-weight="700">Decode 生成吞吐（full_batch_tok_s，max_tokens=500）：原始基线 → v0.2.0（单流 c=1 与峰值 c=32）</text>
+  <rect x="36" y="314" width="1128" height="202" rx="12" fill="#111827" stroke="#1e293b" stroke-width="1"/>
+  <text x="56" y="340" fill="#f8fafc" font-family="-apple-system, 'PingFang SC', sans-serif" font-size="15" font-weight="700">Decode 生成吞吐（full_batch_tok_s，T=0，max_tokens=500）：原始基线 → v0.2.0 → v0.3.0（单流 c=1 与峰值 c=32）</text>
 
-  <text x="56" y="362" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=1 prose</text>
-  <rect x="160" y="348" width="95" height="9" rx="2" fill="#475569"/>
-  <rect x="160" y="359" width="114" height="11" rx="2" fill="#10b981"/>
-  <text x="282" y="369" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">189.3 → 227.3 (+20.1%, 9.72 ms)</text>
+  <text x="56" y="378" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=1 prose</text>
+  <rect x="156" y="358" width="76" height="6" rx="2" fill="#475569"/>
+  <rect x="156" y="366" width="91" height="6" rx="2" fill="#38bdf8"/>
+  <rect x="156" y="374" width="95" height="10" rx="2" fill="#10b981"/>
+  <text x="259" y="383" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">189.3 → 236.6 (+25.0%, 8.82 ms)</text>
 
-  <text x="56" y="410" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=1 code</text>
-  <rect x="160" y="396" width="218" height="9" rx="2" fill="#475569"/>
-  <rect x="160" y="407" width="263" height="11" rx="2" fill="#38bdf8"/>
-  <text x="431" y="417" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">435.6 → 526.3 (+20.8%)</text>
+  <text x="56" y="428" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=1 code</text>
+  <rect x="156" y="408" width="174" height="6" rx="2" fill="#475569"/>
+  <rect x="156" y="416" width="211" height="6" rx="2" fill="#38bdf8"/>
+  <rect x="156" y="424" width="219" height="10" rx="2" fill="#10b981"/>
+  <text x="383" y="433" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">435.6 → 547.8 (+25.8%)</text>
 
-  <text x="56" y="458" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=1 count</text>
-  <rect x="160" y="444" width="243" height="9" rx="2" fill="#475569"/>
-  <rect x="160" y="455" width="290" height="11" rx="2" fill="#a78bfa"/>
-  <text x="458" y="465" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">485.6 → 579.2 (+19.3%)</text>
+  <text x="56" y="478" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=1 count</text>
+  <rect x="156" y="458" width="194" height="6" rx="2" fill="#475569"/>
+  <rect x="156" y="466" width="232" height="6" rx="2" fill="#38bdf8"/>
+  <rect x="156" y="474" width="249" height="10" rx="2" fill="#a78bfa"/>
+  <text x="413" y="483" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">485.6 → 623.5 (+28.4%)</text>
 
-  <text x="676" y="362" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=32 prose</text>
-  <rect x="772" y="348" width="76" height="9" rx="2" fill="#475569"/>
-  <rect x="772" y="359" width="107" height="11" rx="2" fill="#10b981"/>
-  <text x="887" y="369" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">1,324 → 1,878 (+41.8%)</text>
+  <text x="666" y="378" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=32 prose</text>
+  <rect x="766" y="358" width="66" height="6" rx="2" fill="#475569"/>
+  <rect x="766" y="366" width="94" height="6" rx="2" fill="#38bdf8"/>
+  <rect x="766" y="374" width="97" height="10" rx="2" fill="#10b981"/>
+  <text x="871" y="383" fill="#6ee7b7" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">1,324 → 1,938 (+46.4%)</text>
 
-  <text x="676" y="410" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=32 code</text>
-  <rect x="772" y="396" width="141" height="9" rx="2" fill="#475569"/>
-  <rect x="772" y="407" width="198" height="11" rx="2" fill="#38bdf8"/>
-  <text x="978" y="417" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">3,467 (+40.0%)</text>
+  <text x="666" y="428" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=32 code</text>
+  <rect x="766" y="408" width="124" height="6" rx="2" fill="#475569"/>
+  <rect x="766" y="416" width="173" height="6" rx="2" fill="#38bdf8"/>
+  <rect x="766" y="424" width="172" height="10" rx="2" fill="#10b981"/>
+  <text x="947" y="433" fill="#7dd3fc" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">2,476 → 3,443 (+39.1%)</text>
 
-  <text x="676" y="458" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=32 count</text>
-  <rect x="772" y="444" width="161" height="9" rx="2" fill="#475569"/>
-  <rect x="772" y="455" width="231" height="11" rx="2" fill="#a78bfa"/>
-  <text x="1011" y="465" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">4,038 (+43.4%)</text>
+  <text x="666" y="478" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="12">c=32 count</text>
+  <rect x="766" y="458" width="141" height="6" rx="2" fill="#475569"/>
+  <rect x="766" y="466" width="202" height="6" rx="2" fill="#38bdf8"/>
+  <rect x="766" y="474" width="204" height="10" rx="2" fill="#a78bfa"/>
+  <text x="978" y="483" fill="#c4b5fd" font-family="ui-monospace, monospace" font-size="11.5" font-weight="700">2,817 → 4,081 (+44.9%)</text>
 </svg>

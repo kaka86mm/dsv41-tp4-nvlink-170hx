@@ -1,30 +1,37 @@
 {
-  "version": "v0.2.0",
+  "version": "v0.3.0",
   "hardware": {
     "gpus": "4x NVIDIA CMP 170HX 80GB (122/128/128/124 SMs, 79.30 GiB usable)",
     "topology": "Dual-NV12 islands (GPU 0<->1 NUMA 0, GPU 2<->3 NUMA 1) + cross-socket QPI (no cross-island P2P), 4x PCIe Gen3 x16",
     "power_limit_w": 270,
     "vf_offset_mhz": 0,
-    "peak_temp_c": "70-73",
+    "peak_temp_c": "67-71",
     "thermal_slowdown_us": 0
   },
   "model": {
     "checkpoint": "DeepSeek-V4.1-Flash-1017 (official unmodified MXFP4/FP8, 474 GiB)",
     "max_model_len": 1048576,
-    "speculative": "DSpark k=5 adaptive verification",
+    "max_num_batched_tokens": 4096,
+    "speculative": "DSpark k=5 adaptive verification + shared INT8-g128 lm_head",
     "kv_tiers": {
-      "l0_gpu_tokens": "1,190,368-1,411,079",
+      "l0_gpu_tokens": "1,061,528-1,324,302",
       "l1_ram_gib": 64,
       "l2_nvme_gib": 500
     }
   },
   "cold_prefill_tok_s": {
     "baseline_230w_pynccl": {"64K": 7448, "128K": 7819, "256K": 7610, "512K": 7221},
-    "hiernv12_230w_bf16_8g_l1": {"64K": 9663, "128K": 9999, "256K": 9542, "512K": 8931},
-    "hiernv12_270w_bf16_64g_l1": {"64K": 9974.3, "128K": 9508.8, "256K": 8538.5, "512K": 8503.8},
-    "hiernv12_230w_dense_h2int8_64g_l1": {"64K": 10095.0, "128K": 10054.5, "256K": 9005.3, "512K": 8839.6},
-    "prod_270w_dense_h2int8_64g_l1": {"64K": 9802.7, "128K": 10288.7, "256K": 9569.6, "512K": 8370.5},
-    "prod_v020_hiernv12_v7": {"64K": 10319.9, "128K": 10683.6, "256K": 10145.2, "512K": 9257.6}
+    "prod_v010_hiernv12_v6": {"64K": 9802.7, "128K": 10288.7, "256K": 9569.6, "512K": 8370.5},
+    "prod_v020_hiernv12_v7": {"64K": 10319.9, "128K": 10683.6, "256K": 10145.2, "512K": 9257.6},
+    "prod_v030_full_stack": {
+      "64K": 13119.6,
+      "128K": 13477.7,
+      "256K": 12866.7,
+      "512K": 11833.4,
+      "16Kx4": 12763.3,
+      "4Kx16": 13044.3,
+      "1Kx64": 12211.7
+    }
   },
   "decode_full_batch_tok_s": {
     "baseline_230w_pynccl": {
@@ -35,49 +42,70 @@
       "16": {"prose": 957.0, "code": 2068.9, "counting": 2431.4},
       "32": {"prose": 1324.1, "code": 2476.0, "counting": 2816.6}
     },
-    "270w_pow2_before_dense_buckets": {
-      "1": {"prose": 214.6, "code": 521.0, "counting": 583.6},
-      "3": {"prose": 444.1, "code": 974.6, "counting": 1182.0},
-      "6": {"prose": 735.4, "code": 1378.7, "counting": 1798.8},
-      "12": {"prose": 1008.4, "code": 1947.2, "counting": 2386.5},
-      "16": {"prose": 1239.0, "code": 2488.1, "counting": 3043.9},
-      "24": {"prose": 1363.2, "code": 2178.2, "counting": 2487.5},
-      "32": {"prose": 1718.5, "code": 2845.4, "counting": 3213.0}
-    },
-    "prod_270w_dense_h2int8_64g_l1": {
+    "prod_v010_hiernv12_v6": {
       "1": {"prose": 211.9, "code": 525.3, "counting": 576.9, "step_ms_prose": 9.65},
       "2": {"prose": 385.1, "code": 765.8, "counting": 948.5, "step_ms_prose": 11.50},
-      "3": {"prose": 518.5, "code": 972.0, "counting": 1255.6, "step_ms_prose": 12.33},
       "4": {"prose": 598.1, "code": 1139.8, "counting": 1542.8, "step_ms_prose": 13.47},
-      "6": {"prose": 800.8, "code": 1502.1, "counting": 1922.2, "step_ms_prose": 15.30},
       "8": {"prose": 944.5, "code": 1811.8, "counting": 2292.1, "step_ms_prose": 17.04},
-      "12": {"prose": 1084.0, "code": 2183.3, "counting": 2623.7, "step_ms_prose": 21.30},
       "16": {"prose": 1234.3, "code": 2393.2, "counting": 2982.5, "step_ms_prose": 21.52},
-      "24": {"prose": 1514.0, "code": 2494.2, "counting": 2898.5, "step_ms_prose": 25.99},
       "32": {"prose": 1697.8, "code": 3004.8, "counting": 3395.2, "step_ms_prose": 31.20}
     },
     "prod_v020_hiernv12_v7": {
       "1": {"prose": 227.3, "code": 526.3, "counting": 579.2, "step_ms_prose": 9.72},
       "2": {"prose": 357.0, "code": 792.0, "counting": 955.7, "step_ms_prose": 11.41},
-      "3": {"prose": 470.0, "code": 1090.5, "counting": 1272.4, "step_ms_prose": 13.09},
       "4": {"prose": 595.8, "code": 1202.6, "counting": 1562.9, "step_ms_prose": 13.79},
-      "6": {"prose": 813.8, "code": 1552.9, "counting": 2062.2, "step_ms_prose": 14.87},
       "8": {"prose": 1028.1, "code": 1899.2, "counting": 2472.6, "step_ms_prose": 15.58},
-      "12": {"prose": 1284.3, "code": 2382.1, "counting": 2843.5, "step_ms_prose": 16.52},
       "16": {"prose": 1314.8, "code": 2654.5, "counting": 3292.3, "step_ms_prose": 20.23},
-      "24": {"prose": 1645.1, "code": 3113.2, "counting": 3570.5, "step_ms_prose": 24.02},
       "32": {"prose": 1878.2, "code": 3467.0, "counting": 4037.7, "step_ms_prose": 28.10}
+    },
+    "prod_v030_full_stack_t0": {
+      "1": {"prose": 236.6, "code": 547.8, "counting": 623.5, "step_ms_prose": 8.82, "step_ms_code": 10.28, "step_ms_counting": 9.53},
+      "2": {"prose": 392.7, "code": 795.0, "counting": 993.9, "step_ms_prose": 10.81, "step_ms_code": 13.80, "step_ms_counting": 12.01},
+      "4": {"prose": 623.2, "code": 1265.1, "counting": 1656.8, "step_ms_prose": 13.05, "step_ms_code": 17.46, "step_ms_counting": 14.45},
+      "8": {"prose": 1075.4, "code": 1877.7, "counting": 2510.9, "step_ms_prose": 14.97, "step_ms_code": 23.19, "step_ms_counting": 19.09},
+      "16": {"prose": 1437.8, "code": 2787.2, "counting": 3299.3, "step_ms_prose": 19.54, "step_ms_code": 30.79, "step_ms_counting": 28.55},
+      "32": {"prose": 1937.8, "code": 3443.4, "counting": 4081.4, "step_ms_prose": 27.13, "step_ms_code": 51.08, "step_ms_counting": 46.74}
+    }
+  },
+  "track_e_prob_sampling_c32": {
+    "source_jsonl": "benchmarks/results/tp4-270w-track-e-t1-ab.jsonl",
+    "ag_latency_us_m192": {
+      "nccl_ring_ag": 3633.0,
+      "chunked_hiernv12_ag": 2525.9,
+      "tp_local_prob_verify_resample": 240.0,
+      "speedup_chunked_vs_nccl": 1.44,
+      "speedup_prob_vs_nccl": 15.14,
+      "ag_bytes_saved_mb": 49.63
+    },
+    "counting_c32": {
+      "t0_top_p1": {"full_batch_tok_s": 4051.9, "e2e_tok_s": 3638.0, "step_ms": 45.58, "med_step_ms": 45.65, "win_est_acc": 5.84},
+      "t1_top_p1_path1": {"full_batch_tok_s": 4075.1, "e2e_tok_s": 3643.4, "step_ms": 45.52, "med_step_ms": 45.66, "win_est_acc": 5.83},
+      "t1_top_p095_path2": {"full_batch_tok_s": 3816.5, "e2e_tok_s": 3428.7, "step_ms": 48.57, "med_step_ms": 48.66, "win_est_acc": 5.83}
+    },
+    "code_c32": {
+      "t0_top_p1": {"full_batch_tok_s": 2461.9, "step_ms": 53.79, "med_step_ms": 55.05, "win_est_acc": 4.13},
+      "t1_top_p1_path1": {"full_batch_tok_s": 2208.3, "step_ms": 56.80, "med_step_ms": 58.15, "win_est_acc": 3.93},
+      "t1_top_p095_path2": {"full_batch_tok_s": 2139.2, "step_ms": 59.01, "med_step_ms": 60.35, "win_est_acc": 3.96}
+    },
+    "prose_c32": {
+      "t0_top_p1": {"full_batch_tok_s": 1860.0, "step_ms": 40.52, "med_step_ms": 38.86, "win_est_acc": 2.37},
+      "t1_top_p1_path1": {"full_batch_tok_s": 1736.0, "step_ms": 39.85, "med_step_ms": 38.73, "win_est_acc": 2.17},
+      "t1_top_p095_path2": {"full_batch_tok_s": 1690.0, "step_ms": 41.50, "med_step_ms": 40.54, "win_est_acc": 2.20}
     }
   },
   "verification": {
-    "rank_bit_diff_all_23_sizes": 0,
-    "staggered_race_stress_40x": "PASS (M=24,36,42,60,72,156,180,192)",
-    "concurrent_exact_math_h1_int8": "c=6: 6/6 PASS, c=24: 24/24 PASS",
-    "needle_81k": "PASS (TITAN-8924-ZETA)",
-    "needle_105k": "PASS (HELIOS-9517-APEX, L2 NVMe reboot hit: 1.87s / 56,574 tok/s)",
-    "needle_115k_v7": "PASS (115,252 tok in 7.32s, TITAN-V7R2-CLEAN-739104)",
-    "multimodal_cold_s": 0.98,
-    "lmcache_l1_prefix_hit_speedup": "13.6x (4.106s -> 0.302s)",
+    "zero_spill_sm80_kernels": "28/28 deployed kernels (Track A 6 + B-v2 12 + C 4 + E 6 wired / 10 entry in argmax_sm80.cu) at 0 B stack / 0 B spill",
+    "track_e_cpu_selftest": "119/119 PASS",
+    "track_e_4gpu_verify": "165/165 PASS (Gloo failure count = 0, HierNv12 error flags = [0,0,0,0])",
+    "track_a_rs_ag_4gpu": "PASS (bd=0 across M=4..4096 / S=1..1024)",
+    "track_c_v9_4gpu": "PASS (bd=0, |v|=1e8 outlier finite/zero-NaN)",
+    "track_d_v2_80fn_pool": "PASS (cos >= 0.9999996, 0 capture cache misses)",
+    "live_quality_gates": "7/7 PASS (120K Needle cold/warm+25/warm+300, Math, Tool-Call, JSON, <think> T=1.0)",
+    "mixed_32way_and_fallbacks": "32/32 mixed T=0+T=1.0 PASS; 6/6 fallbacks (top_p/top_k/min_p/penalty/logprobs/json_object) PASS",
+    "short_ttft_ms": "52-83 (down from 170-188 ms, -51% to -72%)",
+    "post_warmup_free_vram_mib": "1,375-1,427",
+    "post_stress_free_vram_mib": "1,167-1,219",
+    "nvlink_48_error_delta": 0,
     "oom_and_error_count": 0,
     "xid_count": 0
   }

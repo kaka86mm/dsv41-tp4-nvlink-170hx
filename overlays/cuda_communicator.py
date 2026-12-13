@@ -556,6 +556,73 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 + (self.world_size * input_size[dim],)
                 + input_size[dim + 1 :]
             )
+        # BEGIN OPT20PCT_TRACK_E_HIER_AG_CHUNKED
+        if (
+            hostshm_comm is not None
+            and os.environ.get("VLLM_HIER_AG_CHUNKED", "0") == "1"
+            and not hostshm_comm.disabled
+            and getattr(hostshm_comm, "_hier_mode", False)
+            and os.environ.get("VLLM_HIER_AG_DISABLE", "0") != "1"
+            and getattr(hostshm_comm, "world_size", self.world_size)
+            == self.world_size
+            and getattr(hostshm_comm, "device", input_.device) == input_.device
+            and input_.is_cuda
+            and input_.dim() == 2
+        ):
+            norm_dim = dim + 2 if dim < 0 else dim
+            if norm_dim == 1:
+                rows, cols = input_.shape
+                row_bytes = cols * input_.element_size()
+                nbytes = rows * row_bytes
+                ag_max = int(getattr(hostshm_comm, "hier_ag_max", 0))
+                # A malformed byte cap must fail closed: raising here would
+                # abort a collective (or a CUDA graph capture) mid-flight.
+                try:
+                    max_chunked = int(
+                        os.environ.get(
+                            "VLLM_HIER_AG_CHUNKED_MAX_BYTES", str(64 * 1024 * 1024)
+                        )
+                    )
+                except (TypeError, ValueError):
+                    max_chunked = 0
+                # `should_host_ag` already refused this payload, so it is either
+                # above the 4 MiB DMA window or misaligned; only a row-aligned
+                # payload no bigger than `max_chunked` can be sliced instead.
+                if (
+                    rows > 0
+                    and row_bytes > 0
+                    and (row_bytes % 16 == 0)
+                    and ag_max >= row_bytes
+                    and ag_max < nbytes <= max_chunked
+                ):
+                    inp = input_.contiguous()
+                    # `host_all_gather` allocates its staging scratch lazily;
+                    # an unaligned contiguous slice would make it allocate
+                    # inside CUDA graph capture, so refuse and let the caller
+                    # fall through to the pre-existing path.
+                    if (inp.data_ptr() & 15) == 0:
+                        chunk_rows = ag_max // row_bytes
+                        out = torch.empty(
+                            (rows, self.world_size * cols),
+                            dtype=inp.dtype,
+                            device=inp.device,
+                        )
+                        out_view = out.view(rows, self.world_size, cols)
+                        for r0 in range(0, rows, chunk_rows):
+                            r1 = min(rows, r0 + chunk_rows)
+                            gathered = hostshm_comm.host_all_gather(inp[r0:r1])
+                            out_view[r0:r1].copy_(gathered.movedim(0, 1))
+                            del gathered
+                        _info = getattr(logger, "info_once", None) or logger.info
+                        _info(
+                            "DSV41: HierNv12 chunked AllGather active "
+                            "(dtype=%s, ag_max=%d, max_chunked=%d)",
+                            inp.dtype,
+                            ag_max,
+                            max_chunked,
+                        )
+                        return out
+        # END OPT20PCT_TRACK_E_HIER_AG_CHUNKED
         # Route uniform dim-0 all-gathers through NVLS symmetric memory when
         # enabled (mirrors reduce_scatter); otherwise fall back to the
         # PyNccl/base-class all-gather. Sequence parallelism's
