@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/dsv41/hero-banner.svg" alt="dsv41-tp4-nvlink-170hx — DeepSeek-V4.1-Flash Dual-NV12 TP=4 on 4x CMP 170HX 80GB" width="100%"/>
+  <img src="assets/dsv41/hero-banner.svg" alt="dsv41-tp4-nvlink-170hx — DeepSeek-V4.1-Flash-1214 Dual-NV12 TP=4 on 4x CMP 170HX 80GB" width="100%"/>
 </p>
 
 <p align="center">
@@ -10,88 +10,97 @@
   <a href="https://github.com/kaka86mm/dsv41-tp4-nvlink-170hx/releases"><img alt="Release" src="https://img.shields.io/github/v/release/kaka86mm/dsv41-tp4-nvlink-170hx?style=flat-square&amp;label=release&amp;labelColor=0f172a&amp;color=10b981"/></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Apache%202.0-38bdf8?style=flat-square&amp;labelColor=0f172a"/></a>
   <img alt="Hardware" src="https://img.shields.io/badge/hardware-4x%20CMP%20170HX%2080GB%20Dual--NV12-f59e0b?style=flat-square&amp;labelColor=0f172a"/>
-  <img alt="Model" src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash%20(MXFP4%2FFP8)-a78bfa?style=flat-square&amp;labelColor=0f172a"/>
+  <img alt="Model" src="https://img.shields.io/badge/model-DeepSeek--V4.1--Flash--1214%20(MXFP4%2FFP8)-a78bfa?style=flat-square&amp;labelColor=0f172a"/>
 </p>
 
 <p align="center">
-  Production <b>Dual-NV12 TP=4</b> deployment stack, original <b>0-spill SM80 CUDA kernels</b>, and read-only overlay suite for official unmodified <b>DeepSeek-V4.1-Flash</b> (<code>MXFP4/FP8 · 1M context · DSpark k=5 · native vision</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
-  Built on top of <a href="https://github.com/canoziia/vllm-sm80">canoziia/vllm-sm80</a> with zero image rebuilds — delivering <b>13,478 tok/s</b> cold prefill (<code>128K</code>, <code>64K–256K</code> all &gt;12.8K, <code>512K</code> 11,833 tok/s), <b>52–83 ms</b> short TTFT (<code>-51% to -72%</code>), <b>623.5 / 547.8 / 236.6 tok/s</b> <code>c=1</code> decode (<code>8.82 ms/step</code> prose), <b>4,081 / 3,443 / 1,938 tok/s</b> <code>c=32</code> decode, <b><code>T=1.0</code> parity with <code>T=0</code></b> (<code>4,075 tok/s / 45.52 ms</code> via 15.1× faster TP-local probabilistic sampling), and <b>1.06M–1.32M GPU KV + 64 GiB RAM + 500 GiB NVMe</b> with <code>0</code> OOM, <code>0</code> Xid, and <code>48/48</code> NVLink zero error delta.
-</p>
-
----
-
-## What's New in `v0.3.0` (Full Zero-Spill SM80 Stack)
-
-Dual-socket Xeon servers with 4× NVLink-unlocked CMP 170HX 80GB cards form **two NV12 P2P islands** (`GPU 0↔1` on NUMA 0 and `GPU 2↔3` on NUMA 1) separated by a **non-P2P QPI/UPI cross-socket link** (`can_device_access_peer=0` across sockets). `v0.3.0` layers five verified, independently toggleable, **0-byte-spill** (`ptxas -v`) kernel & collective tracks on top of `canoziia/vllm-sm80`:
-
-- **Track B-v2 — Original Single-Accumulator Prescaled SM80 BF16-TC MoE ([`kernels/mxfp4_bf16tc_sm80.cu`](kernels/mxfp4_bf16tc_sm80.cu))**:
-  - Original 12-kernel SM80 grouped MXFP4 MoE (`VLLM_OPT_BF16TC_MOE=1`, `VLLM_OPT_BF16TC_MIN_M=256`): single FP32 accumulator (`64` regs vs dual-stripe `128`), single-multiply prescaled UE8M0 (`(e+126)<<7` exact for `e <= 128`), zero reference-tail launch, adaptive `BM=32 (4-stage, M<=1536)` / `BM=64 (3-stage, M>1536)`.
-  - Verified **`0 B stack / 0 B spill`** across all 12 kernels, `out_cos = 0.9999866`, beating both Marlin and `hdlab BM=64` by **`1.14×–1.51×`** across `M=48..4096`.
-- **Tracks A & C — `HierNv12 v8.1` + `v9` Fused Decode Collectives & `RS/AG-INT8` ([`overlays/host_shm_all_reduce.py`](overlays/host_shm_all_reduce.py))**:
-  - `HierNv12 v8.1`: split-exact slot sizing (`-108.8 MiB/GPU` VRAM, `-79.1 MiB` host SHM), unified `_hier_seq_h12` sequence counter across all H1/H2 paths, `H1_INT8_MIN=61440` (`M>=6`), and `40 MiB` max AllReduce (`4096`-token chunks).
-  - `HierNv12 v9` (`VLLM_HIER_V9_MHC_FUSE=1`): 4 zero-spill kernels fusing `mhc_post_collapse` + RMSNorm + `moe_sum` + `shared_add` into the collective CTA (`-1.39 ms/step` at `M=192` in CUDA Graph, `bd == 0`, `|v|=1e8` finite/zero-NaN).
-  - `HierNv12-RS/AG-INT8` (6 zero-spill kernels, `bd == 0`) + tightened `cublasLt` alignment (`(m & 255) == 0 or m in (1344, 2752)`).
-- **Track D-v2 — Single-Term BF16 `mHC` Mixing ([`overlays/ampere_mhc.py`](overlays/ampere_mhc.py))**:
-  - `CoefficientsMmaBf16` (`m16n8k16`, `VLLM_OPT_MHC_BF16_FN=1`) halves `fn` HBM weight bandwidth (`157 → 78.6 MB/step`) and MMA count (`2× → 1×`) with a versioned `weakref.finalize` cache (`cos >= 0.9999996`, `+0.138 ms @ M=6` to `+0.405 ms @ M=192` on an 80-tensor HBM pool, `0` capture misses).
-- **Track E (Wave-2) — `T > 0` TP-Local Probabilistic Sampling & Chunked `HierNv12` AG ([`overlays/model_runner.py`](overlays/model_runner.py), [`overlays/cuda_communicator.py`](overlays/cuda_communicator.py))**:
-  - **Path 1 (`VLLM_OPT_TP_LOCAL_PROB_SAMPLE=1`)**: compresses the `[192, 32320]` BF16 logits AllGather (**`49.64 MB`** across TP4) into two **`16 B/row`** packets (**`14.34 KB`** TP4) using 6 zero-spill IEEE-754 `argmax_sm80.cu` kernels (Philox-4x32-10 Gumbel-Max + TP-sharded Leviathan verify/resample) — **`3,633.0 µs → 240.0 µs` (`15.14×`)**, eliminating the `T=1.0` sampling tax so `T=1.0 top_p=1.0` matches `T=0.0` at `C=32` (`4,075.1 tok/s / 45.52 ms`). Strictly fail-closed on LoRA, `yoco_prefill_only`, watermarks, added vocab, `top_p/top_k/min_p`, penalties, logprobs, and grammar.
-  - **Path 2 (`VLLM_HIER_AG_CHUNKED=1`)**: bit-exact row-chunked `HierNv12` AllGather (`3,633.0 → 2,525.9 µs`, **`1.44×`**, `0 B` extra static VRAM, `16 MiB` transient cap, CUDA-Graph safe) accelerating `top_p < 1` and fallback sampling paths.
-- **Shared `INT8-g128` Marlin `lm_head` + `4096` Prefill Chunks + Piecewise Prefill CUDA Graphs + Zero-VRAM HDLAB Prefill Port**:
-  - One shared INT8-g128 Marlin head (`cos=0.999974`, `KL=0.0030`, `-155.3 MiB/GPU` vs BF16, `-313.2 MiB/GPU` vs BF16+FP8) plus zero-VRAM external cuBLAS/cuBLASLt handle reuse (`_ext` C ABI in [`kernels/hdlab_sm80/`](kernels/hdlab_sm80/), derived from [`pora1245/hdlab-vllm-sm80`](https://github.com/pora1245/hdlab-vllm-sm80)) unlocks `MAX_NUM_BATCHED_TOKENS=4096` with `>1.16 GiB/GPU` free VRAM headroom and `0` OOMs.
-  - `FULL_AND_PIECEWISE` prefill CUDA graphs (`16,32,64,128,192`) collapse short TTFT from **`170–188 ms → 52–83 ms` (`-51% to -72%`, `3.3×`)** and 16K warm prefill from `159 ms → 62 ms` (`2.6×`).
-
-<p align="center">
-  <img src="assets/dsv41/architecture.svg" alt="Dual-NV12 TP=4 Architecture" width="100%"/>
+  Production <b>Dual-NV12 TP=4</b> deployment stack, <b>43/43 zero-spill SM80 CUDA kernels</b>, and 20 read-only overlays for official unmodified <b>DeepSeek-V4.1-Flash-1214</b> (<code>MXFP4/FP8 · 1M context · DSpark k=5 · native vision</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
+  Built on top of <a href="https://github.com/canoziia/vllm-sm80">canoziia/vllm-sm80</a> with zero image rebuilds — delivering <b>14,525 / 14,096 / 13,167 tok/s</b> cold prefill (<code>32K/64K/128K</code>), <b>3.46M–7.64M active KV</b> via Dual-NV12 NUMA-mirrored HostKV offload, <b>4,212 / 2,417 / 1,802 tok/s</b> short <code>C=32</code> decode at <b><code>T=1.0, top_p=0.95</code></b> (exact <code>T=0</code> parity via certified TP-local async <code>top_p/top_k</code>), and <b>3,454 / 1,920 / 1,591 tok/s</b> at full <b>32 × 120K</b> (<code>3.81M</code> unique tokens, <code>0</code> preemptions, <code>0</code> OOM, <code>0</code> Xid).
 </p>
 
 ---
 
-## Measured Performance (`v0.3.0`)
+## What's New in `v0.4.0` (`DeepSeek-V4.1-Flash-1214` + True 32×120K Long-Context + Certified `top_p/top_k` Async)
+
+Dual-socket Xeon servers with 4× NVLink-unlocked CMP 170HX 80GB cards form **two NV12 P2P islands** (`GPU 0↔1` on NUMA 0 and `GPU 2↔3` on NUMA 1) separated by a **non-P2P QPI/UPI cross-socket link** (`can_device_access_peer=0` across sockets). On top of `v0.3.0`'s zero-spill SM80 compute & collective stack, `v0.4.0` solves **true 32-way long-context capacity** and **production `top_p < 1` sampling latency**:
+
+- **Dual-NV12 Host-RAM Sparse KV Offload (`3.46M–7.64M` Active KV, [`kernels/hostkv_sm80_kernels.cu`](kernels/hostkv_sm80_kernels.cu), [`overlays/host_kv_offload.py`](overlays/host_kv_offload.py))**:
+  - **8 zero-spill SM80 kernels** (`0 B stack / 0 B spill`): CUDA IPC handle exchange, CUDA-Graph safe 1/2-split intra-island decode gather (`sm80_hisparse_gather_nv12_split`), 1/2-split prefill gather (`sm80_prefill_gather_nv12_split`), $O(N)$ zero-sort GPU dedup (`sm80_prefill_dedup_remap`), and NV12-split dedup (`sm80_prefill_dedup_nv12_split`).
+  - **NUMA-local 2× island mirrors** (`5.28 GiB/island`, `mbind=True` on NUMA 0 & NUMA 1) eliminate cross-QPI host KV reads. Hardened `nv12_split` dedup fallback routes strictly to rank-local `hisparse_gather_compact` so independent island `atomicCAS` permutations are never mixed across islands (`55/55` CPU overlay selftests + `12/12` kernel ABI checks PASS).
+  - Expands active KV from `1.06M–1.32M` to **`3,459,085–7,643,462` tokens (`3.30×–7.29×` @ 1M)** while boosting cold prefill **`+12.0% to +19.4%`** over stock HostKV (`14,525 / 14,096 / 13,167 / 11,502 tok/s` across 32K–256K; `13,575 tok/s` priming 32×119K = `3.81M` tokens with `0` preemptions).
+- **Certified Exact TP-Local `top_p` / `top_k` Async Sampling ([`kernels/tp_local_topp_sm80.cu`](kernels/tp_local_topp_sm80.cu), [`overlays/model_runner.py`](overlays/model_runner.py))**:
+  - **5 zero-spill IEEE-754 SM80 kernels** (no `--use_fast_math`, 1-ULP `nextafterf` certificate safety margin): reduces each rank's `[M, 32320]` shard to a `528 B/row` local top-64 + log-sum-exp + fail-closed `cut_val` certificate, then executes certified merge + Philox sampling / DSpark verify + residual resample (`VLLM_OPT_TP_LOCAL_TOP_P=1`, `VLLM_OPT_TP_LOCAL_TOP_P_ASYNC=1`).
+  - Eliminates the `T=1.0, top_p=0.95` sampling tax: at `C=32`, `counting` hits **`4,211.9 tok/s (43.89 ms)`** (`+10.4%` vs `v0.3.0` `top_p=0.95`, matching/beating `T=0.0` `4,167.4 / 44.42 ms`) and `prose` hits **`1,802.4 tok/s (40.78 ms)`** (`+6.7%` vs `v0.3.0` `top_p=0.95`). Verified `32/32` CPU selftests PASS.
+- **`HierNv12 v9` Packed `INT6` Fused Decode Collectives (`VLLM_HIER_V9_AR_DTYPE=int6`, [`overlays/host_shm_all_reduce.py`](overlays/host_shm_all_reduce.py))**:
+  - Packs `H=5120` decode activations into 6-bit superblocks inside the zero-spill `hier_v9_h1_int6_post_collapse<false/true>` CTA (`96` regs, `0 B spill`, `-25%` cross-socket bytes vs INT8), delivering full accuracy (`8/8` live quality gates PASS) without 4-bit MoE quantization drift.
+- **Dynamic YOCO Skip-Tail, In-Place Engram, & DSpark Mixed-Trim ([`overlays/model_state.py`](overlays/model_state.py), [`overlays/engram.py`](overlays/engram.py), [`overlays/dflash_speculator.py`](overlays/dflash_speculator.py))**:
+  - `VLLM_DSV41_YOCO_DYNAMIC_SKIP=1` skips redundant early-chunk decoder SWA replay layers (`min_remaining=448`, `window=128`, multimodal/priority guarded), hardened against partial-trim (`kept_lens < window`) and `PIECEWISE + graph_uses_replay_batch` state clearing (`6/6` unit tests PASS on real `model_state.py`).
+  - `VLLM_DSV41_ENGRAM_INPLACE=1` reclaims **`160.0 MiB/GPU`** peak prefill VRAM (`M >= 256`, outside graph capture); `VLLM_KV_CACHE_MEMORY=1600000000` + `LMCACHE_L2_MAX_GB=120` LRU cap keep post-boot free VRAM at `1,141–1,189 MiB/GPU` (`319–365 MiB/GPU` post-3.81M stress).
+- **Retained Full `v0.3.0` Zero-Spill Foundation**: Original 12-kernel SM80 BF16-TC MoE (`kernels/mxfp4_bf16tc_sm80.cu`, `MIN_M=193`), Track A `HierNv12-RS/AG-INT8`, Track D-v2 single-term BF16 `mHC`, Track E `T > 0` prob-sample + chunked AG, shared `INT8-g128` Marlin `lm_head`, piecewise prefill + decoder-replay CUDA graphs, and zero-VRAM HDLAB `_ext` cuBLAS/cuBLASLt handle reuse.
 
 <p align="center">
-  <img src="assets/dsv41/bench-en.svg" alt="DeepSeek-V4.1-Flash Dual-NV12 TP=4 Benchmark Comparison" width="100%"/>
+  <img src="assets/dsv41/architecture.svg" alt="Dual-NV12 TP=4 v0.4.0 Architecture" width="100%"/>
+</p>
+
+---
+
+## Measured Performance (`v0.4.0` — `DeepSeek-V4.1-Flash-1214`)
+
+<p align="center">
+  <img src="assets/dsv41/bench-en.svg" alt="DeepSeek-V4.1-Flash-1214 Dual-NV12 TP=4 v0.4.0 Benchmark Comparison" width="100%"/>
 </p>
 
 > [!NOTE]
-> **Testbed & Methodology**: Dual-socket Intel Xeon E5-2687W v4 (48 threads, 499 GiB RAM) + **4× NVIDIA CMP 170HX 80GB** (`122/128/128/124` unlocked SMs, `79.30 GiB` usable HBM, `4× PCIe Gen3 x16`, Dual-NV12 `48/48 @ 25 GB/s`, **`270 W` power cap**, stock V/F, peak stress temp `67–71°C`, `0 µs` thermal throttling). Official unmodified `DeepSeek-V4.1-Flash-1017` (`474 GiB` MXFP4/FP8), `1M` context, `DSpark k=5` adaptive verification. Tables 1–2 come from [`benchmarks/results/tp4-270w-opt20pct-full-ab.jsonl`](benchmarks/results/tp4-270w-opt20pct-full-ab.jsonl) (`T=0`); Table 3 comes verbatim from [`benchmarks/results/tp4-270w-track-e-t1-ab.jsonl`](benchmarks/results/tp4-270w-track-e-t1-ab.jsonl) (`T=0` vs `T=1.0`, measured with [`benchmarks/bench_track_e_steady.py`](benchmarks/bench_track_e_steady.py)).
+> **Testbed & Methodology**: Dual-socket Intel Xeon E5-2687W v4 (48 threads, 499 GiB RAM) + **4× NVIDIA CMP 170HX 80GB** (`122/128/128/124` unlocked SMs, `79.30 GiB` usable HBM, `4× PCIe Gen3 x16`, Dual-NV12 `48/48 @ 25 GB/s`, **`270 W` power cap**, stock V/F, post-stress temp `58–62°C`, `0 µs` thermal throttling). Official unmodified **`DeepSeek-V4.1-Flash-1214`**, `1M` context, `DSpark k=5`, `HostKV=1` (`3.46M–7.64M` active KV), `ar_dtype=int6`, `running=0->0` zero-interference runs. All numbers below are verbatim from [`benchmarks/results/tp4-270w-1214-auditfix-prefill-exact.json`](benchmarks/results/tp4-270w-1214-auditfix-prefill-exact.json), [`benchmarks/results/tp4-270w-1214-auditfix-ab.jsonl`](benchmarks/results/tp4-270w-1214-auditfix-ab.jsonl), and [`benchmarks/results/tp4-270w-1214-auditfix-longctx-120k.jsonl`](benchmarks/results/tp4-270w-1214-auditfix-longctx-120k.jsonl).
 
-### 1. Cold & Concurrent Prefill (`cached_tokens=0`, `tok/s`)
+### 1. Cold Prefill (`cached_tokens=0`, `running=0->0`, `HostKV=1`)
 
-| Workload | Baseline (`230W` PyNCCL) | `v0.1.0` (`v6`) | `v0.2.0` (`v7`, 3072) | **`v0.3.0` (`4096` + Tracks A–D)** | Gain vs `v0.2.0` / Baseline |
-|---|---:|---:|---:|---:|---:|
-| **64K Cold** (`53.7K`, `c=1`) | 7,448 | 9,803 | 10,320 | **13,120** (`4.09s`) | **+27.1%** / **+76.1%** |
-| **128K Cold** (`107.3K`, `c=1`) | 7,819 | 10,289 | 10,684 | **13,478** (`7.96s`) | **+26.2%** / **+72.4%** |
-| **256K Cold** (`214.7K`, `c=1`) | 7,610 | 9,570 | 10,145 | **12,867** (`16.69s`) | **+26.8%** / **+69.1%** |
-| **512K Cold** (`429.6K`, `c=1`) | 7,221 | 8,371 | 9,258 | **11,833** (`36.31s`) | **+27.8%** / **+63.9%** |
-| **Concurrent `16K × 4`** | — | — | — | **12,763** (`4.20s`) | `+1.76%` vs HDLAB v2 |
-| **Concurrent `4K × 16`** | — | — | — | **13,044** (`4.13s`) | **`+8.90%`** vs HDLAB v2 |
-| **Concurrent `1K × 64`** | — | — | — | **12,212** (`4.49s`) | **`+8.69%`** vs HDLAB v2 |
-
-### 2. Decode Scaling (`T=0`, `full_batch_tok_s` / `step_ms = 1000 / full_batch_step_s`, `max_tokens=500`)
-
-| Concurrency `c` | `prose` (`v0.2.0` → **`v0.3.0`**) | `code` (`v0.2.0` → **`v0.3.0`**) | `counting` (`v0.2.0` → **`v0.3.0`**) | Gain vs Baseline (`230W` PyNCCL) |
-|---:|---:|---:|---:|---:|
-| **1** | 227.3 → **236.6** (`8.82 ms`) | 526.3 → **547.8** (`10.28 ms`) | 579.2 → **623.5** (`9.53 ms`, acc 5.88) | **`+25.0% / +25.8% / +28.4%`** *(TTFT `-51–72%`)* |
-| **2** | 357.0 → **392.7** (`10.81 ms`) | 792.0 → **795.0** (`13.80 ms`) | 955.7 → **993.9** (`12.01 ms`, acc 5.88) | `+19.4% / +18.0% / +21.9%` |
-| **4** | 595.8 → **623.2** (`13.05 ms`) | 1,202.6 → **1,265.1** (`17.46 ms`) | 1,562.9 → **1,656.8** (`14.45 ms`, acc 5.88) | `+24.3% / +21.8% / +27.1%` |
-| **8** | 1,028.1 → **1,075.4** (`14.97 ms`) | 1,899.2 → **1,877.7** *(3-run `1,949–1,986`)* | 2,472.6 → **2,510.9** (`19.09 ms`) | **`+69.5% / +23.4% / +29.9%`** |
-| **16** | 1,314.8 → **1,437.8** (`19.54 ms`) | 2,654.5 → **2,787.2** (`30.79 ms`) | 3,292.3 → **3,299.3** (`28.55 ms`, acc 5.81) | **`+50.2% / +34.7% / +35.7%`** |
-| **32** | 1,878.2 → **1,937.8** (`27.13 ms`) | 3,467.0 → **3,443.4** (`51.08 ms`) | 4,037.7 → **4,081.4** (`46.74 ms`, acc 5.88) | **`+46.3% / +39.1% / +44.9%`** |
-
-### 3. `T > 0` Probabilistic Sampling Parity (`v0.3.0` Track E, `C=32`, `max_tokens=500`)
-
-4-GPU CUDA-event AllGather+Sampling latency at `M=192, C=32`: **NCCL Ring AG `3,633.0 µs`** → **Path 2 Chunked `HierNv12` AG `2,525.9 µs` (`1.44×`)** → **Path 1 TP-Local Prob Verify+Resample `240.0 µs` (`15.14×`, `-49.63 MB` AG saved)**.
-
-| Workload (`C=32`) | `T=0.0, top_p=1.00` (Greedy) | **`T=1.0, top_p=1.00` (Path 1)** | `T=1.0, top_p=0.95` (Path 2) | Path 1 vs Path 2 |
+| Workload | Prompt Tokens | TTFT (s) | **`v0.4.0` (`1214` + NV12 HostKV + YOCO Skip)** | vs Stock HostKV |
 |---|---:|---:|---:|---:|
-| **`counting`** (`win_acc 5.83–5.84`) | `4,051.9` (`45.58 ms`, med `45.65`) | **`4,075.1` (`45.52 ms`, med `45.66`)** | `3,816.5` (`48.57 ms`, med `48.66`) | **`-3.05 ms` / `+6.78%` (`T=0` parity)** |
-| **`code`** (`win_acc 3.93–4.13`) | `2,461.9` (`53.79 ms`, med `55.05`) | **`2,208.3` (`56.80 ms`, med `58.15`)** | `2,139.2` (`59.01 ms`, med `60.35`) | **`-2.21 ms` / `+3.23%`** |
-| **`prose`** (`win_acc 2.17–2.37`) | `1,860.0` (`40.52 ms`, med `38.86`) | **`1,736.0` (`39.85 ms`, med `38.73`)** | `1,690.0` (`41.50 ms`, med `40.54`) | **`-1.65 ms` / `+2.72%`** |
+| **32K Cold** (`c=1`) | 44,485 | 3.063 | **14,525.1 tok/s** | **+19.4%** (`12,166`) |
+| **64K Cold** (`c=1`) | 86,433 | 6.132 | **14,096.0 tok/s** | **+17.7%** (`11,976`) |
+| **128K Cold** (`c=1`) | 172,793 | 13.123 | **13,167.4 tok/s** | **+16.2%** (`11,327`) |
+| **256K Cold** (`c=1`) | 333,075 | 28.957 | **11,502.4 tok/s** | **+12.0%** (`10,267`) |
+| **32 × 119K Concurrent Prime** (`wave=4`) | 3,807,148 | 280.5 | **13,575.0 tok/s** | `0` preemptions |
+
+### 2. Short-Context Decode (`v0.4.0`, `T=0.0` vs Production `T=1.0, top_p=0.95`, `max_tokens=500`)
+
+| Workload | `C` | `T=0.0, top_p=1.00` (tok/s / step) | **`T=1.0, top_p=0.95` (tok/s / step)** | `est_acc` (`T=1.0, p=0.95`) |
+|---|---:|---:|---:|---:|
+| **`counting`** | 1 | `587.7` (`10.00 ms`) | **`572.4` (`10.27 ms`)** | 5.88 |
+| **`counting`** | 8 | `2,513.6` (`18.53 ms`) | **`2,529.5` (`18.42 ms`)** | 5.88 |
+| **`counting`** | **32** | `4,167.4` (`44.42 ms`) | **`4,211.9` (`43.89 ms`)** | 5.81 |
+| **`code`** | 1 | `439.1` (`10.44 ms`) | **`408.8` (`10.54 ms`)** | 4.31 |
+| **`code`** | 8 | `1,568.7` (`22.85 ms`) | **`1,330.4` (`24.08 ms`)** | 4.02 |
+| **`code`** | **32** | `2,921.2` (`49.16 ms`) | **`2,417.2` (`55.09 ms`)** | 4.16 |
+| **`prose`** | 1 | `273.3` (`9.94 ms`) | **`250.8` (`10.17 ms`)** | 2.55 |
+| **`prose`** | 8 | `954.5` (`21.92 ms`) | **`921.1` (`21.62 ms`)** | 2.49 |
+| **`prose`** | **32** | `1,899.3` (`40.82 ms`) | **`1,802.4` (`40.78 ms`)** | 2.30 |
+
+*(Certified TP-local `top_p/top_k` async delivers exact `T=0` step-time parity under `T=1.0, top_p=0.95`: `43.89 vs 44.42 ms` on counting, `40.78 vs 40.82 ms` on prose.)*
+
+### 3. 120K Pure Concurrent Decode (`32 × 119K = 3.81M` Unique Active Prefixes, `99.8%` Cache Hit, `0` Preemptions)
+
+| Workload | `C` | Sampling | **Aggregate (tok/s)** | Per-Req (tok/s) | Step Mean / Med (ms) | `est_acc` |
+|---|---:|---|---:|---:|---:|---:|
+| **`counting`** | 1 | `T=1.0, p=0.95` | **503.2** | 503.2 | `11.69 / 11.64` | 5.88 |
+| **`code`** | 1 | `T=1.0, p=0.95` | **300.2** | 300.2 | `11.48 / 11.52` | 3.45 |
+| **`prose`** | 1 | `T=1.0, p=0.95` | **233.1** | 233.1 | `11.46 / 11.51` | 2.67 |
+| **`counting`** | 8 | `T=1.0, p=0.95` | **2,077.8** | 259.7 | `22.37 / 22.35` | 5.88 |
+| **`code`** | 8 | `T=1.0, p=0.95` | **976.8** | 122.1 | `23.90 / 23.62` | 2.93 |
+| **`prose`** | 8 | `T=1.0, p=0.95` | **819.7** | 102.5 | `23.88 / 23.76` | 2.44 |
+| **`counting`** | **32** | `T=0.0, p=1.00` | **3,452.1** | 107.9 | `53.44 / 53.51` | 5.88 |
+| **`counting`** | **32** | **`T=1.0, p=0.95`** | **3,454.2** | **107.9** | **`53.78 / 53.75`** | 5.92 |
+| **`code`** | **32** | `T=0.0, p=1.00` | **2,024.4** | 63.3 | `50.92 / 42.85` | 3.24 |
+| **`code`** | **32** | **`T=1.0, p=0.95`** | **1,919.7** | **60.0** | **`50.64 / 42.35`** | 3.05 |
+| **`prose`** | **32** | `T=0.0, p=1.00` | **1,668.3** | 52.1 | `46.53 / 41.23` | 2.43 |
+| **`prose`** | **32** | **`T=1.0, p=0.95`** | **1,591.2** | **49.7** | **`43.27 / 41.90`** | 2.16 |
 
 ### 4. Verification & Hardware Stability Gates
-- **Zero-Spill Kernel Hygiene**: All 28 deployed SM80 CUDA kernels (`Track A` 6 + `Track B-v2` 12 + `Track C` 4 + `Track E` 6 wired / 10 entry in `argmax_sm80.cu`) verified **`0 bytes stack frame / 0 bytes spill`** via `ptxas -v`.
-- **Unit & 4-GPU Suites**: `verify_track_e_prob_sample.py` **`119/119` CPU + `165/165` 4-GPU PASS** (`HierNv12 error flags = [0,0,0,0]`, true empty-residual Suite 2d `best_v_res = -inf` on rank 0 & rank 3 + positive control, slot-0-free `NaN`-poisoned Suite 2e, 20/20 CUDA-Graph replays bit-exact); `verify_hier_rs_ag.py` & `verify_hier_v9.py` **`bd == 0` PASS**; `test_track_d_v2.py` 80-tensor HBM pool (`cos >= 0.9999996`, `0` capture misses) **PASS**.
-- **Live Production Gates**: **`7/7` Quality & TTFT Gates PASS** (120K Needle cold/warm+25/warm+300, Math, Tool-Call, JSON, `<think>` @ `T=1.0`), **32-way mixed `T=0 + T=1.0` `32/32` PASS**, **6/6 fallback modes PASS** (`top_p`, `top_k`, `min_p`, `presence_penalty`, `logprobs`, `json_object`), **`48/48` NVLink `0` error delta**, **`1,167–1,427 MiB/GPU` free VRAM**, **`0` OOM / `0` Xid**.
+- **Zero-Spill Kernel Hygiene**: All **43/43** deployed SM80 CUDA kernels (`Track A` 6 + `Track B-v2` 12 + `Track C` 6 [`int8/int6/fp4`] + `Track E prob` 6 + `Track E top_p` 5 + `HostKV` 8) verified **`0 bytes stack frame / 0 bytes spill`** via `ptxas -v`.
+- **Automated Verification Suites**: `verify_host_kv_overlay.py` **`55/55`**, `verify_hostkv_sm80.py` **`12/12`**, `verify_track_e_topp.py` **`32/32`**, `verify_track_e_prob_sample.py` **`119/119` CPU + `165/165` 4-GPU**, `test_yoco_skip_tail.py` **`6/6`**, `stress_32way_longctx.py` **`4/4`** — all PASS.
+- **Live Production Gates (`benchmarks/verify_1214_gates.py`)**: **`8/8` PASS** (Think+Math `T=1.0`, Parallel 3-Tool Calling & Multi-Turn Synthesis, Structured JSON, Native Vision `carrots.jpeg` w/ ViT offload, 147K Cold Needle `13,576 tok/s`, 147K Warm Reuse `0.72 s / 99.6%`, Seeded `T=1.0` Determinism).
+- **Hardware Health**: Post-boot free VRAM **`1,141–1,189 MiB/GPU`** (`319–365 MiB/GPU` after 256K + 32×120K stress), **`0` OOM**, **`0` Xid**, **`0` preemptions**, **`48/48` NVLink active lanes** (1 transient GPU 0↔1 Link 10 hardware recovery during 3.81M stress, 0 runtime errors).
 
 ---
 
@@ -102,7 +111,7 @@ Dual-socket Xeon servers with 4× NVLink-unlocked CMP 170HX 80GB cards form **tw
 - Docker + NVIDIA Container Toolkit and base images from `canoziia/vllm-sm80`:
   - `ghcr.io/canoziia/vllm-sm80:latest`
   - `ghcr.io/canoziia/vllm-sm80/lmcache-server:latest`
-- Official unmodified `DeepSeek-V4.1-Flash` weights (`474 GiB` MXFP4/FP8).
+- Official unmodified `DeepSeek-V4.1-Flash-1214` weights (`MXFP4/FP8`).
 
 ### Build Kernels & Launch
 
@@ -110,25 +119,29 @@ Dual-socket Xeon servers with 4× NVLink-unlocked CMP 170HX 80GB cards form **tw
 git clone https://github.com/kaka86mm/dsv41-tp4-nvlink-170hx.git
 cd dsv41-tp4-nvlink-170hx
 
-# 1. Verify read-only Python overlay checksums
+# 1. Verify all 20 read-only Python overlay checksums
 (cd overlays && sha256sum -c SHA256SUMS)
 
-# 2. Build both zero-spill SM80 shared libraries from source (uses $VLLM_IMAGE via Docker)
+# 2. Build all four zero-spill SM80 shared libraries from source (enforces 0 B spill via ptxas -v)
 bash kernels/build.sh
 
 # 3. Configure paths & API key
 cp ops/env.example .env
 $EDITOR .env
 
-# 4. Start LMCache (64 GiB L1 + 500 GiB L2) + vLLM TP4 with v0.3.0 full stack
+# 4. Start LMCache (64 GiB L1 + 120 GiB L2 LRU) + vLLM TP4 with v0.4.0 full stack
 bash ops/start-tp4.sh
 
-# 5. Wait ~9 min for weight load + CUDA graph capture, then verify
+# 5. Wait ~10 min for weight load + CUDA graph capture, then run 8/8 live quality gates
 VLLM_BASE_URL=http://127.0.0.1:8000 VLLM_API_KEY=<your-key> \
-  python3 benchmarks/verify_needle_multimodal.py
+  python3 benchmarks/verify_1214_gates.py
 
-# Optional: run Track E CPU selftests locally (119/119)
+# Optional: run local CPU selftests (zero GPU required)
+python3 verification/verify_host_kv_overlay.py --cpu-selftest
+python3 verification/verify_hostkv_sm80.py --cpu-selftest
+python3 verification/verify_track_e_topp.py --cpu-selftest
 python3 verification/verify_track_e_prob_sample.py --cpu-selftest
+python3 benchmarks/stress_32way_longctx.py --selftest
 ```
 
 ---
@@ -137,52 +150,52 @@ python3 verification/verify_track_e_prob_sample.py --cpu-selftest
 
 ```text
 dsv41-tp4-nvlink-170hx/
-├── README.md                              # English overview & v0.3.0 benchmark tables
+├── README.md                              # English overview & v0.4.0 benchmark tables
 ├── README.zh-CN.md                        # 简体中文说明与全量基准
-├── CHANGELOG.md                           # Release notes (v0.1.0 – v0.3.0)
+├── CHANGELOG.md                           # Release notes (v0.1.0 – v0.4.0)
 ├── LICENSE                                # Apache License 2.0
 ├── NOTICE                                 # Upstream attribution (canoziia, pora1245/hdlab, vLLM, LMCache)
 ├── assets/dsv41/                          # Hero banner, topology, and EN/ZH benchmark SVGs
 ├── kernels/
-│   ├── build.sh                           # One-command SM80 source build + strict 0-spill ptxas gate
+│   ├── build.sh                           # One-command 4-library SM80 build + strict 0-spill ptxas gate
+│   ├── hostkv_sm80_kernels.cu             # v0.4.0 Dual-NV12 HostKV gather/dedup/IPC (8 zero-spill kernels)
+│   ├── tp_local_topp_sm80.cu              # v0.4.0 Certified TP-local top_p/top_k async (5 zero-spill kernels)
 │   ├── mxfp4_bf16tc_sm80.cu               # Original Track B-v2 0-spill BF16-TC MoE (12 kernels)
 │   └── hdlab_sm80/                        # Minimal Apache-2.0 SM80 subset (pora1245/hdlab-vllm-sm80 + _ext ABI)
 ├── overlays/
-│   ├── SHA256SUMS                         # Checksums for all 12 read-only Python overlays
-│   ├── host_shm_all_reduce.py             # HierNv12 v8.1 + v9 fused decode + RS/AG-INT8
-│   ├── cuda_communicator.py               # TP4 CudaCommunicator + Track E Path 2 chunked BF16 AG
-│   ├── model_runner.py                    # Track E Path 1 T>0 TP-local probabilistic sampling
-│   ├── model.py                           # Prefill overlap AR + Track A/C + Shared INT8-g128 lm_head
-│   ├── ampere_mhc.py                      # Track D-v2 CoefficientsMmaBf16 + versioned _FN_BF16_CACHE
-│   ├── mhc.py                             # Track C v9 + zero-VRAM HDLAB prefill mHC
-│   ├── marlin_moe.py                      # Track B-v2 BF16-TC MoE (MIN_M=256) + HDLAB fallback
-│   ├── marlin_utils_fp8.py                # Track A cublasLt alignment + zero-VRAM _ext GEMM
-│   ├── dsv41_dense_mxfp8.py               # Track D-v2 standby dense selector (default OFF)
-│   ├── attention.py / dspark.py / dspark_fp8_head.py  # Prefill cublasLt + Shared INT8-g128 head
+│   ├── SHA256SUMS                         # Checksums for all 20 read-only Python overlays
+│   ├── host_kv_offload.py                 # v0.4.0 NUMA 2x mirrors + NV12 split + permutation-safe fallback
+│   ├── host_shm_all_reduce.py             # HierNv12 v8.1 + v9 (int8/int6/fp4) + RS/AG-INT8
+│   ├── model_runner.py                    # Certified TP-local top_p/top_k async + prob_sample + greedy
+│   ├── model_state.py                     # Dynamic YOCO skip-tail (partial-trim & PIECEWISE hardened)
+│   ├── engram.py                          # In-place _post_wkv (-160 MiB/GPU) + NUMA pinning
+│   ├── dflash_speculator.py / ampere_indexer.py / row_shard.py / cudagraph_utils.py / lmcache_mq.py
+│   └── cuda_communicator.py / model.py / ampere_mhc.py / mhc.py / marlin_moe.py / marlin_utils_fp8.py / dsv41_dense_mxfp8.py / attention.py / dspark.py / dspark_fp8_head.py
 ├── ops/
-│   ├── env.example                        # Sanitized v0.3.0 production .env template
-│   ├── start-tp4.sh                       # One-command launcher (12 overlays + 2 built .so + /dev/shm cleanup)
+│   ├── env.example                        # Sanitized v0.4.0 production .env template
+│   ├── start-tp4.sh                       # One-command launcher (20 overlays + 4 built .so + 120 GiB L2 cap)
 │   └── cap-refresh.sh                     # 270W power limit persistence helper
-├── verification/                          # Track A / C / D-v2 / E CPU + 4-GPU verification & patcher suite
+├── verification/                          # HostKV, top_p, YOCO skip-tail, HierNv12 v9 quant, Track A/C/D/E suites
 ├── benchmarks/
-│   ├── verify_needle_multimodal.py        # Text + Needle + Multimodal live verification
-│   ├── bench_track_e_steady.py            # Half-open (t0, t1] + chained-burst T=0/T=1.0 steady-state bench
-│   └── results/                           # summary.json + committed opt20pct & Track E JSONLs
+│   ├── verify_1214_gates.py               # 8/8 production quality & 147K needle/vision/tool/determinism gates
+│   ├── bench_longctx_decode.py            # 32x120K pure concurrent long-context decode benchmark
+│   ├── stress_32way_longctx.py            # 32-way long-context zero-queue / passkey / preemption stress harness
+│   ├── bench_track_e_steady.py            # 27-point (t0, t1] steady-state short-context A/B benchmark
+│   └── results/                           # summary.json + committed v0.3.0 & v0.4.0 JSON/JSONLs
 └── docs/
-    ├── OPTIMIZATION.md                    # Full v0.1–v0.3 engineering ledger, rooflines, negative findings (EN)
+    ├── OPTIMIZATION.md                    # Full v0.1–v0.4 engineering ledger, rooflines, negative findings (EN)
     └── OPTIMIZATION.zh-CN.md              # 显存账本、物理天花板归因、负向实验与硬件排坑详解 (ZH)
 ```
 
 ---
 
-## Honest Negative Findings & Physical 270 W Ceilings
+## Honest Engineering Notes & Physical 270 W Ceilings
 
-Full details, CUDA-Event per-operator ledgers, and ablation tables are in [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md) ([中文版](docs/OPTIMIZATION.zh-CN.md)):
+Full details, VRAM ledgers, and negative experiments are in [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md) ([中文版](docs/OPTIMIZATION.zh-CN.md)):
 
-- **INT8 `mma.m16n8k32` E2M1×INT8 MoE (`Track B v1`)**: Rejected — GA100's per-`k32` `I2F.F32.S32` rescale executes on the XU pipe (`~32–48 cyc/warp`), losing to BF16 `mma.m16n8k16` direct FP32 accumulation (`32 cyc/warp`), which led to our winning original **Track B-v2** BF16-TC kernel.
-- **Wave-2 Candidates Rejected on Hardware**: Mid-M decode `BM=16/32` MoE (`canoziia` `dsv4_mxfp4_decode` wins `M=48..192` by `+0.64–5.98 ms/40L`), `router_align_sm80` (`_fgta`/unfused wins `M=6/12/192`), and grouped `wo_a` (`r2.woa_marlin_ksplit` wins decode; `torch.einsum` beats both `lt_total` and `lt_pretransposed` on prefill).
-- **Standby Dense Selector (`VLLM_OPT_DENSE_HDLAB_SEL=0`)**: Live `VLLM_DSV41_OPT_PROFILE=auto` already activates lock-free `ksplit_nobar`, matching `hdlab` at `M <= 64` with `0 B` extra workspace (saving `34 MiB/GPU`).
-- **Why ~13.5K Prefill & ~4.1K `C=32` Decode Hit Physics**: At `270 W` PL on Broadwell-EP PCIe Gen3, prefill saturates TDP + 122-SM HBM/TC, while `C=32` decode is bounded by 384-expert MXFP4 HBM2e bandwidth (~31–38 ms/step) + 80× cross-island PCIe Gen3 INT8 AllReduce (~10 ms/step floor).
+- **Why `v0.4.0` Revived `HostKV Offload` (Previously Rejected in `v0.3.0`)**: Stock upstream `HostKV` used a single shared host buffer across both sockets, forcing NUMA-remote PCIe reads across QPI and causing `-22% to -24%` cold prefill regressions. Adding **per-island NUMA mirrors (`mbind=True`) + NV12 1/2-split gather + $O(N)$ GPU dedup** flipped HostKV into a **`+12.0% to +19.4%` prefill win** (`14,525 tok/s` @ 32K) while tripling active KV capacity to **`3.46M–7.64M` tokens**.
+- **Why `VLLM_HIER_V9_AR_DTYPE=int6` Replaced `fp4_moe`**: 4-bit E2M1 quantization of MoE outputs saved `<0.5 ms/step` at `C=32` while risking long-context passkey degradation (`31/32` on `32×155K`). Packed `INT6` keeps 8/8 quality gates clean and matched/beat `fp4_moe` on `C=32` short & 120K benchmarks.
+- **Physical `270 W` Ceilings**: At `4096`-token chunks on 4× Broadwell-EP PCIe Gen3 CMP 170HX, prefill saturates `270 W` TDP (`13.2–14.5K tok/s`), while `C=32` decode is bounded by 384-expert MXFP4 HBM2e bandwidth + 80× cross-island INT6/INT8 AllReduce (`~41–55 ms/step`).
 
 ---
 

@@ -1,4 +1,4 @@
-# 优化账本、显存预算、物理天花板与排坑详解（`v0.1.0 – v0.3.0`）
+# 优化账本、显存预算、物理天花板与排坑详解（`v0.1.0 – v0.4.0`）
 
 [English](OPTIMIZATION.md) · 简体中文
 
@@ -21,6 +21,7 @@
 | Track E 路径 1 & 路径 2（概率采样 + 分块 AG） | **`0.00 GiB`** | `0 B` 静态显存；路径 2 每块 `del gathered` 将瞬时峰值压在 `16 MiB` |
 | LMCache L1 SHM GPU 页表（`64 GiB` L1） | `0.26 GiB` | `cudaHostRegister` 实测约 `~4.2 MiB/GPU` 每 GiB L1 |
 | **热身后 / 压测后空闲显存（`v0.3.0`）** | **`1,375–1,427` → `1,167–1,219 MiB`** | **`0` OOM / `0` Xid / `48/48` NVLink 零增量** |
+| **`v0.4.0` 变化（`1214` + `HostKV=1` + `KV=1.60 GB` + 原地 Engram）** | **`1,141–1,189` → `319–365 MiB`** | **`3,459,085–7,643,462` 活跃 KV**（`3.30×–7.29×` @ 1M）；原地 Engram 省 `160 MiB/GPU` 峰值；`LMCACHE_L2_MAX_GB=120` LRU 封顶；**`0` OOM / `0` Xid / `0` 抢占** |
 
 ---
 
@@ -54,6 +55,20 @@
 - **前置 rank 一致 Fail-Closed 守卫**：在 GEMM 与集合通信前拦截 LoRA（`base_layer`/`lora_config`）、`yoco_prefill_only`（同时查 `lm_model` 与 `lm_model.model`）、要求外层 `self.model.compute_logits_local`、有限正数 `lp.scale`、非标准 `Sampler`/`RejectionSampler`、`watermark_config`、added vocab、短尾部切片、`num_new_sampled_tokens_per_step != 1`、严格 `cu_num_logits_np` 与 `decode_query_len <= width`、极小/非有限温度（仅允许 `0` 或 `>= 1e-5`）、`top_p/top_k/min_p`、`may_mask_logits`（惩罚/偏置/违禁词/思考预算/自定义处理器）、logprobs、语法掩码及异设备 `temp`/`seeds`。
 - **路径 2（`VLLM_HIER_AG_CHUNKED=1`, `overlays/cuda_communicator.py`）**：面向任意 2D `dim == 1`（`-1`）、16B 对齐 CUDA 张量的位级精确行分块 `HierNv12` AllGather（`hier_ag_max < nbytes <= 64 MiB`），每块 `del gathered` 限制瞬时峰值至 `16 MiB`，将 `top_p < 1` 回退路径 AG 提速 **`1.44×`**（`3,633.0 → 2,525.9 µs`）。
 
+### 2.8 `v0.4.0` 升级 —— `DeepSeek-V4.1-Flash-1214`、Dual-NV12 HostKV、认证异步 `top_p/top_k`、`INT6` v9 与动态 YOCO Skip-Tail
+1. **Dual-NV12 Host-RAM 稀疏 KV 卸载（`kernels/hostkv_sm80_kernels.cu`, `overlays/host_kv_offload.py`）**：
+   - 将上游单副本宿主 KV 池改造为**双岛 NUMA 本地镜像**（每岛 `5.28 GiB`，`mbind=True` 绑定至 NUMA 0 / NUMA 1）叠加 **8 个 0-spill SM80 核**（`sm80_hisparse_gather_nv12_split`、`sm80_prefill_gather_nv12_split`、`sm80_prefill_dedup_remap`、`sm80_prefill_dedup_nv12_split`）。
+   - 每个 NV12 孤岛内（`0↔1`、`2↔3`）双卡按 50/50 拆分本地 PCIe 读，再经 25 GB/s/lane NV12 P2P 互换另一半，配合单调代次屏障全程兼容 CUDA Graph 重放。
+   - **审计加固**：`sm80_prefill_dedup_nv12_split` 由各岛独立 `atomicCAS` 构建唯一行表（岛 0 与岛 1 的置换序 `P0 != P1`）。若 NV12 dedup 成功后 gather 失败/跳过，回退路径严格走本卡 `hisparse_gather_compact`，杜绝跨岛 4 卡 `all_gather` 混叠置换表（`55/55` CPU overlay 自检 + `12/12` ABI 自检全过）。
+2. **认证精确 TP 本地 `top_p` / `top_k` 异步采样（`kernels/tp_local_topp_sm80.cu`, `overlays/model_runner.py`）**：
+   - **5 个 0-spill IEEE-754 核**（禁用 `--use_fast_math`，1-ULP `nextafterf` 证书安全边界）：各卡先将 `[M, 32320]` 分片规约成 `528 B/行` 的本地 top-64 + LSE + `cut_val` 证书，全局归并证明 nucleus 截断点严格高于 `cut_val` 后完成采样或 DSpark 验证/残差重采样（`VLLM_OPT_TP_LOCAL_TOP_P=1`, `VLLM_OPT_TP_LOCAL_TOP_P_ASYNC=1`）。
+   - 彻底消除 `T=1.0, top_p=0.95` 的采样税：`C=32` `counting` 达 `4,211.9 tok/s / 43.89 ms`（对比 `T=0.0` `4,167.4 / 44.42 ms`），`prose` 达 `1,802.4 / 40.78 ms`（对比 `1,899.3 / 40.82 ms`）。
+3. **`HierNv12 v9` 紧致 `INT6` 解码通信（`VLLM_HIER_V9_AR_DTYPE=int6`）**：
+   - 在 `hier_v9_h1_int6_post_collapse<false/true>`（`96` regs, `0 B spill`, `84 B` smem）内实现 6-bit 打包/解包，跨岛解码流量较 INT8 再降 `25%`，同时规避 `fp4_moe` 4-bit E2M1 激活量化带来的长上下文 passkey 风险（`w2_fp4` 曾在 `32×155K` 掉至 `31/32`）。
+4. **动态 YOCO Skip-Tail（`overlays/model_state.py`）与原地 Engram（`overlays/engram.py`）**：
+   - 跳过长预填前段冗余的解码层 SWA 重放（`min_remaining=448`, `window=128`，带优先级与多模态守卫）。修复 `prepare_attn()` 在 `PIECEWISE + graph_uses_replay_batch` 前过早清零 `_skipped_swa_end_np` 及 `_prepare_replay_batch()` 漏记 partial-trim（`kept_lens < window`）的边界漏洞（`verification/test_yoco_skip_tail.py` 6/6 全过）。
+   - 原地 Engram `_post_wkv`（`M >= 256` 非捕获路径）净省 `160.0 MiB/GPU` 峰值预填显存。
+
 ---
 
 ## 3. 270 W 物理双屋顶天花板归因
@@ -74,6 +89,9 @@ DeepSeek-V4.1-Flash 共 **40 层**（`0..20` 共 **21 层 YOCO 编码层**产出
 4. **Engram NUMA 亲和性**：`VLLM_DSV41_ENGRAM_NUMA_INTERLEAVE=0` + `VLLM_DSV41_ENGRAM_NUMA_BIND=1` 将每卡 `23.60 GiB` Engram 表绑定到本地 NUMA 节点。
 5. **跨块 NVLink 超级块竞态（`RS/AG-INT8`）**：当 `n_sb % nb != 0` 时，必须先按消费端划分 `[sb_lo, sb_hi)` 再跨 NVLink 推送。
 6. **严禁插件内私建 cuBLAS 句柄**：贴近 80 GiB 显存边界时，外部 `.so` 应通过 `_ext` 接口复用 PyTorch 当前句柄。
+7. **HostKV NV12 dedup 跨岛置换表隔离**：`sm80_prefill_dedup_nv12_split` 在各岛内独立 `atomicCAS` 分配槽位（`P0 != P1`），若后续 NV12 gather 失败，绝不可落入跨岛 4 卡 `all_gather`，必须 fail-closed 回退本卡 `hisparse_gather_compact`。
+8. **动态 YOCO skip-tail 的 partial-trim 与 PIECEWISE 顺序**：只要 `kept_lens < query_lens` 使解码层 SWA KV 已填区间不足 `window`，必须记录 `seq_lens - kept_lens`；且当 `PIECEWISE` 仍会进入 `_prepare_replay_batch()` 时，禁止在 `prepare_attn()` 中提前清零 `_skipped_swa_end_np`。
+9. **LMCache L2 磁盘封顶**：通过 `LMCACHE_L2_MAX_GB=120` 参数化 `--l2-adapter` `max_capacity_gb`，避免无上限膨胀打满根分区。
 
 ---
 
@@ -86,7 +104,8 @@ DeepSeek-V4.1-Flash 共 **40 层**（`0..20` 共 **21 层 YOCO 编码层**产出
 | Wave-2 融合 `router_align_sm80`（`bs=8`） | **淘汰** | `canoziia` `_fgta` 在 `M=6/12` 胜出（`12.84/9.83` vs `16.68/16.70 µs`），非融合在 `M=192` 胜出（`27.54` vs `33.12 µs`）。 |
 | Wave-2 分组 `wo_a`（`woa_sm80` 与 `2× cublasLt`） | **淘汰** | 解码 `r2.woa_marlin_ksplit` 全段胜出（`6.17–30.70` vs `8.71–45.51 µs`）；预填 `torch.einsum`（`150.5–324.5 µs`）同时击败 `lt_total`（`209.3–567.7 µs`）与 `lt_pretransposed`（`162.7–400.2 µs`）。 |
 | `VLLM_OPT_DENSE_HDLAB_SEL=1` | **保持 `0`** | `OPT_PROFILE=auto` 已启用无锁 `ksplit_nobar`，`M <= 64` 持平且零额外工作区（省 `34 MiB/GPU`）。 |
-| `VLLM_DSV41_HOST_KV_OFFLOAD=1` | **淘汰** | 经 PCIe Gen3 + QPI 卸载导致冷预填回退 `-22% ~ -24%` 且混合并发报 `CUDA error`。 |
+| 上游单副本 `VLLM_DSV41_HOST_KV_OFFLOAD=1` | **`v0.4.0` 已攻克** | 上游单副本池强制跨 QPI 读内存导致 `-22% ~ -24%` 预填回退；`v0.4.0` 改造为双岛 NUMA 镜像 + NV12 1/2 拆分 gather + $O(N)$ GPU 去重后反超 `+12% ~ +19%`，活跃 KV 升至 `3.46M–7.64M`。 |
+| `VLLM_HIER_V9_AR_DTYPE=fp4_moe`（4-bit MoE AR） | **由 `int6` 替代** | `C=32` 较 `int6` 仅省 `<0.5 ms/步`，但 4-bit E2M1 激活量化存在长上下文 passkey 退化风险（`32×155K` 曾掉至 `31/32`）；`int6` 8/8 门禁全绿且性能持平/更优。 |
 | `LMCACHE_L1_SIZE_GB=128` | **淘汰** | `cudaHostRegister` 页表占用 `~536 MiB/GPU`，与稠密图并存易 OOM；`64 GiB` 零 OOM 最稳。 |
 | 单卡降压/超频（`+225/1590`, `+150/1560`） | **淘汰** | 合成烤机全过但在真实 vLLM 混合核瞬态下有一张 128-SM 卡触发 `Xid 172/48`；默认 V/F + `270 W` 零 Xid。 |
 | 跨 QPI 零拷贝读用 `ld.global.cg` | **淘汰** | 绕过 L1 将 128B 合并 PCIe 读打碎为 32B sector（`M=144..192` 慢 `+5–6 µs`）。 |

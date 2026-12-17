@@ -1,4 +1,4 @@
-# Optimization Ledger, VRAM Budget, Physical Rooflines & Pitfalls (`v0.1.0 – v0.3.0`)
+# Optimization Ledger, VRAM Budget, Physical Rooflines & Pitfalls (`v0.1.0 – v0.4.0`)
 
 English · [简体中文](OPTIMIZATION.zh-CN.md)
 
@@ -21,6 +21,7 @@ On 80 GB CMP 170HX cards (`81,920 MiB` nominal), ECC/driver overhead leaves **`7
 | Track E Path 1 & Path 2 (`prob_sample` + chunked AG) | **`0.00 GiB`** | `0 B` static VRAM; Path 2 `del gathered` caps transient chunks at `16 MiB` |
 | LMCache L1 SHM GPU page tables (`64 GiB` L1) | `0.26 GiB` | Empirically `~4.2 MiB/GPU` per GiB of L1 RAM via `cudaHostRegister` |
 | **Post-Warmup / Post-Stress Free VRAM (`v0.3.0`)** | **`1,375–1,427` → `1,167–1,219 MiB`** | **0 OOMs / 0 Xids / `48/48` NVLink 0 delta** |
+| **`v0.4.0` Delta (`1214` + `HostKV=1` + `KV=1.60 GB` + Engram In-Place)** | **`1,141–1,189` → `319–365 MiB`** | **`3,459,085–7,643,462` active KV** (`3.30×–7.29×` @ 1M); Engram in-place reclaims `160 MiB/GPU` peak; `LMCACHE_L2_MAX_GB=120` LRU cap; **0 OOMs / 0 Xids / 0 preemptions** |
 
 ---
 
@@ -54,6 +55,20 @@ Ported the minimal Apache-2.0 SM80 subset (`sm80_common.cuh`, `argmax_sm80.cu`, 
 - **Hardened Pre-GEMM Guards**: All checks are rank-uniform and fail closed before the GEMM/collective on LoRA (`hasattr(lp/lm_head, "base_layer")`, `lora_config`), `yoco_prefill_only` (both `lm_model` and `lm_model.model`), outer-model `self.model.compute_logits_local`, finite positive `lp.scale`, non-`Sampler`/`RejectionSampler` subclasses (`GPUWatermarkSampler`), `watermark_config`, added vocab, short TP tail shards, `num_new_sampled_tokens_per_step != 1`, fail-closed `cu_num_logits_np` & `decode_query_len <= width`, `temp` (`T == 0` or `T >= 1e-5`), `top_p != 1.0`, `top_k != V`, `min_p > 0`, `may_mask_logits` (penalties/bias/bad_words/thinking_budget/custom processors), logprobs, grammar, and foreign-device `temp`/`seeds`.
 - **Path 2 (`VLLM_HIER_AG_CHUNKED=1`, `overlays/cuda_communicator.py`)**: Bit-exact row-chunked `HierNv12` AllGather for 2D `dim == 1` (`-1`) 16B-aligned CUDA tensors (`hier_ag_max < nbytes <= 64 MiB`), halving transient peak VRAM via `del gathered` (`16 MiB`), speeding up `top_p < 1` / fallback logits AG by **`1.44×`** (`3,633.0 → 2,525.9 µs`).
 
+### 2.8 `v0.4.0` Upgrades — `DeepSeek-V4.1-Flash-1214`, Dual-NV12 HostKV, Certified `top_p/top_k` Async, `INT6` v9 & Dynamic YOCO Skip-Tail
+1. **Dual-NV12 Host-RAM Sparse KV Offload (`kernels/hostkv_sm80_kernels.cu`, `overlays/host_kv_offload.py`)**:
+   - Replaces stock single-copy HostKV with **per-island NUMA-local 2× mirrors** (`5.28 GiB/island`, `mbind=True` on NUMA 0 & NUMA 1) plus **8 zero-spill SM80 kernels** (`sm80_hisparse_gather_nv12_split`, `sm80_prefill_gather_nv12_split`, `sm80_prefill_dedup_remap`, `sm80_prefill_dedup_nv12_split`).
+   - Within each NV12 island (`0↔1`, `2↔3`), partner GPUs split PCIe reads 50/50 and exchange halves over 25 GB/s/lane NV12 P2P using graph-safe monotonic generation barriers.
+   - **Audit Hardening**: `sm80_prefill_dedup_nv12_split` builds island-local `atomicCAS` unique tables (Island 0 and Island 1 may order unique rows differently). When `sm80_prefill_gather_nv12_split` fails/skips after NV12 dedup, fallback routes strictly to rank-local `hisparse_gather_compact` — never cross-island 4-rank `all_gather`. Verified `55/55` CPU overlay tests + `12/12` ABI tests.
+2. **Certified Exact TP-Local `top_p` / `top_k` Async Sampling (`kernels/tp_local_topp_sm80.cu`, `overlays/model_runner.py`)**:
+   - **5 zero-spill IEEE-754 kernels** (no `--use_fast_math`, 1-ULP `nextafterf` certificate safety margin): each rank compresses its `[M, 32320]` shard to a `528 B/row` local top-64 + LSE + `cut_val` certificate, then merges across TP4 and proves the global nucleus cutoff lies strictly above `cut_val` before sampling / DSpark verify + residual resample (`VLLM_OPT_TP_LOCAL_TOP_P=1`, `VLLM_OPT_TP_LOCAL_TOP_P_ASYNC=1`).
+   - Eliminates the `T=1.0, top_p=0.95` sampling overhead (`C=32` counting `4,211.9 tok/s / 43.89 ms` vs `T=0.0` `4,167.4 / 44.42 ms`; prose `1,802.4 / 40.78 ms` vs `1,899.3 / 40.82 ms`).
+3. **`HierNv12 v9` Packed `INT6` Decode AllReduce (`VLLM_HIER_V9_AR_DTYPE=int6`)**:
+   - Adds 6-bit packed `INT6` (`hier_v9_h1_int6_post_collapse<false/true>`, `96` regs, `0 B spill`, `84 B` smem) reducing cross-socket decode AR payload by `25%` vs INT8 without 4-bit E2M1 MoE activation quantization risk (`fp4_moe` saved `<0.5 ms` at `C=32` while `w2_fp4` dropped `32×155K` passkey to `31/32`).
+4. **Dynamic YOCO Skip-Tail (`overlays/model_state.py`) & In-Place Engram (`overlays/engram.py`)**:
+   - Skips redundant early-chunk decoder SWA replay layers (`min_remaining=448`, `window=128`, priority & multimodal guarded). Hardened so `prepare_attn()` never clears `_skipped_swa_end_np` ahead of `PIECEWISE + graph_uses_replay_batch` and `_prepare_replay_batch()` records exact `unpop_end = seq_lens` (`all_skip`) or `seq_lens - kept_lens` (partial trim with `kept_lens < window`), verified `6/6` in `verification/test_yoco_skip_tail.py`.
+   - In-place Engram `_post_wkv` (`M >= 256`, outside capture) reclaims `160.0 MiB/GPU` peak prefill VRAM.
+
 ---
 
 ## 3. Physical Dual-Roofline Ceilings (`4× CMP 170HX @ 270 W`)
@@ -74,6 +89,9 @@ DeepSeek-V4.1-Flash has **40 total layers** (`21` YOCO encoder layers `0..20` pr
 4. **Engram NUMA placement**: `VLLM_DSV41_ENGRAM_NUMA_INTERLEAVE=0` + `VLLM_DSV41_ENGRAM_NUMA_BIND=1` pins each rank's `23.60 GiB` Engram table to its local NUMA node.
 5. **Cross-block NVLink superblock races (`RS/AG-INT8`)**: Consumer block partitions `[sb_lo, sb_hi)` MUST be computed before NVLink pushes when `n_sb % nb != 0`.
 6. **External cuBLAS handle reuse**: Never create separate `cublasCreate()`/`cublasLtCreate()` contexts inside custom `.so` plugins when running near the 80 GiB HBM envelope — pass PyTorch's `torch.cuda.current_blas_handle()` via `_ext` entry points.
+7. **HostKV NV12 dedup island permutation safety**: `sm80_prefill_dedup_nv12_split` assigns unique slots via per-island `atomicCAS`, so Island 0 and Island 1 may produce different permutations (`P0 != P1`). Never fall back from NV12 dedup into a 4-rank cross-island `all_gather`; fail closed to rank-local `hisparse_gather_compact`.
+8. **Dynamic YOCO skip-tail partial-trim & PIECEWISE ordering**: Always record `seq_lens - kept_lens` whenever `kept_lens < query_lens` leaves `< window` rows populated in decoder SWA KV, and never clear `_skipped_swa_end_np` in `prepare_attn()` when `PIECEWISE` will still enter `_prepare_replay_batch()`.
+9. **LMCache L2 disk cap**: Parameterize `--l2-adapter` `max_capacity_gb` via `LMCACHE_L2_MAX_GB=120` so NVMe L2 LRU-evicts safely well before filling root disks.
 
 ---
 
@@ -86,7 +104,8 @@ DeepSeek-V4.1-Flash has **40 total layers** (`21` YOCO encoder layers `0..20` pr
 | Wave-2 Fused `router_align_sm80` (`bs=8`) | **Rejected** | `canoziia` `_fgta` wins `M=6/12` (`12.84/9.83` vs `16.68/16.70 µs`) and unfused wins `M=192` (`27.54` vs `33.12 µs`). |
 | Wave-2 Grouped `wo_a` (`woa_sm80` & `2× cublasLt`) | **Rejected** | `r2.woa_marlin_ksplit` wins all decode `M=6..192` (`6.17–30.70` vs `8.71–45.51 µs`); on prefill, `torch.einsum` (`150.5–324.5 µs`) beats both `lt_total` (`209.3–567.7 µs`) and `lt_pretransposed` (`162.7–400.2 µs`). |
 | `VLLM_OPT_DENSE_HDLAB_SEL=1` | **Kept `0`** | `OPT_PROFILE=auto` already enables lock-free `ksplit_nobar`, matching `hdlab` at `M <= 64` with `0 B` workspace (saves `34 MiB/GPU`). |
-| `VLLM_DSV41_HOST_KV_OFFLOAD=1` | **Rejected** | Regressed cold prefill by `-22% to -24%` over PCIe Gen3 + QPI and crashed under mixed concurrency. |
+| Stock upstream `VLLM_DSV41_HOST_KV_OFFLOAD=1` (single-copy) | **Solved in `v0.4.0`** | Stock single-copy host pool forced cross-QPI reads (`-22% to -24%` prefill regression). Replaced in `v0.4.0` by NUMA 2× island mirrors + NV12 1/2-split gather + $O(N)$ GPU dedup (`+12% to +19%` prefill win, `3.46M–7.64M` active KV). |
+| `VLLM_HIER_V9_AR_DTYPE=fp4_moe` (4-bit MoE AR) | **Replaced by `int6`** | Saved `<0.5 ms/step` at `C=32` vs `int6`, while 4-bit E2M1 activation quantization risked long-context passkey regressions (`31/32` on `32×155K`). `int6` matches/beats `fp4_moe` with `8/8` gates PASS. |
 | `LMCACHE_L1_SIZE_GB=128` | **Rejected** | `cudaHostRegister` MMU page tables cost `~536 MiB/GPU`, triggering OOM alongside dense graphs. `64 GiB` is 100% OOM-free. |
 | Per-card undervolt/OC (`+225/1590`, `+150/1560`) | **Rejected** | Hit `Xid 172/48` (GPC SRAM ECC) on one unlocked 128-SM card under real vLLM transients. Stock V/F + `270 W` is 100% Xid-free. |
 | `ld.global.cg` on cross-QPI zero-copy host reads | **Rejected** | Bypassing L1 fragmented 128B PCIe bursts into 32B sectors (`+5–6 µs` slower at `M=144..192`). |

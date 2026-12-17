@@ -368,7 +368,9 @@ def prepare(layer) -> None:
         cur = torch.cuda.current_stream(dev)
         _alloc_scratch_on_stream(dev, cur)
         if os.environ.get("VLLM_OPT_DENSE_HDLAB_SEL", "0") == "1":
-            _alloc_hdlab_ws(dev, cur, allow_capture_default=True)
+            # Eagerly load CDLL outside CUDA graph capture; all active
+            # _hdlab_dense_sel_match cells use split_k=1 (0 B workspace).
+            _get_hdlab_dense_lib()
         if dev.index not in _CAPTURE_ROOT_SCRATCH:
             _CAPTURE_ROOT_SCRATCH[dev.index] = _make_scratch_buffers(dev, cur)
         # Pre-allocate on vLLM's global aux_stream() as well so SharedExperts
@@ -379,8 +381,8 @@ def prepare(layer) -> None:
             aux = aux_stream()
             if aux is not None and aux.device == dev:
                 _alloc_scratch_on_stream(dev, aux)
-                if os.environ.get("VLLM_OPT_DENSE_HDLAB_SEL", "0") == "1":
-                    _alloc_hdlab_ws(dev, aux, allow_capture_default=False)
+                # Note: aux_stream only runs shared_w2 (576, 5120) which uses
+                # split_k=1 (0 B workspace), so skip allocating a second 16 MiB ws.
         except Exception:
             pass
 
@@ -392,7 +394,7 @@ _HDLAB_WS: dict[tuple[int, int], torch.Tensor] = {}
 _HDLAB_CAPTURE_WS: dict[int, torch.Tensor] = {}
 # Exactly one private capture stream per device owns `_HDLAB_CAPTURE_WS[dev]`.
 _HDLAB_CAPTURE_STREAM: dict[int, int] = {}
-_HDLAB_WS_BYTES = 17 * 1024 * 1024  # 64 KiB zeroed counters + 16 MiB split-K partials
+_HDLAB_WS_BYTES = 64 * 1024 + 16 * 1024 * 1024  # exact 16.06 MiB (single default stream)
 
 
 def _get_hdlab_dense_lib():
@@ -473,16 +475,27 @@ def _get_hdlab_ws(device: torch.device) -> torch.Tensor | None:
 
 
 def _hdlab_dense_sel_match(M: int, K: int, N: int) -> bool:
-    """Empirically proven GPU-0 (122-SM) winning cells for hdlab decode GEMM."""
-    if M < 1:
+    """Empirically proven GPU-0 (122-SM) winning split_k==1 (0 B ws) cells
+    for hdlab decode GEMM where canoziia KSPLIT_NOBAR=1 has no TP4 entry.
+    M<=32 stays on canoziia KSPLIT_NOBAR=1 (which matches/beats hdlab with 0 B ws)."""
+    if M < 33 or M > 192:
         return False
-    if M <= 8 and (K, N) in ((5120, 1792), (2048, 5120), (576, 5120)):
+    if (K, N) == (576, 5120):
         return True
-    if 33 <= M <= 64 and (K, N) == (576, 5120):
-        return True
-    if 129 <= M <= 192 and (K, N) == (2048, 5120):
+    if (K, N) == (2048, 5120) and (M <= 48 or M >= 129):
         return True
     return False
+
+
+def _hdlab_dense_needs_ws(M: int, K: int, N: int) -> bool:
+    """Shapes/M-ranges whose mxfp8_sm80 tuned plan uses split_k == 1 never touch
+    `workspace` (bounded_splits returns 1 for nullptr), so they need 0 B ws and
+    can run race-free on any stream including aux_stream()."""
+    if (K, N) == (576, 5120):
+        return False
+    if (K, N) == (2048, 5120) and M >= 33:
+        return False
+    return True
 
 
 def try_apply(x: torch.Tensor, layer, size_n: int, size_k: int, bias):
@@ -549,13 +562,20 @@ def try_apply(x: torch.Tensor, layer, size_n: int, size_k: int, bias):
                 _hlib, "sm80_mxfp8_decode_workspace_bytes"
             ):
                 _hlib = False
-        _hws = _get_hdlab_ws(x2.device) if _hlib else None
-        if _hlib and _kfn is not None and _hws is not None:
-            _need = int(_hlib.sm80_mxfp8_decode_workspace_bytes(M, size_n))
-            if _hws.numel() >= _need:
+        _needs_ws = _hdlab_dense_needs_ws(M, size_k, size_n)
+        _hws = _get_hdlab_ws(x2.device) if (_hlib and _needs_ws) else None
+        if _hlib and _kfn is not None and (not _needs_ws or _hws is not None):
+            _ws_ok = True
+            _ws_ptr = 0
+            if _needs_ws:
+                _need = int(_hlib.sm80_mxfp8_decode_workspace_bytes(M, size_n))
+                _ws_ok = _hws is not None and _hws.numel() >= _need
+                if _ws_ok:
+                    _ws_ptr = _hws.data_ptr()
+            if _ws_ok:
                 _rc = _kfn(
                     x2.data_ptr(), w.data_ptr(), s.data_ptr(), 0,
-                    out.data_ptr(), _hws.data_ptr(),
+                    out.data_ptr(), _ws_ptr,
                     M, size_n, size_k, size_n, size_k,
                     torch.cuda.current_stream(x2.device).cuda_stream,
                 )
@@ -564,7 +584,7 @@ def try_apply(x: torch.Tensor, layer, size_n: int, size_k: int, bias):
                         try_apply._hdlab_dense_sel_logged = True
                         import logging as _logging
                         _logging.getLogger(__name__).info(
-                            "VLLM_OPT_DENSE_HDLAB_SEL ACTIVE: M=%d K=%d N=%d %s (dedicated 17MiB zeroed ws)",
+                            "VLLM_OPT_DENSE_HDLAB_SEL ACTIVE: M=%d K=%d N=%d %s (0B split_k=1)",
                             M, size_k, size_n,
                             "replicated" if _rep else "plain",
                         )

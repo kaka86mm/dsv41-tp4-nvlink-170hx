@@ -409,10 +409,22 @@ def hdlab_bf16_mm_lt_nt(
     import os
     m, k = x_2d.shape
     n = w_bf16.shape[0]
+    _m_aligned = (
+        (m & 255) == 0
+        or m in (1344, 2752)
+        or (m >= 2560 and (m & 63) == 0 and os.environ.get("VLLM_HDLAB_CUBLASLT_PAD", "1") == "1")
+    )
+    _m_pad = m
+    if (
+        not _m_aligned
+        and 3840 < m < 4096
+        and os.environ.get("VLLM_HDLAB_CUBLASLT_PAD", "1") == "1"
+    ):
+        _m_pad = 4096
     if (
         os.environ.get("VLLM_HDLAB_CUBLASLT_PREFILL", "0") == "1"
         and m >= 768
-        and ((m & 255) == 0 or m in (1344, 2752))
+        and (_m_aligned or _m_pad > m)
         and (n & 7) == 0
         and (k & 7) == 0
         and x_2d.dtype == torch.bfloat16
@@ -438,16 +450,22 @@ def hdlab_bf16_mm_lt_nt(
             else:
                 _HDLAB_LT_LIB = False
         if _HDLAB_LT_LIB:
-            x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
+            if _m_pad > m:
+                x_c = torch.empty((_m_pad, k), dtype=torch.bfloat16, device=x_2d.device)
+                x_c[:m].copy_(x_2d)
+                x_c[m:].zero_()
+            else:
+                x_c = x_2d if x_2d.is_contiguous() else x_2d.contiguous()
             if (x_c.data_ptr() & 15) == 0 and (w_bf16.data_ptr() & 15) == 0:
                 use_out = (
-                    out is not None
+                    _m_pad == m
+                    and out is not None
                     and out.dtype == torch.bfloat16
                     and out.is_contiguous()
                     and out.numel() == m * n
                     and (out.data_ptr() & 15) == 0
                 )
-                out_2d = out.view(m, n) if use_out else torch.empty((m, n), dtype=torch.bfloat16, device=x_c.device)
+                out_pad = out.view(m, n) if use_out else torch.empty((_m_pad, n), dtype=torch.bfloat16, device=x_c.device)
                 _didx = x_c.device.index
                 _ws = _HDLAB_LT_WS.get(_didx)
                 if _ws is None:
@@ -456,18 +474,28 @@ def hdlab_bf16_mm_lt_nt(
                 st = torch.cuda.current_stream(x_c.device).cuda_stream
                 blas_h = torch.cuda.current_blas_handle()
                 rc = _HDLAB_LT_LIB.sm80_bf16_gemm_lt_nt_ext(
-                    x_c.data_ptr(), w_bf16.data_ptr(), out_2d.data_ptr(),
-                    int(m), int(n), int(k), blas_h, _ws.data_ptr(), 262144, st,
+                    x_c.data_ptr(), w_bf16.data_ptr(), out_pad.data_ptr(),
+                    int(_m_pad), int(n), int(k), blas_h, _ws.data_ptr(), 262144, st,
                 )
                 if rc == 0:
                     if not _HDLAB_LT_LOGGED:
                         _HDLAB_LT_LOGGED = True
                         from vllm.logger import init_logger as _hd_init_logger
                         _hd_init_logger(__name__).info(
-                            "VLLM_HDLAB_CUBLASLT_PREFILL ACTIVE (0-VRAM ext handle): M=%d N=%d K=%d",
-                            m, n, k,
+                            "VLLM_HDLAB_CUBLASLT_PREFILL ACTIVE (0-VRAM ext handle): M=%d (pad=%d) N=%d K=%d",
+                            m, _m_pad, n, k,
                         )
-                    return out_2d
+                    if _m_pad > m:
+                        if (
+                            out is not None
+                            and out.dtype == torch.bfloat16
+                            and out.is_contiguous()
+                            and out.numel() == m * n
+                        ):
+                            out.view(m, n).copy_(out_pad[:m])
+                            return out.view(m, n)
+                        return out_pad[:m]
+                    return out_pad
     if (
         out is not None
         and out.dtype == torch.bfloat16

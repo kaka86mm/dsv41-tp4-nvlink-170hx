@@ -2,6 +2,43 @@
 
 All notable changes to this project are documented in this file.
 
+## [v0.4.0] — 2026-12-18
+
+### Added
+- **Official `DeepSeek-V4.1-Flash-1214` Support + Dual-NV12 Host-RAM Sparse KV Offload (`3.46M–7.64M` Active KV, `0` Preemptions)**:
+  - **Zero-Spill HostKV SM80 Kernels ([`kernels/hostkv_sm80_kernels.cu`](kernels/hostkv_sm80_kernels.cu), 8 kernels, `0 B stack / 0 B spill`)**: CUDA IPC handle management, full CUDA-Graph safe `sm80_hisparse_gather_nv12_split` (1/2-split intra-island decode gather), `sm80_prefill_gather_nv12_split` (1/2-split prefill gather), `sm80_prefill_dedup_remap` ($O(N)$ zero-sort dedup), and `sm80_prefill_dedup_nv12_split` (`kMaxGrid=96`).
+  - **NUMA-Local 2× Island Mirrors + Hardened Overlay ([`overlays/host_kv_offload.py`](overlays/host_kv_offload.py), [`verification/patch_host_kv_offload.py`](verification/patch_host_kv_offload.py))**: allocates two `5.28 GiB` NUMA-local HostKV mirrors (`mbind=True` on NUMA 0 & NUMA 1), eliminates cross-QPI PCIe reads during both decode and prefill, adds `VLLM_DSV41_HOST_KV_NV12_STAGING_MB=48` (clamped `[16, 64]`), enforces `numa_mirror_active` + 16B alignment preconditions, and hardens `sm80_prefill_dedup_nv12_split` fallback to rank-local `hisparse_gather_compact` so independent island `atomicCAS` permutations can never be mixed across islands.
+  - Expands active KV capacity from `1.06M–1.32M` to **`3,459,085–7,643,462` tokens (`3.30×–7.29×` @ 1M)**, enabling true **32-way × 120K (`3.81M` unique prefixes)** zero-queue, zero-preemption concurrent serving.
+- **Certified Exact TP-Local `top_p` / `top_k` Async Sampling ([`kernels/tp_local_topp_sm80.cu`](kernels/tp_local_topp_sm80.cu), 5 kernels, `0 B stack / 0 B spill`)**:
+  - `sm80_tp_local_topk64_lse` reduces each rank's vocab shard to an exact local top-64 + log-sum-exp + fail-closed `cut_val` certificate (`528 B/row`, 1-ULP `nextafterf` safety margin, no `--use_fast_math`), followed by `sm80_tp_topk_topp_sample[_async]` and `sm80_tp_topk_topp_verify_spec[_async]` (`VLLM_OPT_TP_LOCAL_TOP_P=1`, `VLLM_OPT_TP_LOCAL_TOP_P_ASYNC=1`).
+  - Eliminates the `T=1.0, top_p=0.95` logits AllGather tax at `C=32` (`43.89 ms` vs `T=0.0` `44.42 ms` on counting; `40.78 ms` vs `40.82 ms` on prose) with zero host-sync stall in steady state.
+- **`HierNv12 v9` Packed `INT6` Fused Decode Collectives (`VLLM_HIER_V9_AR_DTYPE=int6`, [`overlays/host_shm_all_reduce.py`](overlays/host_shm_all_reduce.py))**:
+  - Adds 6-bit packed `INT6` (`hier_v9_h1_int6_post_collapse<false/true>`, `0 B spill`, `96` regs, `84 B` smem) alongside `int8`/`fp4` variants, cutting cross-socket decode AR payload by `25%` vs INT8 while preserving full accuracy (8/8 live quality gates PASS) and outperforming `fp4_moe` on 27-point `C=32` counting/prose.
+- **Dynamic YOCO Skip-Tail (`overlays/model_state.py`), In-Place Engram (`overlays/engram.py`), & DSpark Mixed-Trim (`overlays/dflash_speculator.py`, `overlays/ampere_indexer.py`)**:
+  - `VLLM_DSV41_YOCO_DYNAMIC_SKIP=1`: dynamically skips redundant early-chunk decoder SWA replay layers (`min_remaining=448`, `window=128`, priority & multimodal guarded), hardened against partial-trim (`kept_lens < window`) and `PIECEWISE + graph_uses_replay_batch` premature state clearing (verified 6/6 in [`verification/test_yoco_skip_tail.py`](verification/test_yoco_skip_tail.py)).
+  - `VLLM_DSV41_ENGRAM_INPLACE=1`: performs `_post_wkv` in-place for `M >= 256` outside CUDA graph capture, reclaiming **`160.0 MiB/GPU`** peak prefill VRAM.
+  - `VLLM_DSV41_DSPARK_MIXED_TRIM=1`, `VLLM_DSV41_INDEXER_MIXED_DECODE_SHARD=1`, `VLLM_OPT_BF16TC_MIN_M=193`, `VLLM_LONG_PREFILL_THRESHOLD=4096`, `VLLM_KV_CACHE_MEMORY=1600000000`, and parameterized `LMCACHE_L2_MAX_GB=120` LRU cap + `overlays/lmcache_mq.py`.
+- **4-Library Zero-Spill Source Build & Expanded Verification Suite**:
+  - [`kernels/build.sh`](kernels/build.sh) now builds all 4 SM80 libraries (`libmxfp4_bf16tc.so`, `libsm80_kernels.so`, `libhostkv_sm80.so`, `libtp_local_topp_sm80.so`) and enforces strict `0 B stack / 0 B spill` across all **43/43** deployed kernels.
+  - Added [`verification/verify_host_kv_overlay.py`](verification/verify_host_kv_overlay.py) (`55/55` CPU), [`verification/verify_hostkv_sm80.py`](verification/verify_hostkv_sm80.py) (`12/12` CPU), [`verification/verify_track_e_topp.py`](verification/verify_track_e_topp.py) (`32/32` CPU), [`verification/test_yoco_skip_tail.py`](verification/test_yoco_skip_tail.py) (`6/6`), [`verification/verify_hier_v9_quant.py`](verification/verify_hier_v9_quant.py), [`benchmarks/verify_1214_gates.py`](benchmarks/verify_1214_gates.py) (`8/8` live gates), [`benchmarks/bench_longctx_decode.py`](benchmarks/bench_longctx_decode.py), and [`benchmarks/stress_32way_longctx.py`](benchmarks/stress_32way_longctx.py).
+
+### Benchmarks (`v0.4.0`, `DeepSeek-V4.1-Flash-1214`, `270W`, `HostKV=1`, `ar_dtype=int6`, `running=0->0`)
+- **Cold Prefill (`cached_tokens=0`)**:
+  - `32K` (`44.5K`): **`14,525.1 tok/s`** (`3.063 s`, `+19.4%` vs stock HostKV)
+  - `64K` (`86.4K`): **`14,096.0 tok/s`** (`6.132 s`, `+17.7%` vs stock HostKV)
+  - `128K` (`172.8K`): **`13,167.4 tok/s`** (`13.123 s`, `+16.2%` vs stock HostKV)
+  - `256K` (`333.1K`): **`11,502.4 tok/s`** (`28.957 s`, `+12.0%` vs stock HostKV)
+  - `32 × 119K` concurrent priming (`3.81M` unique tokens, `wave=4`): **`13,575.0 tok/s`** (`280.5 s`, `0` preemptions)
+- **Short-Context Decode (`T=1.0, top_p=0.95` production sampling)**:
+  - `C=1`: counting **`572.4`** (`10.27 ms`) | code **`408.8`** (`10.54 ms`) | prose **`250.8`** (`10.17 ms`)
+  - `C=8`: counting **`2,529.5`** (`18.42 ms`) | code **`1,330.4`** (`24.08 ms`) | prose **`921.1`** (`21.62 ms`)
+  - `C=32`: counting **`4,211.9 tok/s`** (`43.89 ms`, **`+10.4%` vs `v0.3.0` `top_p=0.95`**, beats `T=0.0` `4,167.4 / 44.42 ms`) | code **`2,417.2`** (`55.09 ms`) | prose **`1,802.4`** (`40.78 ms`, **`+6.7%` vs `v0.3.0` `top_p=0.95`**)
+- **120K Pure Concurrent Decode (`32 × 119K = 3.81M` active unique prefixes, `99.8%` cache hit, `0` preemptions, `T=1.0, top_p=0.95`)**:
+  - `C=1`: counting **`503.2`** (`11.69 ms`) | code **`300.2`** (`11.48 ms`) | prose **`233.1`** (`11.46 ms`)
+  - `C=8`: counting **`2,077.8`** (`22.37 ms`) | code **`976.8`** (`23.90 ms`) | prose **`819.7`** (`23.88 ms`)
+  - `C=32`: counting **`3,454.2 tok/s`** (`107.9/req`, `53.78 ms`) | code **`1,919.7 tok/s`** (`60.0/req`, `50.64 ms`, med `42.35 ms`) | prose **`1,591.2 tok/s`** (`49.7/req`, `43.27 ms`, med `41.90 ms`)
+- **Quality & Hardware Health**: `8/8` live gates PASS (incl. 147K cold needle `13,576 tok/s`, 147K warm reuse `0.72 s / 99.6%`, native vision, 3-tool parallel calling, structured JSON, seeded determinism), post-boot free VRAM `1,141–1,189 MiB/GPU`, post-stress free VRAM `319–365 MiB/GPU`, `0` OOM, `0` Xids, `0` preemptions, `48/48` NVLink active lanes (1 transient GPU 0↔1 Link 10 hardware recovery during 3.81M stress, 0 runtime errors).
+
 ## [v0.3.0] — 2026-12-13
 
 ### Added

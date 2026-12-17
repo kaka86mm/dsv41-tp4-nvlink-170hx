@@ -16,7 +16,11 @@ source "${ENV_FILE}"
 OVERLAY_DIR="${OVERLAY_DIR:-${REPO_DIR}/overlays}"
 mkdir -p "${VLLM_CACHE}/tmp" "${LMCACHE_L2_PATH}"
 
-for so_file in "${OVERLAY_DIR}/libmxfp4_bf16tc.so" "${OVERLAY_DIR}/libsm80_kernels.so"; do
+for so_file in \
+  "${OVERLAY_DIR}/libmxfp4_bf16tc.so" \
+  "${OVERLAY_DIR}/libsm80_kernels.so" \
+  "${OVERLAY_DIR}/libhostkv_sm80.so" \
+  "${OVERLAY_DIR}/libtp_local_topp_sm80.so"; do
   if [ ! -f "${so_file}" ]; then
     echo "ERROR: ${so_file} not found. Build SM80 kernels first with: bash kernels/build.sh" >&2
     exit 1
@@ -43,6 +47,7 @@ docker run -d \
   --security-opt apparmor=unconfined \
   -e PYTHONUNBUFFERED=1 \
   -v "${LMCACHE_L2_PATH}:/lmcache-l2" \
+  -v "${OVERLAY_DIR}/lmcache_mq.py:/opt/lmcache-patched/lmcache/v1/multiprocess/mq.py:ro" \
   --entrypoint lmcache \
   "${LMCACHE_IMAGE}" \
   server \
@@ -58,7 +63,7 @@ docker run -d \
   --l1-size-gb="${LMCACHE_L1_SIZE_GB:-64}" \
   --eviction-policy=LRU \
   --max-workers=8 \
-  --l2-adapter='{"type":"fs_native","base_path":"/lmcache-l2","num_workers":2,"use_odirect":false,"max_capacity_gb":500,"adopt_existing":true,"eviction":{"eviction_policy":"LRU"}}'
+  --l2-adapter="{\"type\":\"fs_native\",\"base_path\":\"/lmcache-l2\",\"num_workers\":2,\"use_odirect\":false,\"max_capacity_gb\":${LMCACHE_L2_MAX_GB:-120},\"adopt_existing\":true,\"eviction\":{\"eviction_policy\":\"LRU\"}}"
 
 for _ in $(seq 1 60); do
   curl -fsS http://127.0.0.1:18556/status >/dev/null 2>&1 && break
@@ -82,41 +87,63 @@ docker run -d \
   -e NVIDIA_DRIVER_CAPABILITIES=compute,utility \
   -e HF_HUB_OFFLINE=1 \
   -e VLLM_WORKER_MULTIPROC_METHOD=spawn \
-  -e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64 \
+  -e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB="${VLLM_SPARSE_INDEXER_MAX_LOGITS_MB:-96}" \
+  -e VLLM_HDLAB_CUBLASLT_PAD="${VLLM_HDLAB_CUBLASLT_PAD:-1}" \
+  -e VLLM_DSV41_INDEXER_MIXED_DECODE_SHARD="${VLLM_DSV41_INDEXER_MIXED_DECODE_SHARD:-1}" \
+  -e VLLM_DSV41_HOST_KV_STATS_LOG="${VLLM_DSV41_HOST_KV_STATS_LOG:-0}" \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False \
   -e NCCL_IB_DISABLE=1 \
   -e NCCL_P2P_LEVEL=NVL \
   -e VLLM_DSV4_MXFP4_DECODE_MAX_TOKENS=192 \
   -e VLLM_DSV41_OPT_PROFILE="${VLLM_DSV41_OPT_PROFILE:-auto}" \
-  -e VLLM_DSV41_HOST_KV_OFFLOAD="${VLLM_DSV41_HOST_KV_OFFLOAD:-0}" \
+  -e VLLM_DSV41_HOST_KV_OFFLOAD="${VLLM_DSV41_HOST_KV_OFFLOAD:-1}" \
+  -e VLLM_DSV41_HOST_KV_PREFILL_MODE="${VLLM_DSV41_HOST_KV_PREFILL_MODE:-nv12_split}" \
+  -e VLLM_DSV41_HOST_KV_GPU_BARRIER="${VLLM_DSV41_HOST_KV_GPU_BARRIER:-1}" \
+  -e VLLM_DSV41_HOST_KV_PROFILE="${VLLM_DSV41_HOST_KV_PROFILE:-0}" \
+  -e HOSTKV_SM80_LIB=/opt/opt20pct/libhostkv_sm80.so \
+  -e VLLM_DSV41_HOST_KV_NUMA_MIRROR="${VLLM_DSV41_HOST_KV_NUMA_MIRROR:-1}" \
+  -e VLLM_DSV41_HOST_KV_NVLINK_DECODE="${VLLM_DSV41_HOST_KV_NVLINK_DECODE:-1}" \
+  -e VLLM_DSV41_HOST_KV_FAST_UNIQUE="${VLLM_DSV41_HOST_KV_FAST_UNIQUE:-1}" \
+  -e VLLM_DSV41_HOST_KV_NV12_STAGING_MB="${VLLM_DSV41_HOST_KV_NV12_STAGING_MB:-48}" \
+  -e OPT_TP_LOCAL_TOPP_LIB=/opt/opt20pct/libtp_local_topp_sm80.so \
+  -e VLLM_OPT_TP_LOCAL_TOP_P="${VLLM_OPT_TP_LOCAL_TOP_P:-1}" \
+  -e VLLM_OPT_TP_LOCAL_TOP_P_ASYNC="${VLLM_OPT_TP_LOCAL_TOP_P_ASYNC:-1}" \
+  -e VLLM_OPT_TP_LOCAL_TOP_P_ASYNC_ALLOW_FULL_P="${VLLM_OPT_TP_LOCAL_TOP_P_ASYNC_ALLOW_FULL_P:-0}" \
   -e VLLM_DSV41_OFFLOAD_VISION_EMBED="${VLLM_DSV41_OFFLOAD_VISION_EMBED:-1}" \
   -e VLLM_DSV41_LM_HEAD_INT8="${VLLM_DSV41_LM_HEAD_INT8:-1}" \
-  -e VLLM_DSV41_PREFILL_DMA_RING=0 \
-  -e VLLM_DSV41_PREFILL_ROW_SHARD="${VLLM_DSV41_PREFILL_ROW_SHARD:-0}" \
-  -e VLLM_DSV41_PREFILL_AR_OVERLAP="${VLLM_DSV41_PREFILL_AR_OVERLAP:-1}" \
-  -e VLLM_DSV41_PREFILL_AR_SPLIT_MOE="${VLLM_DSV41_PREFILL_AR_SPLIT_MOE:-1}" \
-  -e VLLM_DSV41_PREFILL_2MB_MOE="${VLLM_DSV41_PREFILL_2MB_MOE:-0}" \
-  -e VLLM_DSV41_PREFILL_AG_INT8="${VLLM_DSV41_PREFILL_AG_INT8:-1}" \
-  -e VLLM_DSV41_PREFILL_2MB_OPROJ="${VLLM_DSV41_PREFILL_2MB_OPROJ:-1}" \
-  -e VLLM_DSV41_PREFILL_ASYNC_ENGRAM="${VLLM_DSV41_PREFILL_ASYNC_ENGRAM:-0}" \
-  -e VLLM_DSV41_ENGRAM_NUMA_INTERLEAVE=0 \
-  -e VLLM_DSV41_ENGRAM_NUMA_BIND=1 \
-  -e VLLM_DSV41_METADATA_SHARE_PADDED="${VLLM_DSV41_METADATA_SHARE_PADDED:-1}" \
-  -e VLLM_DSV41_DECODE_REQ_SIZES="${VLLM_DSV41_DECODE_REQ_SIZES:-1,2,3,4,6,8,12,16,24,32}" \
-  -e VLLM_DSV41_SUBWIDTH_GRAPHS="${VLLM_DSV41_SUBWIDTH_GRAPHS:-1,2,3,4,6,8,12,16,24,32:2-5}" \
-  -e VLLM_DSV41_MIXED_SPEC_FULL_GRAPH="${VLLM_DSV41_MIXED_SPEC_FULL_GRAPH:-1}" \
-  -e VLLM_DSV41_MIXED_SPEC_TOKENS="${VLLM_DSV41_MIXED_SPEC_TOKENS:-16,24,32,40,48,64,80,96,128,160,192}" \
   -e HDLAB_SM80_KERNELS_LIB=/opt/hdlab/libsm80_kernels.so \
   -e VLLM_HDLAB_SM80_KERNELS_SO=/opt/hdlab/libsm80_kernels.so \
   -e VLLM_HDLAB_MXFP4_PREFILL="${VLLM_HDLAB_MXFP4_PREFILL:-1}" \
   -e VLLM_HDLAB_CUBLASLT_PREFILL="${VLLM_HDLAB_CUBLASLT_PREFILL:-1}" \
   -e VLLM_HDLAB_MHC_PREFILL="${VLLM_HDLAB_MHC_PREFILL:-1}" \
+  -e VLLM_DSV41_PREFILL_DMA_RING=0 \
+  -e VLLM_DSV41_PREFILL_ROW_SHARD="${VLLM_DSV41_PREFILL_ROW_SHARD:-0}" \
+  -e VLLM_DSV41_PREFILL_2MB_MOE="${VLLM_DSV41_PREFILL_2MB_MOE:-0}" \
+  -e VLLM_DSV41_PREFILL_AG_INT8="${VLLM_DSV41_PREFILL_AG_INT8:-1}" \
+  -e VLLM_DSV41_PREFILL_2MB_OPROJ="${VLLM_DSV41_PREFILL_2MB_OPROJ:-1}" \
+  -e VLLM_DSV41_PREFILL_ASYNC_ENGRAM="${VLLM_DSV41_PREFILL_ASYNC_ENGRAM:-0}" \
+  -e VLLM_HIER_PREFILL_RS_AG="${VLLM_HIER_PREFILL_RS_AG:-1}" \
+  -e VLLM_HIER_RS_INT8="${VLLM_HIER_RS_INT8:-1}" \
+  -e VLLM_DSV41_PREFILL_AR_OVERLAP="${VLLM_DSV41_PREFILL_AR_OVERLAP:-1}" \
+  -e VLLM_DSV41_PREFILL_AR_SPLIT_MOE="${VLLM_DSV41_PREFILL_AR_SPLIT_MOE:-1}" \
+  -e VLLM_HIER_V9_MHC_FUSE="${VLLM_HIER_V9_MHC_FUSE:-1}" \
+  -e VLLM_HIER_V9_BF16_MAX_ROWS="${VLLM_HIER_V9_BF16_MAX_ROWS:-6}" \
+  -e VLLM_HIER_V9_AR_DTYPE="${VLLM_HIER_V9_AR_DTYPE:-int6}" \
+  -e VLLM_DSV41_YOCO_DYNAMIC_SKIP="${VLLM_DSV41_YOCO_DYNAMIC_SKIP:-1}" \
+  -e VLLM_DSV41_DSPARK_MIXED_TRIM="${VLLM_DSV41_DSPARK_MIXED_TRIM:-1}" \
+  -e VLLM_DSV41_ENGRAM_INPLACE="${VLLM_DSV41_ENGRAM_INPLACE:-1}" \
   -e OPT_BF16TC_MOE_LIB=/opt/opt20pct/libmxfp4_bf16tc.so \
   -e VLLM_OPT_BF16TC_MOE="${VLLM_OPT_BF16TC_MOE:-1}" \
-  -e VLLM_OPT_BF16TC_MIN_M="${VLLM_OPT_BF16TC_MIN_M:-256}" \
+  -e VLLM_OPT_BF16TC_MIN_M="${VLLM_OPT_BF16TC_MIN_M:-193}" \
   -e VLLM_OPT_MHC_BF16_FN="${VLLM_OPT_MHC_BF16_FN:-1}" \
-  -e VLLM_OPT_DENSE_HDLAB_SEL="${VLLM_OPT_DENSE_HDLAB_SEL:-0}" \
-  -e VLLM_OPT_TP_LOCAL_PROB_SAMPLE="${VLLM_OPT_TP_LOCAL_PROB_SAMPLE:-1}" \
+  -e VLLM_OPT_DENSE_HDLAB_SEL="${VLLM_OPT_DENSE_HDLAB_SEL:-1}" \
+  -e VLLM_DSV41_ENGRAM_NUMA_INTERLEAVE=0 \
+  -e VLLM_DSV41_ENGRAM_NUMA_BIND=1 \
+  -e VLLM_DSV41_METADATA_SHARE_PADDED="${VLLM_DSV41_METADATA_SHARE_PADDED:-1}" \
+  -e VLLM_DSV41_DECODE_REQ_SIZES="${VLLM_DSV41_DECODE_REQ_SIZES:-1,2,3,4,6,8,12,16,24,32}" \
+  -e VLLM_DSV41_SUBWIDTH_GRAPHS="${VLLM_DSV41_SUBWIDTH_GRAPHS:-1:1-5;2,4,8,16,32:2-5}" \
+  -e VLLM_DSV41_MIXED_SPEC_FULL_GRAPH="${VLLM_DSV41_MIXED_SPEC_FULL_GRAPH:-1}" \
+  -e VLLM_DSV41_MIXED_SPEC_TOKENS="${VLLM_DSV41_MIXED_SPEC_TOKENS:-16,24,32,40,48,64,80,96,128,160,192}" \
   -e VLLM_HOST_ALLREDUCE="${VLLM_HOST_ALLREDUCE:-1}" \
   -e VLLM_HOST_ALLREDUCE_MAX_SIZE="${VLLM_HOST_ALLREDUCE_MAX_SIZE:-41943040}" \
   -e VLLM_HIER_AR_FLAT_MAX="${VLLM_HIER_AR_FLAT_MAX:-40960}" \
@@ -130,11 +157,8 @@ docker run -d \
   -e VLLM_HIER_AR_H2_CHUNKS="${VLLM_HIER_AR_H2_CHUNKS:-6}" \
   -e VLLM_HIER_AR_H2_BLOCKS="${VLLM_HIER_AR_H2_BLOCKS:-32}" \
   -e VLLM_HIER_AR_H2_INT8="${VLLM_HIER_AR_H2_INT8:-1}" \
-  -e VLLM_HIER_PREFILL_RS_AG="${VLLM_HIER_PREFILL_RS_AG:-1}" \
-  -e VLLM_HIER_RS_INT8="${VLLM_HIER_RS_INT8:-1}" \
-  -e VLLM_HIER_V9_MHC_FUSE="${VLLM_HIER_V9_MHC_FUSE:-1}" \
-  -e VLLM_HIER_V9_BF16_MAX_ROWS="${VLLM_HIER_V9_BF16_MAX_ROWS:-6}" \
   -e VLLM_HIER_AG_MAX_SIZE="${VLLM_HIER_AG_MAX_SIZE:-4194304}" \
+  -e VLLM_OPT_TP_LOCAL_PROB_SAMPLE="${VLLM_OPT_TP_LOCAL_PROB_SAMPLE:-1}" \
   -e VLLM_HIER_AG_CHUNKED="${VLLM_HIER_AG_CHUNKED:-1}" \
   -e VLLM_HIER_AG_CHUNKED_MAX_BYTES="${VLLM_HIER_AG_CHUNKED_MAX_BYTES:-67108864}" \
   -e PYTHONUNBUFFERED=1 \
@@ -153,8 +177,17 @@ docker run -d \
   -v "${OVERLAY_DIR}/mhc.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/ops/mhc.py:ro" \
   -v "${OVERLAY_DIR}/ampere_mhc.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mhc.py:ro" \
   -v "${OVERLAY_DIR}/dsv41_dense_mxfp8.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/kernels/linear/mxfp8/dsv41_dense_mxfp8.py:ro" \
+  -v "${OVERLAY_DIR}/host_kv_offload.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/host_kv_offload.py:ro" \
+  -v "${OVERLAY_DIR}/row_shard.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/row_shard.py:ro" \
+  -v "${OVERLAY_DIR}/ampere_indexer.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/indexer.py:ro" \
+  -v "${OVERLAY_DIR}/model_state.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/model_state.py:ro" \
+  -v "${OVERLAY_DIR}/dflash_speculator.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py:ro" \
+  -v "${OVERLAY_DIR}/engram.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/common/engram.py:ro" \
+  -v "${OVERLAY_DIR}/cudagraph_utils.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu/cudagraph_utils.py:ro" \
   -v "${OVERLAY_DIR}/libsm80_kernels.so:/opt/hdlab/libsm80_kernels.so:ro" \
   -v "${OVERLAY_DIR}/libmxfp4_bf16tc.so:/opt/opt20pct/libmxfp4_bf16tc.so:ro" \
+  -v "${OVERLAY_DIR}/libhostkv_sm80.so:/opt/opt20pct/libhostkv_sm80.so:ro" \
+  -v "${OVERLAY_DIR}/libtp_local_topp_sm80.so:/opt/opt20pct/libtp_local_topp_sm80.so:ro" \
   "${VLLM_IMAGE}" \
   "/models/${DSV41_MODEL_DIR}" \
   --host=0.0.0.0 \
@@ -171,13 +204,13 @@ docker run -d \
   --max-num-seqs="${VLLM_MAX_NUM_SEQS:-32}" \
   --max-num-batched-tokens="${VLLM_MAX_NUM_BATCHED_TOKENS:-4096}" \
   --scheduling-policy=priority \
-  --long-prefill-token-threshold="${VLLM_LONG_PREFILL_THRESHOLD:-2048}" \
+  --long-prefill-token-threshold="${VLLM_LONG_PREFILL_THRESHOLD:-4096}" \
   --long-prefill-token-threshold-adaptive \
   --kv-cache-dtype=auto \
-  --kv-cache-memory="${VLLM_KV_CACHE_MEMORY:-1220000000}" \
+  --kv-cache-memory="${VLLM_KV_CACHE_MEMORY:-1600000000}" \
   --prefix-cache-retention-interval=1024 \
   --kv-transfer-config='{"kv_connector":"LMCacheMPConnector","kv_connector_module_path":"lmcache.integration.vllm.lmcache_mp_connector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"127.0.0.1","lmcache.mp.port":5556,"lmcache.mp.mp_transfer_mode":"engine_driven"}}' \
-  --compilation-config="{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"decode_cudagraph_capture_request_sizes\":[${VLLM_DSV41_DECODE_REQ_SIZES:-1,2,3,4,6,8,12,16,24,32}],\"max_decode_cudagraph_capture_tokens\":192,\"prefill_cudagraph_capture_token_sizes\":[16,32,64,128,192]}" \
+  --compilation-config="{\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"decode_cudagraph_capture_request_sizes\":[${VLLM_DSV41_DECODE_REQ_SIZES:-1,2,3,4,6,8,12,16,24,32}],\"max_decode_cudagraph_capture_tokens\":192,\"prefill_cudagraph_capture_token_sizes\":[16,32,64,128,192],\"decoder_replay_cudagraph_capture_sizes\":[1,16,32,48,64,96,128,160,192]}" \
   --enable-prefix-caching \
   --enable-prompt-tokens-details \
   --engram-config='{"cpu_offload":true}' \
@@ -190,4 +223,4 @@ docker run -d \
   --reasoning-parser=deepseek_v41 \
   --api-key="${VLLM_API_KEY}"
 
-echo "Started deepseek-v4.1-flash-tp4 (${GPU_POWER_LIMIT_W:-270}W + 4096chunk + HierNv12 v8.1/v9 + BF16-TC MoE + BF16 mHC fn + INT8g128 lm_head + Track E T>0 Prob Sample + ${LMCACHE_L1_SIZE_GB:-64}G L1)"
+echo "Started deepseek-v4.1-flash-tp4 (${GPU_POWER_LIMIT_W:-270}W + 1214 + Dual-NV12 HostKV 3.46-7.64M + HierNv12 v9 int6 + Certified TP-local top_p async + YOCO skip-tail + ${LMCACHE_L1_SIZE_GB:-64}G L1 / ${LMCACHE_L2_MAX_GB:-120}G L2)"

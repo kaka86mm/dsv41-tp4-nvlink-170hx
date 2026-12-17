@@ -2458,6 +2458,658 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         )
     # END OPT20PCT_TRACK_E_PROB_SAMPLE_METHODS
 
+    # BEGIN OPT20PCT_TRACK_E_TOPP_METHODS
+    @classmethod
+    def _load_tp_local_topp_lib(cls):
+        """Bind the three Track E exact TP-local top_p/top_k kernels (fail closed).
+
+        Cached on the class as `(so_path, lib)`; an env path change rebinds.
+        A missing `.so` or a missing symbol disables the fast path instead of
+        raising inside `sample()`.
+        """
+        import ctypes
+
+        so_path = os.environ.get(
+            "OPT_TP_LOCAL_TOPP_LIB",
+            "/opt/opt20pct/libtp_local_topp_sm80.so",
+        )
+        state = getattr(cls, "_opt_topp_lib_state", None)
+        if state is not None and state[0] == so_path:
+            return state[1]
+        _argtypes = {
+            # logits, row_stride_bytes, dtype_code, cu_num_logits_opt,
+            # idx_mapping, idx_is_i64, temp, pkt_out, M, num_reqs,
+            # valid_cols, vocab_offset, stream_ptr
+            "sm80_tp_local_topk64_lse": [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p,
+            ],
+            # gathered_pkt, idx_mapping, idx_is_i64, temp, top_p, top_k,
+            # seeds, pos, sampled_out, all_certified, M, tp_size, vocab_size,
+            # stream_ptr
+            "sm80_tp_topk_topp_sample": [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p,
+            ],
+            # gathered_pkt, draft_sampled, draft_is_i32, cu_num_logits,
+            # idx_mapping, idx_is_i64, temp, top_p, top_k, seeds, pos,
+            # sampled_out, out_num_sampled, all_certified, num_reqs, tp_size,
+            # width, vocab_size, stream_ptr
+            "sm80_tp_topk_topp_verify_spec": [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                ctypes.c_void_p,
+            ],
+        }
+        try:
+            lib = ctypes.CDLL(so_path)
+            for _name, _at in _argtypes.items():
+                _kfn = getattr(lib, _name)
+                _kfn.argtypes = _at
+                _kfn.restype = ctypes.c_int
+            for _aname, _base in (
+                ("sm80_tp_topk_topp_sample_async", "sm80_tp_topk_topp_sample"),
+                ("sm80_tp_topk_topp_verify_spec_async", "sm80_tp_topk_topp_verify_spec"),
+            ):
+                _afn = getattr(lib, _aname, None)
+                if _afn is not None:
+                    _afn.argtypes = _argtypes[_base]
+                    _afn.restype = ctypes.c_int
+        except (OSError, AttributeError) as exc:
+            _warn = getattr(logger, "warning_once", None) or logger.warning
+            _warn("DSV41: TP-local top_p/top_k disabled (%s: %s)", so_path, exc)
+            cls._opt_topp_lib_state = (so_path, None)
+            return None
+        cls._opt_topp_lib_state = (so_path, lib)
+        return lib
+
+    def _try_tp_local_topp_sample(self, hidden_states, input_batch, grammar_output):
+        """Track E: exact certified TP-local `top_p`/`top_k` sampling.
+
+        Every guard below is rank-symmetric and runs BEFORE
+        `compute_logits_local`, so an unsupported batch burns zero GEMM time and
+        can never split ranks across the collective.  If the certificate fails
+        (`all_certified != 1`), every rank returns `None` and vLLM runs its
+        stock full-vocab fallback.
+        """
+        if os.environ.get("VLLM_OPT_TP_LOCAL_TOP_P", "1") != "1":
+            return None
+        import ctypes
+
+        if self.batch_sharder is not None:
+            return None
+        if input_batch.num_reqs == 0 or input_batch.logits_indices.shape[0] == 0:
+            return None
+        if grammar_output is not None:
+            return None
+        if getattr(self, "masked_token_ids", None) is not None:
+            return None
+        sampler = self.sampler
+        if sampler is None:
+            return None
+        if type(sampler).__name__ != "Sampler":
+            return None
+        if (
+            getattr(getattr(self, "vllm_config", None), "watermark_config", None)
+            is not None
+        ):
+            return None
+        if (
+            sampler.compute_nans
+            or sampler.return_sampling_mask
+            or sampler.trace_replay_state is not None
+            or getattr(sampler, "use_fp64_gumbel", False)
+        ):
+            return None
+        if not hasattr(self.model, "compute_logits_local"):
+            return None
+        lm_model = (
+            self.model.language_model
+            if hasattr(self.model, "language_model")
+            else self.model
+        )
+        if getattr(lm_model, "yoco_prefill_only", False) or getattr(
+            getattr(lm_model, "model", None), "yoco_prefill_only", False
+        ):
+            return None
+        lm_head = getattr(lm_model, "lm_head", None)
+        lp = getattr(lm_model, "logits_processor", None)
+        if (
+            lm_head is None
+            or lp is None
+            or not getattr(lp, "use_all_gather", True)
+            or getattr(lp, "logits_as_input", False)
+            or getattr(lp, "soft_cap", None) is not None
+        ):
+            return None
+        try:
+            _lp_scale = float(getattr(lp, "scale", 1.0))
+        except (TypeError, ValueError):
+            return None
+        if not (0.0 < _lp_scale < float("inf")):
+            return None
+        if (
+            hasattr(lp, "base_layer")
+            or hasattr(lm_head, "base_layer")
+            or getattr(self, "lora_config", None) is not None
+        ):
+            return None
+        tp_size = getattr(lm_head, "tp_size", 1)
+        try:
+            tp_size = int(tp_size)
+        except (TypeError, ValueError):
+            return None
+        if tp_size not in (2, 4, 8):
+            return None
+        shard_idx = getattr(lm_head, "shard_indices", None)
+        if shard_idx is None:
+            return None
+        part_size = getattr(lm_head, "num_embeddings_per_partition", None)
+        if part_size is None:
+            return None
+        try:
+            part_size = int(part_size)
+            org_vocab_size = int(getattr(lp, "org_vocab_size", None))
+        except (TypeError, ValueError):
+            return None
+        if part_size <= 0 or org_vocab_size <= 0:
+            return None
+        if org_vocab_size <= (tp_size - 1) * part_size:
+            return None
+        try:
+            num_added = int(getattr(shard_idx, "num_added_elements", 0))
+            num_added_padded = int(
+                getattr(shard_idx, "num_added_elements_padded", 0)
+            )
+            vocab_offset = int(shard_idx.padded_org_vocab_start_index)
+            org_start = int(
+                getattr(shard_idx, "org_vocab_start_index", vocab_offset)
+            )
+            num_org_elements = int(shard_idx.num_org_elements)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        if (
+            num_added != 0
+            or num_added_padded != 0
+            or org_start != vocab_offset
+        ):
+            return None
+        valid_cols = min(num_org_elements, max(0, org_vocab_size - vocab_offset))
+        if valid_cols <= 0 or valid_cols > part_size:
+            return None
+        idx_np = input_batch.idx_mapping_np
+        ss = sampler.sampling_states
+        try:
+            vocab_size = int(ss.vocab_size)
+        except (TypeError, ValueError, AttributeError):
+            return None
+        if vocab_size <= 0:
+            return None
+        temp_np = ss.temperature.np[idx_np]
+        # `sampler.may_mask_logits` is True whenever top_p < 1.0 or top_k < V,
+        # which is the exact case this path handles. Reject every OTHER logits
+        # processor / thinking-budget / mask source fail-closed instead.
+        _tbs = getattr(sampler, "thinking_budget_state", None)
+        if _tbs is not None and getattr(_tbs, "enabled", False):
+            _use_tb = getattr(_tbs, "use_thinking_budget", None)
+            if _use_tb is None or bool(np.any(_use_tb[idx_np])):
+                return None
+        _lps = getattr(sampler, "logits_processors", None)
+        if _lps is None:
+            return None
+        for _proc in _lps:
+            _pname = type(_proc).__name__
+            if _pname == "PenaltiesState":
+                _up = getattr(_proc, "use_penalty", None)
+                if _up is None or bool(np.any(_up[idx_np])):
+                    return None
+            elif _pname == "LogitBiasState":
+                _ulb = getattr(_proc, "use_logit_bias", None)
+                if _ulb is None or bool(np.any(_ulb[idx_np])):
+                    return None
+            elif _pname == "BadWordsState":
+                _nbw = getattr(getattr(_proc, "num_bad_words", None), "np", None)
+                if _nbw is None or bool(np.any(_nbw[idx_np] > 0)):
+                    return None
+            else:
+                return None
+        if not bool(
+            np.all(np.isfinite(temp_np) & ((temp_np == 0.0) | (temp_np >= 1e-5)))
+        ):
+            return None
+        tp_np = ss.top_p.np[idx_np]
+        tk_np = ss.top_k.np[idx_np]
+        if not bool(
+            np.all(np.isfinite(tp_np) & (tp_np > 0.0) & (tp_np <= 1.0))
+        ):
+            return None
+        if not bool(np.all(tk_np >= 1)):
+            return None
+        if not bool(np.all(ss.min_p.np[idx_np] == 0.0)):
+            return None
+        if sampler.get_logprobs_dims(idx_np) is not None:
+            return None
+        # Only take this path when at least one request actually narrows the
+        # vocab; plain `top_p == 1.0 & top_k == V` belongs to the prob-sample
+        # track (which already handles it without top-k/top-p metadata).
+        if not (
+            bool(np.any(tp_np < 1.0))
+            or bool(np.any(tk_np < vocab_size))
+        ):
+            return None
+        is_spec = (
+            input_batch.num_draft_tokens > 0 and self.rejection_sampler is not None
+        )
+        if not is_spec and int(input_batch.logits_indices.shape[0]) != int(
+            input_batch.num_reqs
+        ):
+            return None
+        width = 1
+        if is_spec:
+            rs = self.rejection_sampler
+            if self.speculator is None:
+                return None
+            if type(rs).__name__ != "RejectionSampler":
+                return None
+            if getattr(self.speculator, "draft_logits", None) is not None:
+                return None
+            if (
+                getattr(rs, "use_block_verification", False)
+                or getattr(rs, "watermark_key", None) is not None
+                or getattr(rs, "synthetic_conditional_rates", None) is not None
+                or getattr(rs, "fly_window_size", 0) > 0
+            ):
+                return None
+            if (
+                int(
+                    getattr(
+                        getattr(self, "model_state", None),
+                        "num_new_sampled_tokens_per_step",
+                        1,
+                    )
+                )
+                != 1
+            ):
+                return None
+            width = int(getattr(rs, "num_speculative_steps", 0)) + 1
+            if width < 2:
+                return None
+            cu_np = getattr(input_batch, "cu_num_logits_np", None)
+            if cu_np is None:
+                return None
+            try:
+                cu_arr = np.asarray(cu_np)
+            except (TypeError, ValueError):
+                return None
+            if cu_arr.ndim != 1 or int(cu_arr.size) < 2:
+                return None
+            if int(cu_arr.size) != int(input_batch.num_reqs) + 1:
+                return None
+            try:
+                if int(cu_arr[0]) != 0:
+                    return None
+                diffs = np.diff(cu_arr)
+                if int(diffs.min()) < 0 or int(diffs.max()) > width:
+                    return None
+                decode_query_len = int(getattr(self, "decode_query_len", width))
+            except (TypeError, ValueError):
+                return None
+            if decode_query_len > width:
+                return None
+        lib = self._load_tp_local_topp_lib()
+        if lib is None:
+            return None
+        _fn_sa = getattr(lib, "sm80_tp_topk_topp_sample_async", None)
+        _fn_va = getattr(lib, "sm80_tp_topk_topp_verify_spec_async", None)
+        _allow_full_p_async = (
+            os.environ.get("VLLM_OPT_TP_LOCAL_TOP_P_ASYNC_ALLOW_FULL_P", "0") == "1"
+        )
+        use_async = (
+            os.environ.get("VLLM_OPT_TP_LOCAL_TOP_P_ASYNC", "1") == "1"
+            and bool(np.all((tk_np >= vocab_size) | (tk_np <= 64)))
+            and (
+                _allow_full_p_async
+                or not bool(np.any((tp_np >= 1.0) & (tk_np >= vocab_size)))
+            )
+            and _fn_sa is not None
+            and _fn_va is not None
+            and getattr(_fn_sa, "argtypes", None) is not None
+            and getattr(_fn_va, "argtypes", None) is not None
+        )
+        temp_gpu = ss.temperature.gpu
+        seeds_gpu = ss.seeds.gpu
+        top_p_gpu = ss.top_p.gpu
+        top_k_gpu = ss.top_k.gpu
+        if (
+            not temp_gpu.is_cuda
+            or temp_gpu.dtype != torch.float32
+            or not temp_gpu.is_contiguous()
+            or not seeds_gpu.is_cuda
+            or seeds_gpu.dtype != torch.int64
+            or not seeds_gpu.is_contiguous()
+            or not top_p_gpu.is_cuda
+            or top_p_gpu.dtype != torch.float32
+            or not top_p_gpu.is_contiguous()
+            or not top_k_gpu.is_cuda
+            or top_k_gpu.dtype != torch.int32
+            or not top_k_gpu.is_contiguous()
+        ):
+            return None
+        if getattr(self, "device", None) is not None and (
+            temp_gpu.device != self.device
+            or seeds_gpu.device != self.device
+            or top_p_gpu.device != self.device
+            or top_k_gpu.device != self.device
+        ):
+            return None
+        try:
+            from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.columns import (  # noqa: E501
+                all_gather_columns,
+            )
+        except ImportError:
+            return None
+        sample_hidden_states = hidden_states[input_batch.logits_indices]
+        local_logits = self.model.compute_logits_local(sample_hidden_states)
+        dtype_map = {torch.float32: 0, torch.bfloat16: 1, torch.float16: 2}
+        if (
+            not local_logits.is_cuda
+            or local_logits.dim() != 2
+            or local_logits.dtype not in dtype_map
+        ):
+            return None
+        if (
+            int(local_logits.shape[0])
+            != int(input_batch.logits_indices.shape[0])
+            or int(local_logits.shape[1]) != part_size
+        ):
+            return None
+        if int(local_logits.shape[1]) < valid_cols:
+            raise RuntimeError(
+                "DSV41: TP-local top_p/top_k shard width "
+                f"{int(local_logits.shape[1])} < valid_cols {valid_cols}"
+            )
+        if local_logits.stride(1) != 1:
+            local_logits = local_logits.contiguous()
+        num_logits = int(local_logits.shape[0])
+        t_dtype_code = dtype_map[local_logits.dtype]
+        t_row_stride_bytes = int(
+            local_logits.stride(0) * local_logits.element_size()
+        )
+        dev = local_logits.device
+        if getattr(self, "device", None) is not None and dev != self.device:
+            return None
+        with torch.cuda.device(dev):
+            from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
+
+            def _stream_ptr():
+                return ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
+
+            if not is_spec:
+                idx_map = input_batch.expanded_idx_mapping
+                if idx_map.dtype not in (torch.int32, torch.int64):
+                    idx_map = idx_map.to(torch.int32)
+                if not idx_map.is_contiguous():
+                    idx_map = idx_map.contiguous()
+                idx_is_i64 = 1 if idx_map.dtype == torch.int64 else 0
+                pos_t = input_batch.positions[input_batch.logits_indices]
+                if pos_t.dtype != torch.int64:
+                    pos_t = pos_t.to(torch.int64)
+                pos_t = pos_t.contiguous()
+                local_pkt = torch.empty(
+                    (num_logits, 132), dtype=torch.float32, device=dev
+                )
+                rc = lib.sm80_tp_local_topk64_lse(
+                    local_logits.data_ptr(),
+                    t_row_stride_bytes,
+                    t_dtype_code,
+                    None,
+                    idx_map.data_ptr(),
+                    idx_is_i64,
+                    temp_gpu.data_ptr(),
+                    local_pkt.data_ptr(),
+                    num_logits,
+                    int(input_batch.num_reqs),
+                    valid_cols,
+                    vocab_offset,
+                    _stream_ptr(),
+                )
+                if rc != 0:
+                    raise RuntimeError(
+                        f"DSV41: sm80_tp_local_topk64_lse failed rc={rc}"
+                    )
+                del local_logits
+                gathered_pkt = all_gather_columns(local_pkt).contiguous()
+                if not (
+                    gathered_pkt.shape == (num_logits, tp_size * 132)
+                    and gathered_pkt.dtype == torch.float32
+                ):
+                    raise RuntimeError(
+                        "DSV41: bad top_p/top_k packet "
+                        f"{tuple(gathered_pkt.shape)} {gathered_pkt.dtype}"
+                    )
+                sampled = torch.empty(
+                    (num_logits, 1), dtype=torch.int64, device=dev
+                )
+                if use_async:
+                    rc = lib.sm80_tp_topk_topp_sample_async(
+                        gathered_pkt.data_ptr(),
+                        idx_map.data_ptr(),
+                        idx_is_i64,
+                        temp_gpu.data_ptr(),
+                        top_p_gpu.data_ptr(),
+                        top_k_gpu.data_ptr(),
+                        seeds_gpu.data_ptr(),
+                        pos_t.data_ptr(),
+                        sampled.data_ptr(),
+                        None,
+                        num_logits,
+                        tp_size,
+                        vocab_size,
+                        _stream_ptr(),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"DSV41: sm80_tp_topk_topp_sample_async failed rc={rc}"
+                        )
+                else:
+                    all_certified = torch.ones(
+                        (1,), dtype=torch.int32, device=dev
+                    )
+                    rc = lib.sm80_tp_topk_topp_sample(
+                        gathered_pkt.data_ptr(),
+                        idx_map.data_ptr(),
+                        idx_is_i64,
+                        temp_gpu.data_ptr(),
+                        top_p_gpu.data_ptr(),
+                        top_k_gpu.data_ptr(),
+                        seeds_gpu.data_ptr(),
+                        pos_t.data_ptr(),
+                        sampled.data_ptr(),
+                        all_certified.data_ptr(),
+                        num_logits,
+                        tp_size,
+                        vocab_size,
+                        _stream_ptr(),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"DSV41: sm80_tp_topk_topp_sample failed rc={rc}"
+                        )
+                    if int(all_certified.item()) != 1:
+                        return None
+                num_sampled, num_rejected = get_num_sampled_and_rejected(
+                    input_batch.seq_lens.new_ones(input_batch.num_reqs),
+                    input_batch.seq_lens,
+                    input_batch.cu_num_logits,
+                    input_batch.idx_mapping,
+                    sampler.req_states.prefill_len.gpu,
+                )
+            else:
+                from vllm.v1.worker.gpu.spec_decode.rejection_sampler import (
+                    gather_draft_sampled,
+                )
+
+                cu_num_logits = input_batch.cu_num_logits
+                if cu_num_logits.dtype != torch.int32:
+                    cu_num_logits = cu_num_logits.to(torch.int32)
+                cu_num_logits = cu_num_logits.contiguous()
+                idx_map = input_batch.idx_mapping
+                if idx_map.dtype not in (torch.int32, torch.int64):
+                    idx_map = idx_map.to(torch.int32)
+                if not idx_map.is_contiguous():
+                    idx_map = idx_map.contiguous()
+                idx_is_i64 = 1 if idx_map.dtype == torch.int64 else 0
+                num_reqs = int(input_batch.num_reqs)
+                local_pkt = torch.empty(
+                    (num_logits, 132), dtype=torch.float32, device=dev
+                )
+                rc = lib.sm80_tp_local_topk64_lse(
+                    local_logits.data_ptr(),
+                    t_row_stride_bytes,
+                    t_dtype_code,
+                    cu_num_logits.data_ptr(),
+                    idx_map.data_ptr(),
+                    idx_is_i64,
+                    temp_gpu.data_ptr(),
+                    local_pkt.data_ptr(),
+                    num_logits,
+                    num_reqs,
+                    valid_cols,
+                    vocab_offset,
+                    _stream_ptr(),
+                )
+                if rc != 0:
+                    raise RuntimeError(
+                        f"DSV41: sm80_tp_local_topk64_lse failed rc={rc}"
+                    )
+                del local_logits
+                gathered_pkt = all_gather_columns(local_pkt).contiguous()
+                if not (
+                    gathered_pkt.shape == (num_logits, tp_size * 132)
+                    and gathered_pkt.dtype == torch.float32
+                ):
+                    raise RuntimeError(
+                        "DSV41: bad verify top_p/top_k packet "
+                        f"{tuple(gathered_pkt.shape)} {gathered_pkt.dtype}"
+                    )
+                draft_sampled, pos_t = gather_draft_sampled(
+                    input_batch.input_ids,
+                    input_batch.positions,
+                    input_batch.logits_indices,
+                    input_batch.expanded_idx_mapping,
+                    input_batch.expanded_local_pos,
+                    sampler.req_states.prefill_len.gpu,
+                )
+                if draft_sampled.dtype not in (torch.int32, torch.int64):
+                    draft_sampled = draft_sampled.to(torch.int32)
+                if not draft_sampled.is_contiguous():
+                    draft_sampled = draft_sampled.contiguous()
+                draft_is_i32 = 1 if draft_sampled.dtype == torch.int32 else 0
+                if pos_t.dtype != torch.int64:
+                    pos_t = pos_t.to(torch.int64)
+                pos_t = pos_t.contiguous()
+                sampled = torch.full(
+                    (num_reqs, width), -1, dtype=torch.int64, device=dev
+                )
+                out_num_sampled = torch.empty(
+                    (num_reqs,), dtype=torch.int32, device=dev
+                )
+                if use_async:
+                    rc = lib.sm80_tp_topk_topp_verify_spec_async(
+                        gathered_pkt.data_ptr(),
+                        draft_sampled.data_ptr(),
+                        draft_is_i32,
+                        cu_num_logits.data_ptr(),
+                        idx_map.data_ptr(),
+                        idx_is_i64,
+                        temp_gpu.data_ptr(),
+                        top_p_gpu.data_ptr(),
+                        top_k_gpu.data_ptr(),
+                        seeds_gpu.data_ptr(),
+                        pos_t.data_ptr(),
+                        sampled.data_ptr(),
+                        out_num_sampled.data_ptr(),
+                        None,
+                        num_reqs,
+                        tp_size,
+                        width,
+                        vocab_size,
+                        _stream_ptr(),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"DSV41: sm80_tp_topk_topp_verify_spec_async failed rc={rc}"
+                        )
+                else:
+                    all_certified = torch.ones(
+                        (1,), dtype=torch.int32, device=dev
+                    )
+                    rc = lib.sm80_tp_topk_topp_verify_spec(
+                        gathered_pkt.data_ptr(),
+                        draft_sampled.data_ptr(),
+                        draft_is_i32,
+                        cu_num_logits.data_ptr(),
+                        idx_map.data_ptr(),
+                        idx_is_i64,
+                        temp_gpu.data_ptr(),
+                        top_p_gpu.data_ptr(),
+                        top_k_gpu.data_ptr(),
+                        seeds_gpu.data_ptr(),
+                        pos_t.data_ptr(),
+                        sampled.data_ptr(),
+                        out_num_sampled.data_ptr(),
+                        all_certified.data_ptr(),
+                        num_reqs,
+                        tp_size,
+                        width,
+                        vocab_size,
+                        _stream_ptr(),
+                    )
+                    if rc != 0:
+                        raise RuntimeError(
+                            f"DSV41: sm80_tp_topk_topp_verify_spec failed rc={rc}"
+                        )
+                    if int(all_certified.item()) != 1:
+                        return None
+                num_sampled, num_rejected = get_num_sampled_and_rejected(
+                    out_num_sampled,
+                    input_batch.seq_lens,
+                    input_batch.cu_num_logits,
+                    input_batch.idx_mapping,
+                    sampler.req_states.prefill_len.gpu,
+                )
+        _info = getattr(logger, "info_once", None) or logger.info
+        _info(
+            "DSV41: TP-local top_p/top_k active (tp=%d, valid_cols=%d, async=%s)",
+            tp_size,
+            valid_cols,
+            use_async,
+        )
+        return (
+            SamplerOutput(
+                sampled_token_ids=sampled,
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=num_sampled,
+                num_rejected=num_rejected,
+                sampling_mask_tensors=None,
+            ),
+            num_sampled,
+            num_rejected,
+        )
+    # END OPT20PCT_TRACK_E_TOPP_METHODS
+
     def _try_tp_local_greedy_sample(
         self,
         hidden_states: torch.Tensor,
@@ -2631,6 +3283,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if fast_prob is not None:
             return fast_prob
         # END OPT20PCT_TRACK_E_PROB_SAMPLE_CALL
+        # BEGIN OPT20PCT_TRACK_E_TOPP_CALL
+        fast_topp = self._try_tp_local_topp_sample(
+            hidden_states, input_batch, grammar_output
+        )
+        if fast_topp is not None:
+            return fast_topp
+        # END OPT20PCT_TRACK_E_TOPP_CALL
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
