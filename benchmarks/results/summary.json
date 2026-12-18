@@ -1,5 +1,5 @@
 {
-  "version": "v0.4.0",
+  "version": "v0.5.0",
   "hardware": {
     "gpus": "4x NVIDIA CMP 170HX 80GB (122/128/128/124 SMs, 79.30 GiB usable)",
     "topology": "Dual-NV12 islands (GPU 0<->1 NUMA 0, GPU 2<->3 NUMA 1) + cross-socket QPI (no cross-island P2P), 4x PCIe Gen3 x16",
@@ -40,6 +40,14 @@
       "128K_172.8K": {"prompt_tokens": 172793, "ttft_s": 13.123, "tok_s": 13167.4},
       "256K_333.1K": {"prompt_tokens": 333075, "ttft_s": 28.957, "tok_s": 11502.4},
       "32x119K_wave4_prime": {"total_tokens": 3807148, "wall_s": 280.5, "tok_s": 13575.0, "preemptions": 0}
+    },
+    "prod_v050_1214_h2int6_zerosync": {
+      "source_json": "benchmarks/results/tp4-270w-1214-v050-prefill-exact.json",
+      "32K_44.5K": {"prompt_tokens": 44494, "ttft_s": 2.981, "tok_s": 14925.9},
+      "64K_86.4K": {"prompt_tokens": 86411, "ttft_s": 6.059, "tok_s": 14260.6},
+      "128K_172.7K": {"prompt_tokens": 172712, "ttft_s": 12.893, "tok_s": 13396.3},
+      "256K_332.9K": {"prompt_tokens": 332901, "ttft_s": 28.073, "tok_s": 11858.2},
+      "32x118K_wave4_prime": {"total_tokens": 3764269, "wall_s": 267.6, "tok_s": 14069.2, "preemptions": 0}
     }
   },
   "decode_full_batch_tok_s": {
@@ -86,6 +94,18 @@
       "1": {"prose": 273.3, "code": 439.1, "counting": 587.7, "step_ms_prose": 9.94, "step_ms_code": 10.44, "step_ms_counting": 10.00},
       "8": {"prose": 954.5, "code": 1568.7, "counting": 2513.6, "step_ms_prose": 21.92, "step_ms_code": 22.85, "step_ms_counting": 18.53},
       "32": {"prose": 1899.3, "code": 2921.2, "counting": 4167.4, "step_ms_prose": 40.82, "step_ms_code": 49.16, "step_ms_counting": 44.42}
+    },
+    "prod_v050_1214_short_t1_p095": {
+      "source_jsonl": "benchmarks/results/tp4-270w-1214-v050-track-e-steady.jsonl",
+      "1": {"prose": 263.9, "code": 392.2, "counting": 591.2, "step_ms_prose": 9.76, "step_ms_code": 10.11, "step_ms_counting": 9.94},
+      "8": {"prose": 909.9, "code": 1378.2, "counting": 2459.0, "step_ms_prose": 20.83, "step_ms_code": 23.74, "step_ms_counting": 18.94},
+      "32": {"prose": 1805.3, "code": 2406.6, "counting": 4117.6, "step_ms_prose": 40.98, "step_ms_code": 55.48, "step_ms_counting": 44.77}
+    },
+    "prod_v050_1214_short_t0_p100": {
+      "source_jsonl": "benchmarks/results/tp4-270w-1214-v050-track-e-steady.jsonl",
+      "1": {"prose": 262.0, "code": 458.0, "counting": 607.4, "step_ms_prose": 9.64, "step_ms_code": 10.11, "step_ms_counting": 9.68},
+      "8": {"prose": 1003.6, "code": 1645.3, "counting": 2500.2, "step_ms_prose": 20.18, "step_ms_code": 21.77, "step_ms_counting": 18.63},
+      "32": {"prose": 1935.2, "code": 2946.1, "counting": 4197.6, "step_ms_prose": 39.03, "step_ms_code": 48.11, "step_ms_counting": 44.23}
     }
   },
   "v040_120k_pure_concurrent_decode": {
@@ -112,6 +132,32 @@
       "counting": {"full_batch_tok_s": 3454.2, "per_req_tok_s": 107.9, "step_ms": 53.78, "med_step_ms": 53.75, "est_acc": 5.92},
       "code": {"full_batch_tok_s": 1919.7, "per_req_tok_s": 60.0, "step_ms": 50.64, "med_step_ms": 42.35, "est_acc": 3.05},
       "prose": {"full_batch_tok_s": 1591.2, "per_req_tok_s": 49.7, "step_ms": 43.27, "med_step_ms": 41.90, "est_acc": 2.16}
+    }
+  },
+  "v050_120k_pure_concurrent_decode": {
+    "source_jsonl": "benchmarks/results/tp4-270w-1214-v050-longctx-120k.jsonl",
+    "active_unique_kv_tokens": 3764269,
+    "cache_hit_pct": "99.2-99.4",
+    "preemptions": 0,
+    "c1_t1_p095": {
+      "counting": {"full_batch_tok_s": 512.8, "step_ms": 11.46, "med_step_ms": 11.47, "est_acc": 5.88},
+      "code": {"full_batch_tok_s": 316.2, "step_ms": 11.21, "med_step_ms": 11.30, "est_acc": 3.55},
+      "prose": {"full_batch_tok_s": 225.0, "step_ms": 11.00, "med_step_ms": 11.06, "est_acc": 2.48}
+    },
+    "c8_t1_p095": {
+      "counting": {"full_batch_tok_s": 2095.9, "per_req_tok_s": 262.0, "step_ms": 22.13, "med_step_ms": 22.10, "est_acc": 5.88},
+      "code": {"full_batch_tok_s": 1050.4, "per_req_tok_s": 131.3, "step_ms": 24.71, "med_step_ms": 23.70, "est_acc": 3.26},
+      "prose": {"full_batch_tok_s": 804.4, "per_req_tok_s": 100.5, "step_ms": 23.38, "med_step_ms": 23.52, "est_acc": 2.36}
+    },
+    "c32_t0_p100": {
+      "counting": {"full_batch_tok_s": 3483.3, "per_req_tok_s": 108.9, "step_ms": 53.11, "med_step_ms": 52.79, "est_acc": 5.88},
+      "code": {"full_batch_tok_s": 2080.7, "per_req_tok_s": 65.0, "step_ms": 50.08, "med_step_ms": 45.14, "est_acc": 3.28},
+      "prose": {"full_batch_tok_s": 1613.2, "per_req_tok_s": 50.4, "step_ms": 52.57, "med_step_ms": 59.65, "est_acc": 2.67}
+    },
+    "c32_t1_p095": {
+      "counting": {"full_batch_tok_s": 3470.9, "per_req_tok_s": 108.5, "step_ms": 53.49, "med_step_ms": 53.39, "est_acc": 5.88},
+      "code": {"full_batch_tok_s": 1982.2, "per_req_tok_s": 61.9, "step_ms": 49.73, "med_step_ms": 43.16, "est_acc": 3.10},
+      "prose": {"full_batch_tok_s": 1590.9, "per_req_tok_s": 49.7, "step_ms": 45.87, "med_step_ms": 42.12, "est_acc": 2.30}
     }
   },
   "track_e_prob_sampling_c32": {
@@ -141,17 +187,18 @@
     }
   },
   "verification": {
-    "zero_spill_sm80_kernels": "43/43 deployed kernels (Track A 6 + B-v2 12 + C 6 [int8/int6/fp4] + E prob 6 + E top_p 5 + HostKV 8) at 0 B stack / 0 B spill",
-    "hostkv_overlay_cpu_selftest": "55/55 PASS",
-    "hostkv_sm80_cpu_selftest": "12/12 PASS",
+    "zero_spill_sm80_kernels": "46/46 deployed kernels (Track A 6 + B-v2 hybrid 12 + C 6 [int8/int6/fp4] + H2_INT6 2 + E prob 6 + E top_p 5 + HostKV 9) at 0 B stack / 0 B spill",
+    "hostkv_overlay_cpu_selftest": "57/57 PASS",
+    "hostkv_sm80_cpu_and_gpu_selftest": "13/13 CPU PASS + 29/29 4-GPU PASS (incl. zero-miss early-exit & chained gather_dev)",
+    "h2_int6_cpu_and_gpu_selftest": "PASS CPU (16,128 6-bit shuffle cases) + PASS 4-GPU (bd==0, cos=0.999758, 1.161-1.174x vs H2_INT8)",
+    "bf16tc_hybrid_cpu_and_gpu_selftest": "PASS CPU + 42/42 GPU PASS (cos>=0.999986, max_diff=0.0, +3.1% @ M=2048)",
     "topp_cpu_selftest": "32/32 PASS",
     "yoco_skip_tail_unit_test": "6/6 PASS (real patched model_state.py)",
     "track_e_cpu_selftest": "119/119 PASS",
     "stress_32way_selftest": "PASS (happy path + queue/passkey/preemption fault injection)",
-    "live_quality_gates_1214": "8/8 PASS (Think+Math, Parallel 3-Tool Call & Synthesis, Structured JSON, Native Vision carrots.jpeg, 147K Cold Needle 13,576 tok/s, 147K Warm Reuse 0.72s / 99.6%, Seeded T=1.0 Determinism)",
-    "post_boot_free_vram_mib": "1,141-1,189",
-    "post_stress_free_vram_mib": "319-365",
-    "nvlink_active_lanes": "48/48 active (1 transient GPU0<->GPU1 Link 10 recovery during 3.81M stress, 0 runtime errors)",
+    "live_quality_gates_1214": "8/8 PASS (Think+Math, Parallel 3-Tool Call & Synthesis, Structured JSON, Native Vision carrots.jpeg, 147K Cold Needle 14,159 tok/s, 147K Warm Reuse 0.68s / 99.6%, Seeded T=1.0 Determinism)",
+    "post_boot_free_vram_mib": "1,131-1,181",
+    "nvlink_active_lanes": "48/48 active",
     "preemptions_total": 0,
     "oom_and_error_count": 0,
     "xid_count": 0

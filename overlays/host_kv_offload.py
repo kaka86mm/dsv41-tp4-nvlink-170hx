@@ -329,6 +329,22 @@ HOSTKV_SM80_ARG_TYPES = {
         ctypes.c_uint64,
         ctypes.c_void_p,
     ),
+    "sm80_prefill_gather_nv12_split_dev": (
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int64,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+    ),
     "sm80_prefill_dedup_remap": (
         ctypes.c_void_p,
         ctypes.c_int64,
@@ -377,6 +393,10 @@ def _nvlink_decode_enabled() -> bool:
 
 def _fast_unique_enabled() -> bool:
     return os.environ.get("VLLM_DSV41_HOST_KV_FAST_UNIQUE", "1").strip() == "1"
+
+
+def _zero_sync_prefill_enabled() -> bool:
+    return os.environ.get("VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL", "1").strip() == "1"
 
 
 def _prefill_ag_mode() -> tuple[str, bool]:
@@ -526,8 +546,25 @@ def _load_hostkv_sm80_lib():
         if not os.path.exists(path):
             return None
         lib = ctypes.CDLL(path)
-        for sym, argtypes in HOSTKV_SM80_ARG_TYPES.items():
+        required = (
+            "sm80_ipc_get_handle",
+            "sm80_ipc_open_handle",
+            "sm80_ipc_close_handle",
+            "sm80_hisparse_gather_nv12_split",
+            "sm80_prefill_gather_nv12_split",
+            "sm80_prefill_dedup_remap",
+            "sm80_prefill_dedup_nv12_split",
+        )
+        for sym in required:
             fn = getattr(lib, sym)
+            fn.argtypes = list(HOSTKV_SM80_ARG_TYPES[sym])
+            fn.restype = ctypes.c_int
+        for sym, argtypes in HOSTKV_SM80_ARG_TYPES.items():
+            if sym in required:
+                continue
+            fn = getattr(lib, sym, None)
+            if fn is None:
+                continue
             fn.argtypes = list(argtypes)
             fn.restype = ctypes.c_int
         _HOSTKV_SM80_LIB_CACHE = lib
@@ -2247,6 +2284,14 @@ class DSV41HostKVOffloadManager:
             and global_host_indices.is_cuda
             and global_host_indices.dtype == torch.int32
         )
+        _can_dev_gather = (
+            _fast_nv12_ok
+            and _zero_sync_prefill_enabled()
+            and not _hostkv_profile_enabled()
+            and hasattr(_hk_lib, "sm80_prefill_gather_nv12_split_dev")
+            and (int(self._prefill_staging_rows) % blk_sz) == 0
+            and int(self._prefill_staging_rows) >= blk_sz
+        )
         _num_unique_fast = None
         _u_i32_fast = None
         _remapped_fast = None
@@ -2284,6 +2329,21 @@ class DSV41HostKVOffloadManager:
                         (2,), dtype=torch.int32, device=self.device
                     )
                 _flat_c = flat.contiguous()
+                if int(_flat_c.numel()) == 0:
+                    if (
+                        self._prefill_staging is None
+                        or self._prefill_staging_rows < blk_sz
+                    ):
+                        self._prefill_staging = torch.empty(
+                            (blk_sz, NVFP4_RECORD_BYTES),
+                            dtype=torch.uint8,
+                            device=self.device,
+                        )
+                        self._prefill_staging_rows = blk_sz
+                    _slab0 = self._prefill_staging[:blk_sz].view(
+                        1, blk_sz, NVFP4_RECORD_BYTES
+                    )
+                    return _slab0, global_host_indices, compressed_lens
                 _remapped_buf = torch.empty_like(_flat_c, dtype=torch.int32)
                 _stream = int(torch.cuda.current_stream(self.device).cuda_stream)
                 if _fast_nv12_ok:
@@ -2327,6 +2387,46 @@ class DSV41HostKVOffloadManager:
                             _stream,
                         )
                     )
+                if _rc == 0 and _can_dev_gather:
+                    _rc_g = int(
+                        _hk_lib.sm80_prefill_gather_nv12_split_dev(
+                            int(st.host_cache.data_ptr()),
+                            int(st.host_cache.shape[0]),
+                            int(self._prefill_staging.data_ptr()),
+                            _peer_stg_ptr_d,
+                            int(self._prefill_staging_rows),
+                            int(self._dedup_unique_buf.data_ptr()),
+                            int(self._dedup_counters.data_ptr()),
+                            int(self._dedup_counters.data_ptr()) + 4,
+                            min(int(_flat_c.numel()), int(_dedup_cap)),
+                            _sync_pre_ptr_d,
+                            _peer_sync_pre_d,
+                            int(self.tp_rank & 1),
+                            int(getattr(self, "_nv12_spin_cycles", 5 * 1500000000)),
+                            _stream,
+                        )
+                    )
+                    if _rc_g == 0:
+                        if int(_flat_c.numel()) <= int(_dedup_cap):
+                            _slab_fast = self._prefill_staging.view(
+                                -1, blk_sz, NVFP4_RECORD_BYTES
+                            )
+                            return (
+                                _slab_fast,
+                                _remapped_buf.view(T, topk),
+                                compressed_lens,
+                            )
+                        _ov_g = int(self._dedup_counters[1])
+                        if _ov_g == 0:
+                            _slab_fast = self._prefill_staging.view(
+                                -1, blk_sz, NVFP4_RECORD_BYTES
+                            )
+                            return (
+                                _slab_fast,
+                                _remapped_buf.view(T, topk),
+                                compressed_lens,
+                            )
+                        _rc = -1
                 if _rc == 0:
                     _cnt = self._dedup_counters.tolist()
                     _nu = int(_cnt[0])

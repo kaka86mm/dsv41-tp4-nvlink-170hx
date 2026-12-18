@@ -1006,6 +1006,13 @@ def _patcher_checks(runner: Runner, patcher, orig_text: str) -> None:
                 ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
                 ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p,
             ],
+            "sm80_prefill_gather_nv12_split_dev": [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_uint64, ctypes.c_void_p,
+            ],
             "sm80_prefill_dedup_remap": [
                 ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
                 ctypes.c_int64, ctypes.c_void_p, ctypes.c_void_p,
@@ -1237,6 +1244,7 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
                 "VLLM_DSV41_HOST_KV_NUMA_MIRROR": None,
                 "VLLM_DSV41_HOST_KV_NVLINK_DECODE": None,
                 "VLLM_DSV41_HOST_KV_FAST_UNIQUE": None,
+                "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": None,
             }
         ):
             assert mod._prefill_ag_mode() == ("nv12_split", True)
@@ -1244,6 +1252,9 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
             assert mod._hostkv_profile_enabled() is False
             assert mod._numa_mirror_enabled() is True
             assert mod._nvlink_decode_enabled() is True
+            assert mod._zero_sync_prefill_enabled() is True
+        with env_override({"VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "0"}):
+            assert mod._zero_sync_prefill_enabled() is False
             assert mod._fast_unique_enabled() is True
         with env_override({"VLLM_DSV41_HOST_KV_PREFILL_MODE": "  LOCAL "}):
             assert mod._prefill_ag_mode() == ("local", True)
@@ -1269,6 +1280,65 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
             assert mod._fast_unique_enabled() is False
 
     runner.check("helpers: env_contract_defaults_and_fail_closed", env_helpers)
+
+    def optional_dev_loader_symbol():
+        core = (
+            "sm80_ipc_get_handle",
+            "sm80_ipc_open_handle",
+            "sm80_ipc_close_handle",
+            "sm80_hisparse_gather_nv12_split",
+            "sm80_prefill_gather_nv12_split",
+            "sm80_prefill_dedup_remap",
+            "sm80_prefill_dedup_nv12_split",
+        )
+
+        class FakeFn:
+            def __init__(self):
+                self.argtypes = None
+                self.restype = None
+
+        def make_fake_lib(with_dev: bool):
+            lib = types.SimpleNamespace()
+            for sym in core:
+                setattr(lib, sym, FakeFn())
+            if with_dev:
+                setattr(lib, "sm80_prefill_gather_nv12_split_dev", FakeFn())
+            return lib
+
+        for with_dev in (False, True):
+            fake = make_fake_lib(with_dev)
+            with env_override({"HOSTKV_SM80_LIB": "/fake/libhostkv_sm80.so"}):
+                with set_attrs(
+                    mod,
+                    _HOSTKV_SM80_LIB_CACHE=None,
+                    _HOSTKV_SM80_LIB_TRIED=False,
+                    _HOSTKV_SM80_LIB_PATH=None,
+                ):
+                    with set_attrs(mod.ctypes, CDLL=lambda path, lib=fake: lib):
+                        with set_attrs(
+                            mod.os.path,
+                            exists=lambda p: str(p) == "/fake/libhostkv_sm80.so",
+                        ):
+                            got = mod._load_hostkv_sm80_lib()
+            assert got is fake, f"loader failed with_dev={with_dev}"
+            assert hasattr(got, "sm80_prefill_gather_nv12_split_dev") is with_dev
+            for sym in core:
+                assert list(getattr(got, sym).argtypes) == list(
+                    mod.HOSTKV_SM80_ARG_TYPES[sym]
+                ), f"core ABI not bound for {sym}"
+            if with_dev:
+                assert list(
+                    got.sm80_prefill_gather_nv12_split_dev.argtypes
+                ) == list(
+                    mod.HOSTKV_SM80_ARG_TYPES[
+                        "sm80_prefill_gather_nv12_split_dev"
+                    ]
+                )
+
+    runner.check(
+        "loader: optional sm80_prefill_gather_nv12_split_dev backwards compatible",
+        optional_dev_loader_symbol,
+    )
 
     def patched_abi_dict():
         patcher = sys.modules.get("hostkv_overlay_patcher")
@@ -2426,6 +2496,489 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
         assert tuple(out_lens.shape) == tuple(clens.shape)
 
     runner.check("prefill_fast_unique: normal_overflow_error_and_mode_local", prefill_fast_dedup)
+
+    # ---- Prefill zero-sync dev gather (dedup -> gather_dev, 0 CPU syncs) -----
+    def prefill_zero_sync_dev_gather():
+        class CountersProxy:
+            def __init__(self, forbid: bool = False):
+                self.real = torch.zeros((2,), dtype=torch.int32)
+                self.forbid = forbid
+                self.tolist_calls = 0
+                self.getitem_calls = 0
+                self.item_calls = 0
+
+            def data_ptr(self):
+                return self.real.data_ptr()
+
+            def tolist(self):
+                self.tolist_calls += 1
+                if self.forbid:
+                    raise AssertionError("counters.tolist() called on zero-sync path")
+                return self.real.tolist()
+
+            def __getitem__(self, idx):
+                self.getitem_calls += 1
+                if self.forbid:
+                    raise AssertionError("counters[...] called on zero-sync path")
+                return self.real[idx]
+
+            def item(self):
+                self.item_calls += 1
+                if self.forbid:
+                    raise AssertionError("counters.item() called on zero-sync path")
+                return self.real.item()
+
+        class FakeCorePrefillLib:
+            def __init__(self):
+                self.dedup_rc = 0
+                self.legacy_rc = 0
+                self.dedup_calls = []
+                self.gather_calls = []
+
+            def sm80_prefill_dedup_nv12_split(self, *args):
+                self.dedup_calls.append(args)
+                if self.dedup_rc != 0:
+                    return self.dedup_rc
+                (
+                    flat_ptr,
+                    n,
+                    _row_ptr,
+                    host_rows,
+                    uniq_ptr,
+                    remap_ptr,
+                    cnt_ptr,
+                    ov_ptr,
+                    max_rows,
+                    _local_stg,
+                    _peer_stg,
+                    _stg_bytes,
+                    _sync,
+                    _peer_sync,
+                    _parity,
+                    _spin,
+                    _stream,
+                ) = args
+                raw = (ctypes.c_int32 * int(n)).from_address(int(flat_ptr))
+                vals = [int(raw[i]) for i in range(int(n))]
+                valid = [v for v in vals if 0 <= v < int(host_rows)]
+                uniq = sorted(set(valid), reverse=True)
+                if len(uniq) > int(max_rows):
+                    ctypes.c_int32.from_address(int(cnt_ptr)).value = 0
+                    ctypes.c_int32.from_address(int(ov_ptr)).value = 1
+                    rm = (ctypes.c_int32 * int(n)).from_address(int(remap_ptr))
+                    for i in range(int(n)):
+                        rm[i] = -1
+                    return 0
+                uc = (ctypes.c_int32 * max(1, len(uniq))).from_address(int(uniq_ptr))
+                for i, v in enumerate(uniq):
+                    uc[i] = int(v)
+                rmap = {v: i for i, v in enumerate(uniq)}
+                rm = (ctypes.c_int32 * int(n)).from_address(int(remap_ptr))
+                for i, v in enumerate(vals):
+                    rm[i] = int(rmap.get(v, -1)) if 0 <= v < int(host_rows) else -1
+                ctypes.c_int32.from_address(int(cnt_ptr)).value = len(uniq)
+                ctypes.c_int32.from_address(int(ov_ptr)).value = 0
+                return 0
+
+            def sm80_prefill_gather_nv12_split(self, *args):
+                self.gather_calls.append(args)
+                if self.legacy_rc != 0:
+                    return self.legacy_rc
+                (
+                    host_ptr,
+                    host_rows,
+                    stg_ptr,
+                    _peer_stg,
+                    _stg_rows,
+                    u_ptr,
+                    num_unique,
+                    _sync,
+                    _peer_sync,
+                    _parity,
+                    _spin,
+                    _stream,
+                ) = args
+                for i in range(int(num_unique)):
+                    row = (ctypes.c_int32 * 1).from_address(int(u_ptr) + 4 * i)[0]
+                    if 0 <= int(row) < int(host_rows):
+                        ctypes.memmove(
+                            int(stg_ptr) + i * NVFP4_RECORD_BYTES,
+                            int(host_ptr) + int(row) * NVFP4_RECORD_BYTES,
+                            NVFP4_RECORD_BYTES,
+                        )
+                return 0
+
+        class FakeDevPrefillLib(FakeCorePrefillLib):
+            def __init__(self, *, dev_rc: int = 0):
+                super().__init__()
+                self.dev_rc = dev_rc
+                self.gather_dev_calls = []
+
+            def sm80_prefill_gather_nv12_split_dev(self, *args):
+                self.gather_dev_calls.append(args)
+                if self.dev_rc != 0:
+                    return self.dev_rc
+                (
+                    host_ptr,
+                    host_rows,
+                    local_stg,
+                    _peer_stg,
+                    stg_rows,
+                    uniq_ptr,
+                    cnt_ptr,
+                    ov_ptr,
+                    _max_bound,
+                    _sync,
+                    _peer_sync,
+                    _parity,
+                    _spin,
+                    _stream,
+                ) = args
+                ov = ctypes.c_int32.from_address(int(ov_ptr)).value
+                raw_nu = ctypes.c_int32.from_address(int(cnt_ptr)).value
+                if ov != 0 or raw_nu <= 0:
+                    return 0
+                num = min(int(raw_nu), int(stg_rows))
+                for i in range(num):
+                    row = (ctypes.c_int32 * 1).from_address(int(uniq_ptr) + 4 * i)[0]
+                    if 0 <= int(row) < int(host_rows):
+                        ctypes.memmove(
+                            int(local_stg) + i * NVFP4_RECORD_BYTES,
+                            int(host_ptr) + int(row) * NVFP4_RECORD_BYTES,
+                            NVFP4_RECORD_BYTES,
+                        )
+                return 0
+
+        def make_mgr(lib, host_cache, *, staging_rows=4096, blk_sz=64, tp_rank=0, counters):
+            st = _make_layer_state(host_cache, blk_sz=blk_sz, cr=2)
+            mgr = _make_dummy_manager(mod, tp_rank=tp_rank, tp_size=4, st=st, max_num_reqs=16)
+            mgr._prefill_staging = torch.empty(
+                (staging_rows, NVFP4_RECORD_BYTES), dtype=torch.uint8
+            )
+            mgr._prefill_staging_rows = staging_rows
+            mgr.host_pool = types.SimpleNamespace(numa_mirror_active=True)
+            mgr._nv12_prefill_ready = True
+            mgr._nv12_peer_prefill_staging = 0xABC000
+            mgr._nv12_sync_pre = torch.zeros((16,), dtype=torch.int32)
+            mgr._nv12_peer_sync_pre = 0xDEF000
+            mgr._nv12_spin_cycles = 777
+            mgr._hostkv_lib = lib
+            mgr._dedup_counters = counters
+            return mgr
+
+        fake_stream = types.SimpleNamespace(cuda_stream=5150)
+
+        # 1) N <= _dedup_cap: zero host sync, only dedup + gather_dev.
+        host_cache = torch.randint(
+            0, 256, (40000, NVFP4_RECORD_BYTES), dtype=torch.uint8,
+            generator=torch.Generator().manual_seed(9901),
+        )
+        T1, topk1 = 16, 8
+        flat1 = torch.randint(
+            0, 3000, (T1 * topk1,), dtype=torch.int32,
+            generator=torch.Generator().manual_seed(9902),
+        )
+        flat1[::11] = -1
+        gidx1 = torch.Tensor._make_subclass(
+            CudaLikeTensor, flat1.view(T1, topk1).clone()
+        )
+        clens1 = torch.full((T1,), topk1, dtype=torch.int32)
+        lib1 = FakeDevPrefillLib()
+        counters1 = CountersProxy(forbid=True)
+        mgr1 = make_mgr(lib1, host_cache, staging_rows=4096, blk_sz=64, counters=counters1)
+        _OP_STATE["gather_calls"].clear()
+        _DIST_STATE["forbid"] = True
+        _DIST_STATE["calls"] = 0
+        orig_tolist = torch.Tensor.tolist
+        orig_item = torch.Tensor.item
+        orig_unique = mod.torch.unique
+
+        def _boom_sync(*a, **k):
+            raise AssertionError("unexpected CPU sync (.tolist()/.item()) on zero-sync path")
+
+        try:
+            with env_override(
+                {
+                    "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                    "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                    "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                    "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                }
+            ):
+                with set_attrs(mod.torch.cuda, current_stream=lambda device=None: fake_stream):
+                    torch.Tensor.tolist = _boom_sync
+                    torch.Tensor.item = _boom_sync
+                    mod.torch.unique = _boom_sync
+                    try:
+                        out1, rem1, lens1 = mgr1.resolve_and_fetch_prefill(
+                            0, gidx1, clens1, distributed=True
+                        )
+                    finally:
+                        torch.Tensor.tolist = orig_tolist
+                        torch.Tensor.item = orig_item
+                        mod.torch.unique = orig_unique
+        finally:
+            _DIST_STATE["forbid"] = False
+        assert len(lib1.dedup_calls) == 1 and len(lib1.gather_dev_calls) == 1
+        assert len(lib1.gather_calls) == 0
+        assert len(_OP_STATE["gather_calls"]) == 0
+        assert counters1.tolist_calls == 0
+        assert counters1.getitem_calls == 0
+        assert counters1.item_calls == 0
+        d_args1 = lib1.dedup_calls[0]
+        g_args1 = lib1.gather_dev_calls[0]
+        assert len(d_args1) == 17 and len(g_args1) == 14
+        assert d_args1[1] == T1 * topk1 and d_args1[3] == 40000
+        assert d_args1[6] == counters1.data_ptr()
+        assert d_args1[7] == counters1.data_ptr() + 4
+        assert d_args1[8] == 4096
+        assert d_args1[9] == mgr1._prefill_staging.data_ptr()
+        assert d_args1[10] == 0xABC000
+        assert d_args1[11] == 4096 * NVFP4_RECORD_BYTES
+        assert d_args1[12] == mgr1._nv12_sync_pre.data_ptr()
+        assert d_args1[13] == 0xDEF000
+        assert d_args1[14] == 0 and d_args1[15] == 777 and d_args1[16] == 5150
+        assert g_args1[0] == host_cache.data_ptr()
+        assert g_args1[1] == 40000
+        assert g_args1[2] == mgr1._prefill_staging.data_ptr()
+        assert g_args1[3] == 0xABC000
+        assert g_args1[4] == 4096
+        assert g_args1[5] == mgr1._dedup_unique_buf.data_ptr()
+        assert g_args1[6] == counters1.data_ptr()
+        assert g_args1[7] == counters1.data_ptr() + 4
+        assert g_args1[8] == T1 * topk1
+        assert g_args1[9] == mgr1._nv12_sync_pre.data_ptr()
+        assert g_args1[10] == 0xDEF000
+        assert g_args1[11] == 0 and g_args1[12] == 777 and g_args1[13] == 5150
+        assert tuple(out1.shape) == (4096 // 64, 64, NVFP4_RECORD_BYTES)
+        assert out1.data_ptr() == mgr1._prefill_staging.data_ptr()
+        cnt1 = counters1.real.tolist()
+        nu1 = int(cnt1[0])
+        assert int(cnt1[1]) == 0 and nu1 > 0
+        uniq1 = mgr1._dedup_unique_buf[:nu1].clone()
+        out_rows1 = out1.reshape(-1, NVFP4_RECORD_BYTES)
+        assert torch.equal(out_rows1[:nu1], host_cache[uniq1.to(torch.long)])
+        rem_flat1 = rem1.cpu().reshape(-1)
+        valid1 = flat1 >= 0
+        assert torch.equal(rem_flat1[~valid1], torch.full_like(rem_flat1[~valid1], -1))
+        assert torch.equal(uniq1[rem_flat1[valid1].to(torch.long)], flat1[valid1])
+        assert tuple(rem1.shape) == (T1, topk1)
+
+        # 2) N > _dedup_cap with ov == 0: dev succeeds, return full staging view.
+        flat2 = (torch.arange(T1 * topk1, dtype=torch.int32) % 32).contiguous()
+        gidx2 = torch.Tensor._make_subclass(
+            CudaLikeTensor, flat2.view(T1, topk1).clone()
+        )
+        clens2 = torch.full((T1,), topk1, dtype=torch.int32)
+        lib2 = FakeDevPrefillLib()
+        counters2 = CountersProxy()
+        mgr2 = make_mgr(lib2, host_cache, staging_rows=64, blk_sz=64, counters=counters2)
+        _OP_STATE["gather_calls"].clear()
+        _DIST_STATE["forbid"] = True
+        _DIST_STATE["calls"] = 0
+        try:
+            with env_override(
+                {
+                    "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                    "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                    "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                    "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                }
+            ):
+                with set_attrs(mod.torch.cuda, current_stream=lambda device=None: fake_stream):
+                    mod.torch.unique = lambda *a, **k: (_ for _ in ()).throw(
+                        AssertionError("torch.unique must not run on dev ov==0 path")
+                    )
+                    try:
+                        out2, rem2, _lens2 = mgr2.resolve_and_fetch_prefill(
+                            0, gidx2, clens2, distributed=True
+                        )
+                    finally:
+                        mod.torch.unique = orig_unique
+        finally:
+            _DIST_STATE["forbid"] = False
+        assert len(lib2.dedup_calls) == 1 and len(lib2.gather_dev_calls) == 1
+        assert len(lib2.gather_calls) == 0
+        assert len(_OP_STATE["gather_calls"]) == 0
+        assert counters2.tolist_calls == 0
+        assert counters2.getitem_calls == 1
+        g_args2 = lib2.gather_dev_calls[0]
+        assert g_args2[8] == 64  # min(N=128, dedup_cap=64)
+        assert tuple(out2.shape) == (64 // 64, 64, NVFP4_RECORD_BYTES)
+        assert out2.data_ptr() == mgr2._prefill_staging.data_ptr()
+        nu2 = int(counters2.real[0])
+        uniq2 = mgr2._dedup_unique_buf[:nu2].clone()
+        out_rows2 = out2.reshape(-1, NVFP4_RECORD_BYTES)
+        assert torch.equal(out_rows2[:nu2], host_cache[uniq2.to(torch.long)])
+        rem_flat2 = rem2.cpu().reshape(-1)
+        assert torch.equal(uniq2[rem_flat2.to(torch.long)], flat2)
+
+        # 3) N > _dedup_cap with ov == 1: gather_dev early-exits, stock fallback.
+        flat3 = torch.arange(T1 * topk1, dtype=torch.int32).contiguous()
+        gidx3 = torch.Tensor._make_subclass(
+            CudaLikeTensor, flat3.view(T1, topk1).clone()
+        )
+        clens3 = torch.full((T1,), topk1, dtype=torch.int32)
+        lib3 = FakeDevPrefillLib()
+        counters3 = CountersProxy()
+        mgr3 = make_mgr(lib3, host_cache, staging_rows=64, blk_sz=64, counters=counters3)
+        _OP_STATE["gather_calls"].clear()
+        _DIST_STATE["forbid"] = True
+        _DIST_STATE["calls"] = 0
+        try:
+            with env_override(
+                {
+                    "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                    "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                    "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                    "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                }
+            ):
+                with set_attrs(mod.torch.cuda, current_stream=lambda device=None: fake_stream):
+                    out3, rem3, _lens3 = mgr3.resolve_and_fetch_prefill(
+                        0, gidx3, clens3, distributed=True
+                    )
+        finally:
+            _DIST_STATE["forbid"] = False
+        assert len(lib3.dedup_calls) == 1 and len(lib3.gather_dev_calls) == 1
+        assert len(lib3.gather_calls) == 0
+        assert counters3.tolist_calls == 0
+        assert counters3.getitem_calls == 1
+        assert int(counters3.real[1]) == 1
+        assert len(_OP_STATE["gather_calls"]) == 1
+        assert tuple(out3.shape) == (2, 64, NVFP4_RECORD_BYTES)
+        out_rows3 = out3.reshape(-1, NVFP4_RECORD_BYTES)
+        assert torch.equal(out_rows3[: T1 * topk1], host_cache[flat3.to(torch.long)])
+        assert torch.equal(
+            rem3.cpu().reshape(-1), torch.arange(T1 * topk1, dtype=torch.int32)
+        )
+
+        # 4) VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL=0 -> legacy host-driven path.
+        def run_legacy_case(
+            lib_obj,
+            *,
+            zero_sync: str,
+            expect_dev: bool,
+            tp_rank: int = 0,
+            profile: str = "0",
+        ):
+            host_c, gidx_cpu, clens_c, _su = _make_fetch_inputs(1000, seed=61)
+            gidx_cuda = torch.Tensor._make_subclass(
+                CudaLikeTensor, gidx_cpu.clone()
+            )
+            counters = CountersProxy()
+            mgr = make_mgr(
+                lib_obj,
+                host_c,
+                staging_rows=4096,
+                blk_sz=64,
+                tp_rank=tp_rank,
+                counters=counters,
+            )
+            _OP_STATE["gather_calls"].clear()
+            _DIST_STATE["forbid"] = True
+            _DIST_STATE["calls"] = 0
+            try:
+                with env_override(
+                    {
+                        "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                        "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                        "VLLM_DSV41_HOST_KV_PROFILE": profile,
+                        "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": zero_sync,
+                    }
+                ):
+                    with set_attrs(
+                        mod.torch.cuda, current_stream=lambda device=None: fake_stream
+                    ):
+                        out, rem, _l = mgr.resolve_and_fetch_prefill(
+                            0, gidx_cuda, clens_c, distributed=True
+                        )
+            finally:
+                _DIST_STATE["forbid"] = False
+            return mgr, counters, host_c, gidx_cpu, clens_c, out, rem
+
+        lib4 = FakeDevPrefillLib()
+        mgr4, counters4, hc4, gidx4, clens4, out4, rem4 = run_legacy_case(
+            lib4, zero_sync="0", expect_dev=False
+        )
+        assert len(lib4.dedup_calls) == 1
+        assert len(lib4.gather_dev_calls) == 0
+        assert len(lib4.gather_calls) == 1 and len(lib4.gather_calls[0]) == 12
+        assert counters4.tolist_calls == 1
+        assert len(_OP_STATE["gather_calls"]) == 0
+        assert tuple(out4.shape) == (16, 64, NVFP4_RECORD_BYTES)
+        nu4 = int(counters4.real.tolist()[0])
+        uniq4 = mgr4._dedup_unique_buf[:nu4].clone()
+        out_rows4 = out4.reshape(-1, NVFP4_RECORD_BYTES)
+        assert torch.equal(out_rows4[:nu4], hc4[uniq4.to(torch.long)])
+        flat4 = gidx4.reshape(-1)
+        rem_flat4 = rem4.cpu().reshape(-1)
+        valid4 = flat4 >= 0
+        assert torch.equal(
+            rem_flat4[~valid4], torch.full_like(rem_flat4[~valid4], -1)
+        )
+        assert torch.equal(uniq4[rem_flat4[valid4].to(torch.long)], flat4[valid4])
+
+        # 5) Older .so missing sm80_prefill_gather_nv12_split_dev -> legacy path.
+        lib5 = FakeCorePrefillLib()
+        assert not hasattr(lib5, "sm80_prefill_gather_nv12_split_dev")
+        mgr5, counters5, hc5, gidx5, clens5, out5, rem5 = run_legacy_case(
+            lib5, zero_sync="1", expect_dev=False
+        )
+        assert len(lib5.dedup_calls) == 1
+        assert len(lib5.gather_calls) == 1
+        assert counters5.tolist_calls == 1
+        assert len(_OP_STATE["gather_calls"]) == 0
+        assert tuple(out5.shape) == (16, 64, NVFP4_RECORD_BYTES)
+        nu5 = int(counters5.real.tolist()[0])
+        uniq5 = mgr5._dedup_unique_buf[:nu5].clone()
+        assert torch.equal(
+            out5.reshape(-1, NVFP4_RECORD_BYTES)[:nu5], hc5[uniq5.to(torch.long)]
+        )
+
+        # 6) gather_dev rc != 0 -> host-driven path, preserving the
+        #    permutation-safe _used_nv12_dedup local compact fallback.
+        lib6 = FakeDevPrefillLib(dev_rc=7)
+        lib6.legacy_rc = 7
+        mgr6, counters6, hc6, gidx6, clens6, out6, rem6 = run_legacy_case(
+            lib6, zero_sync="1", expect_dev=True
+        )
+        assert len(lib6.dedup_calls) == 1 and len(lib6.gather_dev_calls) == 1
+        assert len(lib6.gather_calls) == 1
+        assert counters6.tolist_calls == 1
+        assert len(_OP_STATE["gather_calls"]) == 1
+        assert _DIST_STATE["calls"] == 0
+        nu6 = int(counters6.real.tolist()[0])
+        uniq6 = mgr6._dedup_unique_buf[:nu6].clone()
+        flat6 = gidx6.reshape(-1)
+        rem_flat6 = rem6.cpu().reshape(-1)
+        valid6 = flat6 >= 0
+        assert torch.equal(
+            out6.reshape(-1, NVFP4_RECORD_BYTES)[:nu6], hc6[uniq6.to(torch.long)]
+        )
+        assert torch.equal(uniq6[rem_flat6[valid6].to(torch.long)], flat6[valid6])
+
+        # 7) PROFILE=1 disables dev gather on every rank (rank 1 stays symmetric).
+        lib7 = FakeDevPrefillLib()
+        mgr7, counters7, hc7, gidx7, clens7, out7, rem7 = run_legacy_case(
+            lib7, zero_sync="1", expect_dev=False, tp_rank=1, profile="1"
+        )
+        assert len(lib7.dedup_calls) == 1
+        assert len(lib7.gather_dev_calls) == 0
+        assert len(lib7.gather_calls) == 1
+        assert counters7.tolist_calls == 1
+        assert len(_OP_STATE["gather_calls"]) == 0
+        assert tuple(out7.shape) == (16, 64, NVFP4_RECORD_BYTES)
+        nu7 = int(counters7.real.tolist()[0])
+        uniq7 = mgr7._dedup_unique_buf[:nu7].clone()
+        assert torch.equal(
+            out7.reshape(-1, NVFP4_RECORD_BYTES)[:nu7], hc7[uniq7.to(torch.long)]
+        )
+
+    runner.check(
+        "prefill_zero_sync_dev: zero_sync_legacy_overflow_old_so_and_rc_fallback",
+        prefill_zero_sync_dev_gather,
+    )
 
     # ---- Prefill nv12_split -> hier_ag -> pynccl chain ----------------------
     def prefill_nv12_dispatch_and_fallback():

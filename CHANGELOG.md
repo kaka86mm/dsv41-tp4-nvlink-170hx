@@ -2,6 +2,41 @@
 
 All notable changes to this project are documented in this file.
 
+## [v0.5.0] — 2026-12-18
+
+### Added
+- **HierNv12 `H2_INT6` 6-Bit Packed Prefill AllReduce (`VLLM_HIER_AR_H2_INT6=1`, [`overlays/host_shm_all_reduce.py`](overlays/host_shm_all_reduce.py), [`verification/patch_h2_int6.py`](verification/patch_h2_int6.py))**:
+  - Adds two zero-spill SM80 prefill AllReduce kernels (`hier_nv12_rs_int6` 37 regs, `hier_nv12_add_ag_int6` 40 regs, `0 B stack / 0 B spill`), compressing each 32-unit (256 BF16) superblock from `272 B` (INT8) to **`208 B`** (`192 B` 4-lane shuffle-packed 6-bit offset-binary + `16 B` FP16 scales, exact 16B aligned, **`-23.5%` cross-socket PCIe/QPI DMA bytes**, `0 B` extra VRAM/SHM).
+  - Enforces rank-symmetric `max_len_u` capacity gating, `65504 * 31` outlier clamping (`|v|=1e8` finite), and symmetric local dequantized half-sum for **exact 4-rank `bd == 0` bit-parity**.
+  - Verified on 4× CMP 170HX (`verification/verify_h2_int6.py --gpu-test`): **`bd == 0`**, `cos = 0.999758`, 20-round interleaving race-free, and **`1.161×–1.174×` faster than `H2_INT8`** (`M=4096`: `1,637.7 → 1,395.5 µs`; `1.92×` faster than `H2_BF16`).
+- **HostKV Zero-Miss Decode Early-Exit + Zero-Sync Device-Driven Prefill Gather ([`kernels/hostkv_sm80_kernels.cu`](kernels/hostkv_sm80_kernels.cu), [`overlays/host_kv_offload.py`](overlays/host_kv_offload.py))**:
+  - **Rank-symmetric 1-warp zero-miss early-exit** in `hisparse_gather_nv12_split_kernel` (`48` regs, `0 B spill`): skips all 8 cross-GPU NV12 system barriers per decode step whenever `swap_c[0..T-1]` is all `<= 0` (100% of short-context steps and warm Hot-Buffer hit steps) without incrementing `seq`, staying 100% CUDA-Graph replay safe.
+  - **Device-driven zero-sync prefill gather** (`sm80_prefill_gather_nv12_split_dev`, 9th HostKV kernel, `24` regs, `0 B spill`, gated by `VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL=1`): reads dedup counters directly on GPU, achieving **0 CPU-GPU syncs** for all chunks `N <= _dedup_cap` (`T <= 341`, 100% of warm-reuse tail chunks) and eliminating the dedup→gather GPU bubble on `T = 4096` chunks while remaining 100% fail-closed on overflow.
+  - Verified `13/13` CPU + `29/29` 4-GPU checks PASS (incl. 50× alternating active/zero-miss CUDA Graph replay and `HOSTKV_HOST_LD_CG=1 vs 0` A/B confirming `LD_CG=1` wins on decode throughput & register count).
+- **Hybrid-Occupancy `BM=64` SM80 BF16-TC MoE ([`kernels/mxfp4_bf16tc_sm80.cu`](kernels/mxfp4_bf16tc_sm80.cu), [`verification/bench_bf16tc_occ.py`](verification/bench_bf16tc_occ.py))**:
+  - Eliminates redundant `s_A_dst[4]`, `a_bytes[4]`, and `s_off1` register arrays across all 12 kernels; for `BM=64 w2` (`FUSE_SWIGLU=false`, short 8-tile K-loop), replaces `a_ptrs[4]` with base-pointer `A_k` + SMEM `s_a_row` reload to hit **`127–128` regs (`4 CTAs/SM`, `150.5 KiB <= 164 KiB` SMEM, `0 B spill`)**, while keeping in-register `a_ptrs` + `3 CTAs/SM` (`136` regs, `48 KiB` L1) for the 80-tile `w13` K-loop.
+  - Verified 42/42 GPU accuracy checks (`cos >= 0.999986`, bitwise `max_diff = 0.0`) and **`+3.1%` speedup at production `M=2048` split-MoE chunk** (`+5.8%` at `M=512`).
+- **A/B-Verified Dense Dispatch & Sparse MLA Findings (`VLLM_OPT_DENSE_HDLAB_SEL=0`, `VLLM_DSV41_SPARSE_MLA_HEAD32=0`)**:
+  - Single-GPU microbenchmark on real TP=4 shapes proved upstream `ksplit_nobar` (`VLLM_OPT_DENSE_HDLAB_SEL=0`) beats HDLAB dense GEMM by **`+8.0%–10.7%`** on `o_proj (2048×5120)` and `shared_down (576×5120)` at `M=48..192` (~0.75 ms/step saved) while freeing **`34 MiB/GPU`** workspace VRAM.
+  - Controlled 1-variable live A/B proved `VLLM_DSV41_SPARSE_MLA_HEAD32=0` outperforms `HEAD32=1` across cold prefill (`+1.2%–8.0%`), short `C=32` decode (`-1.47 ms/step`), and 120K `C=32` decode.
+
+### Benchmarks (`v0.5.0` vs `v0.4.0`, `DeepSeek-V4.1-Flash-1214`, `270W`, `HostKV=1`, `running=0->0`)
+- **Cold Prefill (`cached_tokens=0`, exact token-matched vs `v0.4.0`)**:
+  - `32K` (`44.5K`): `14,525.1 →` **`14,925.9 tok/s`** (`2.981 s`, **`+2.8%`**)
+  - `64K` (`86.4K`): `14,096.0 →` **`14,260.6 tok/s`** (`6.059 s`, **`+1.2%`**)
+  - `128K` (`172.7K`): `13,167.4 →` **`13,396.3 tok/s`** (`12.893 s`, **`+1.7%`**)
+  - `256K` (`332.9K`): `11,502.4 →` **`11,858.2 tok/s`** (`28.073 s`, **`+3.1%`**)
+  - `32 × 118K` concurrent priming (`3.76M` unique tokens, `wave=4`): `13,575.0 →` **`14,069.2 tok/s`** (`267.6 s`, **`+3.6%`**, `0` preemptions)
+- **Short-Context Decode (`max_tokens=500`)**:
+  - `C=1` **breaks sub-10 ms across all `counting` & `prose` modes with `HostKV=1`**: `counting` **`607.4 tok/s (9.68 ms)`** @ `T=0.0` (`-0.32 ms`) & **`591.2 tok/s (9.94 ms)`** @ `T=1.0, p=0.95` (`-0.33 ms`, **`+3.3%`**); `code` **`458.0 tok/s (10.11 ms)`** (`+4.3%`); `prose` **`263.9 tok/s (9.76 ms)`** @ `T=1.0, p=0.95` (`-0.41 ms`, **`+5.2%`**).
+  - `C=8`: `code` **`1,645.3 tok/s (21.77 ms)`** @ `T=0.0` (`+4.9%`, `-1.08 ms`) & **`1,378.2 tok/s (23.74 ms)`** @ `T=1.0, p=0.95` (`+3.6%`); `prose` **`1,003.6 tok/s (20.18 ms)`** @ `T=0.0` (`+5.1%`, `-1.74 ms`).
+  - `C=32`: `counting` **`4,197.6 tok/s (44.23 ms)`** @ `T=0.0` (`+0.7%`); `code` **`2,946.1 tok/s (48.11 ms)`** (`-1.05 ms`); `prose` **`1,935.2 tok/s (39.03 ms)`** (`+1.9%`, `-1.79 ms`) & **`1,805.3 tok/s`** @ `T=1.0, p=0.95`.
+- **120K Pure Concurrent Decode (`3.76M` unique HostKV, `99.2–99.4%` hit, `0` preemptions)**:
+  - `C=1` (`T=1.0, p=0.95`): `counting` **`512.8`** (`11.46 ms`, `-0.23 ms`), `code` **`316.2`** (`11.21 ms`, **`+5.3%`**), `prose` **`225.0`** (`11.00 ms`, `-0.46 ms` step).
+  - `C=8` (`T=1.0, p=0.95`): `counting` **`2,095.9`** (`22.13 ms`), `code` **`1,050.4`** (**`+7.5%`**), `prose` **`804.4`** (`23.38 ms`, `-0.50 ms` step).
+  - `C=32`: `counting` **`3,483.3`** (`T=0.0`, `53.11 ms`) / **`3,470.9`** (`T=1.0, p=0.95`, `53.49 ms`); `code` **`2,080.7`** (`T=0.0`, **`+2.8%`**) / **`1,982.2`** (`T=1.0, p=0.95`, **`+3.3%`**, `49.73 ms`, `-0.91 ms`); `prose` **`1,590.9`** (`T=1.0, p=0.95`, med `42.12 ms`).
+- **Quality & Hardware Health**: `8/8` live gates PASS (incl. 147K cold needle **`14,159 tok/s`**, 147K warm reuse **`0.68 s / 99.6%`**, native vision, 3-tool parallel calling, structured JSON, seeded determinism), **46/46** deployed zero-spill SM80 kernels, `1,131–1,181 MiB/GPU` post-boot free VRAM, `48/48` NVLink active, `0` OOM, `0` Xids, `0` preemptions.
+
 ## [v0.4.0] — 2026-12-18
 
 ### Added

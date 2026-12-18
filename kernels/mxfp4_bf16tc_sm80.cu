@@ -28,6 +28,12 @@
 #include <climits>
 #include <type_traits>
 
+#ifndef OPT_BF16TC_BM64_CTAS
+#define OPT_BF16TC_BM64_CTAS 4
+#endif
+static_assert(OPT_BF16TC_BM64_CTAS == 3 || OPT_BF16TC_BM64_CTAS == 4,
+              "OPT_BF16TC_BM64_CTAS must be 3 or 4");
+
 namespace opt_bf16tc {
 
 __device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
@@ -136,13 +142,16 @@ __device__ __forceinline__ float silu_mul_clamp(float g, float u, float limit) {
     return __fdividef(g, 1.0f + __expf(-g)) * u;
 }
 
-template <int BM>
+template <int BM, bool FUSE_SWIGLU = false>
 struct Bf16Tile {
     static_assert(BM == 16 || BM == 32 || BM == 64);
     static constexpr int threads = 128;
-    // BM=64 uses 3 stages (38.6 KiB -> 3 CTAs/SM = 116 KiB leaving 48 KiB L1!);
-    // BM=32/16 use 4 stages (4 CTAs/SM).
-    static constexpr int min_ctas = (BM == 64) ? 3 : 4;
+    // BM=64 w13 (FUSE_SWIGLU=true, K=5120 -> 80 K-tiles): keep a_ptrs in regs +
+    // 3 CTAs/SM (48 KiB L1) to avoid 320 IMADs/thread in the long K-loop;
+    // BM=64 w2 (FUSE_SWIGLU=false, K=512 -> 8 K-tiles): squeeze to <=128 regs
+    // for 4 CTAs/SM (150.5 KiB <= 164 KiB SMEM), beating 3 CTAs/SM across M=256..4096!
+    static constexpr int min_ctas =
+        (BM == 64) ? (FUSE_SWIGLU ? 3 : OPT_BF16TC_BM64_CTAS) : 4;
     static constexpr int stages = (BM == 64) ? 3 : 4;
     static constexpr int meta_bytes = ((BM * 12 + (BM / 16) * 4 + 127) / 128) * 128;
     static constexpr int a_bytes = BM * 64 * 2;        // bf16[BM][64]
@@ -153,7 +162,7 @@ struct Bf16Tile {
 };
 
 template <int BM, bool FUSE_SWIGLU, bool Prescaled = true>
-__global__ __launch_bounds__(Bf16Tile<BM>::threads, Bf16Tile<BM>::min_ctas)
+__global__ __launch_bounds__(Bf16Tile<BM, FUSE_SWIGLU>::threads, Bf16Tile<BM, FUSE_SWIGLU>::min_ctas)
 void mxfp4_bf16tc_moe_kernel(
     const __nv_bfloat16* __restrict__ A,
     const uint4* __restrict__ B_marlin,
@@ -172,7 +181,8 @@ void mxfp4_bf16tc_moe_kernel(
     float swiglu_limit,
     int max_m_blocks,
     int num_experts) {
-    using Tile = Bf16Tile<BM>;
+    using Tile = Bf16Tile<BM, FUSE_SWIGLU>;
+    constexpr bool kSqueezeAPtrs = (BM == 64) && (!FUSE_SWIGLU);
     constexpr int BK = 64;
     constexpr int M_TILES = BM / 16;
     constexpr int N_FRAGMENTS = 4;
@@ -180,6 +190,9 @@ void mxfp4_bf16tc_moe_kernel(
     constexpr int ROWS_PER_COPY = 16;  // 128 threads / 8 chunks of 16B per 128B row
     constexpr int A_CHUNKS = BM / ROWS_PER_COPY;
     constexpr int M_GROUP = 8;
+    static_assert((ROWS_PER_COPY & 7) == 0 &&
+                  ROWS_PER_COPY * BK * 2 == (1 << 11),
+                  "s_A_dst stride invariant");
 
     const int num_n_tiles = size_n >> 7;
     const int n_pad = num_tokens_post_padded[0];
@@ -212,9 +225,6 @@ void mxfp4_bf16tc_moe_kernel(
     int32_t* s_tile_valid = reinterpret_cast<int32_t*>(s_tw + BM);
 
     uint8_t* pipe_base = smem_raw + Tile::meta_bytes;
-    uint16_t* s_A_base = reinterpret_cast<uint16_t*>(pipe_base);
-    uint4* s_B_base = reinterpret_cast<uint4*>(pipe_base + STAGES * Tile::a_bytes);
-    uint8_t* s_S_base = pipe_base + STAGES * (Tile::a_bytes + Tile::b_bytes);
 
     const int tid = threadIdx.x;
     const int warp_id = tid >> 5;
@@ -264,47 +274,54 @@ void mxfp4_bf16tc_moe_kernel(
     const int num_k_tiles = size_k >> 6;
     const size_t w_row_stride_u4 = static_cast<size_t>(size_n >> 1);
     const size_t w_k64_stride_u4 = w_row_stride_u4 << 2;
-    const uint4* B_exp =
-        B_marlin + static_cast<size_t>(expert_id) * static_cast<size_t>(size_k >> 4) * w_row_stride_u4;
     const size_t s_row_stride_u8 = static_cast<size_t>(size_n);
     const size_t s_k64_stride_u8 = s_row_stride_u8 << 1;
-    const uint8_t* S_exp =
-        S_marlin + static_cast<size_t>(expert_id) * static_cast<size_t>(size_k >> 5) * s_row_stride_u8;
-
-    const int nt64_0 = FUSE_SWIGLU ? n_tile : (n_tile * 2);
-    const int nt64_1 = FUSE_SWIGLU ? (n_tile + num_n_tiles) : (n_tile * 2 + 1);
 
     const int a_r0 = tid >> 3;
     const int a_c8 = tid & 7;
     const int a_swiz = a_c8 ^ (a_r0 & 7);
-    const __nv_bfloat16* a_ptrs[A_CHUNKS];
-    int a_bytes[A_CHUNKS];
-    uint32_t s_A_dst[A_CHUNKS];
+    uint32_t a_valid_mask = 0u;
+    const __nv_bfloat16* a_reg_ptrs[kSqueezeAPtrs ? 1 : A_CHUNKS];
     #pragma unroll
     for (int it = 0; it < A_CHUNKS; ++it) {
-        const int r = it * ROWS_PER_COPY + a_r0;
-        const int ar = s_a_row[r];
-        a_ptrs[it] = (ar >= 0) ? (A + static_cast<size_t>(ar) * size_k + (a_c8 << 3)) : A;
-        a_bytes[it] = (ar >= 0) ? 16 : 0;
-        s_A_dst[it] = smem_u32(s_A_base + r * BK + (a_swiz << 3));
+        const int ar = s_a_row[it * ROWS_PER_COPY + a_r0];
+        if (ar >= 0) a_valid_mask |= (1u << it);
+        if constexpr (!kSqueezeAPtrs) {
+            a_reg_ptrs[it] = (ar >= 0) ? (A + static_cast<size_t>(ar) * static_cast<size_t>(size_k) + (a_c8 << 3)) : A;
+        }
     }
+    const uint32_t s_A_dst0 =
+        smem_u32(reinterpret_cast<uint16_t*>(pipe_base) + a_r0 * BK + (a_swiz << 3));
+    const __nv_bfloat16* A_k = A + (a_c8 << 3);
 
     const int b_kt_sub = warp_id >> 1;
     const int b_ns = warp_id & 1;
-    const uint4* b_ptr =
-        B_exp + static_cast<size_t>(b_kt_sub) * w_row_stride_u4 +
-        static_cast<size_t>(b_ns ? nt64_1 : nt64_0) * 32 + lane;
-    const uint32_t s_B_dst = smem_u32(s_B_base + (b_kt_sub * 2 + b_ns) * 32 + lane);
-
+    const uint4* b_ptr;
+    uint32_t s_B_dst;
     const uint8_t* s_ptr = nullptr;
     uint32_t s_S_dst = 0;
-    if (tid < 16) {
-        const int ks = tid >> 3;
-        const int ns = (tid >> 2) & 1;
-        const int c16 = tid & 3;
-        s_ptr = S_exp + static_cast<size_t>(ks) * s_row_stride_u8 +
-                static_cast<size_t>(ns ? nt64_1 : nt64_0) * 64 + (c16 << 4);
-        s_S_dst = smem_u32(s_S_base + (ks * 2 + ns) * 64 + (c16 << 4));
+    {
+        const uint4* B_exp =
+            B_marlin + static_cast<size_t>(expert_id) * static_cast<size_t>(size_k >> 4) * w_row_stride_u4;
+        const uint8_t* S_exp =
+            S_marlin + static_cast<size_t>(expert_id) * static_cast<size_t>(size_k >> 5) * s_row_stride_u8;
+        const int nt64_0 = FUSE_SWIGLU ? n_tile : (n_tile * 2);
+        const int nt64_1 = FUSE_SWIGLU ? (n_tile + num_n_tiles) : (n_tile * 2 + 1);
+        b_ptr = B_exp + static_cast<size_t>(b_kt_sub) * w_row_stride_u4 +
+                static_cast<size_t>(b_ns ? nt64_1 : nt64_0) * 32 + lane;
+        s_B_dst = smem_u32(
+            reinterpret_cast<uint4*>(pipe_base + STAGES * Tile::a_bytes) +
+            (b_kt_sub * 2 + b_ns) * 32 + lane);
+        if (tid < 16) {
+            const int ks = tid >> 3;
+            const int ns = (tid >> 2) & 1;
+            const int c16 = tid & 3;
+            s_ptr = S_exp + static_cast<size_t>(ks) * s_row_stride_u8 +
+                    static_cast<size_t>(ns ? nt64_1 : nt64_0) * 64 + (c16 << 4);
+            s_S_dst = smem_u32(
+                pipe_base + STAGES * (Tile::a_bytes + Tile::b_bytes) +
+                (ks * 2 + ns) * 64 + (c16 << 4));
+        }
     }
 
     // SINGLE FP32 accumulator (half the regs of hdlab's dual partial[2]!)
@@ -322,7 +339,6 @@ void mxfp4_bf16tc_moe_kernel(
     const int ld_r = lane & 15;
     const int ld_cs = lane >> 4;
     const int s_off0 = col * 8 + ((warp_j & 2) << 1) + (warp_j & 1);
-    const int s_off1 = s_off0 + 2;
 
     auto run_mt = [&](auto mt_tag) {
         constexpr int MT = decltype(mt_tag)::value;
@@ -332,8 +348,19 @@ void mxfp4_bf16tc_moe_kernel(
             const uint32_t ao = static_cast<uint32_t>(stage * Tile::a_bytes);
             #pragma unroll
             for (int it = 0; it < A_CH; ++it) {
-                cp_async_cg_16(s_A_dst[it] + ao, a_ptrs[it], a_bytes[it]);
-                a_ptrs[it] += BK;
+                const int nbytes = ((a_valid_mask >> it) & 1u) ? 16 : 0;
+                if constexpr (kSqueezeAPtrs) {
+                    const int ar = s_a_row[it * ROWS_PER_COPY + a_r0];
+                    const __nv_bfloat16* ap =
+                        (ar >= 0) ? (A_k + static_cast<size_t>(ar) * static_cast<size_t>(size_k)) : A_k;
+                    cp_async_cg_16(s_A_dst0 + static_cast<uint32_t>(it << 11) + ao, ap, nbytes);
+                } else {
+                    cp_async_cg_16(s_A_dst0 + static_cast<uint32_t>(it << 11) + ao, a_reg_ptrs[it], nbytes);
+                    a_reg_ptrs[it] += BK;
+                }
+            }
+            if constexpr (kSqueezeAPtrs) {
+                A_k += BK;
             }
             cp_async_cg_16_full(s_B_dst + static_cast<uint32_t>(stage * Tile::b_bytes), b_ptr);
             cp_async_cg_16_full(
@@ -359,9 +386,14 @@ void mxfp4_bf16tc_moe_kernel(
             if (kt + (STAGES - 1) < num_k_tiles) issue_next(wr_stage);
             cp_async_commit();
 
-            const uint16_t* s_A = s_A_base + cur_stage * (BM * BK);
-            const uint4* s_B = s_B_base + cur_stage * (4 * 2 * 32);
-            const uint8_t* s_S = s_S_base + cur_stage * Tile::scale_bytes;
+            const uint16_t* s_A =
+                reinterpret_cast<const uint16_t*>(pipe_base) + cur_stage * (BM * BK);
+            const uint4* s_B =
+                reinterpret_cast<const uint4*>(pipe_base + STAGES * Tile::a_bytes) +
+                cur_stage * (4 * 2 * 32);
+            const uint8_t* s_S =
+                pipe_base + STAGES * (Tile::a_bytes + Tile::b_bytes) +
+                cur_stage * Tile::scale_bytes;
 
             #pragma unroll
             for (int ks = 0; ks < 2; ++ks) {
@@ -370,7 +402,7 @@ void mxfp4_bf16tc_moe_kernel(
                 #pragma unroll
                 for (int pair = 0; pair < N_FRAGMENTS / 2; ++pair) {
                     const uint32_t e0 = sp[pair * 64 + s_off0];
-                    const uint32_t e1 = sp[pair * 64 + s_off1];
+                    const uint32_t e1 = sp[pair * 64 + s_off0 + 2];
                     scales[2 * pair]     = Prescaled ? e8m0_prescaled_bf16x2(e0) : e8m0_raw_bf16x2(e0);
                     scales[2 * pair + 1] = Prescaled ? e8m0_prescaled_bf16x2(e1) : e8m0_raw_bf16x2(e1);
                 }

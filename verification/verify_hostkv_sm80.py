@@ -39,16 +39,8 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-CU_PATH = (
-    HERE / "hostkv_sm80_kernels.cu"
-    if (HERE / "hostkv_sm80_kernels.cu").exists()
-    else HERE.parent / "kernels" / "hostkv_sm80_kernels.cu"
-)
-DEFAULT_LIB = (
-    HERE / "libhostkv_sm80.so"
-    if (HERE / "libhostkv_sm80.so").exists()
-    else HERE.parent / "overlays" / "libhostkv_sm80.so"
-)
+CU_PATH = HERE.parent / "kernels" / "hostkv_sm80_kernels.cu"
+DEFAULT_LIB = HERE.parent / "kernels" / "libhostkv_sm80.so"
 
 NVFP4_RECORD_BYTES = 288
 UINT4S_PER_ROW = 18
@@ -66,6 +58,7 @@ EXPECTED_SYMBOLS = (
     "sm80_ipc_close_handle",
     "sm80_hisparse_gather_nv12_split",
     "sm80_prefill_gather_nv12_split",
+    "sm80_prefill_gather_nv12_split_dev",
     "sm80_prefill_dedup_remap",
     "sm80_prefill_dedup_nv12_split",
 )
@@ -107,6 +100,22 @@ ARG_C_TYPES = {
         "int64_t",       # staging_cap_rows
         "const int32_t*",  # unique_rows
         "int",           # num_unique
+        "uint32_t*",     # local_sync
+        "uint32_t*",     # peer_sync
+        "int",           # local_idx
+        "uint64_t",      # spin_cycles
+        "void*",         # stream_ptr
+    ),
+    "sm80_prefill_gather_nv12_split_dev": (
+        "const void*",   # host_cache
+        "int64_t",       # host_num_rows
+        "void*",         # local_staging
+        "void*",         # peer_staging
+        "int64_t",       # staging_cap_rows
+        "const int32_t*",  # unique_rows
+        "const int32_t*",  # num_unique_ptr
+        "const int32_t*",  # overflow_ptr
+        "int",           # max_unique_bound
         "uint32_t*",     # local_sync
         "uint32_t*",     # peer_sync
         "int",           # local_idx
@@ -423,9 +432,9 @@ def run_cpu_selftest(lib_hint: str | None = None) -> int:
             f"extern C symbol set mismatch: got {sorted(parsed)}, "
             f"want {sorted(EXPECTED_SYMBOLS)}",
         )
-        require(len(EXPECTED_SYMBOLS) == 7, "must have exactly 7 exported symbols")
+        require(len(EXPECTED_SYMBOLS) == 8, "must have exactly 8 exported symbols")
 
-    suite.check("extern C exports: all 6 symbols present, no extras", test_parse_and_symbols)
+    suite.check("extern C exports: all 8 symbols present, no extras", test_parse_and_symbols)
 
     def test_arg_types() -> None:
         require(set(ARG_TYPES) == set(EXPECTED_SYMBOLS), "ARG_TYPES symbol set mismatch")
@@ -445,6 +454,7 @@ def run_cpu_selftest(lib_hint: str | None = None) -> int:
         counts = {n: len(parsed[n]) for n in EXPECTED_SYMBOLS}
         require(counts["sm80_hisparse_gather_nv12_split"] == 15, "decode arity != 15")
         require(counts["sm80_prefill_gather_nv12_split"] == 12, "prefill arity != 12")
+        require(counts["sm80_prefill_gather_nv12_split_dev"] == 14, "prefill dev arity != 14")
         require(counts["sm80_prefill_dedup_remap"] == 10, "dedup arity != 10")
         require(counts["sm80_prefill_dedup_nv12_split"] == 17, "dedup_nv12 arity != 17")
         require(counts["sm80_ipc_get_handle"] == 2, "get_handle arity != 2")
@@ -461,6 +471,65 @@ def run_cpu_selftest(lib_hint: str | None = None) -> int:
                 "unexpected cudaMemcpy in kernels source")
 
     suite.check("source has no device/stream host synchronization calls", test_no_host_sync)
+
+    def test_source_early_exit_and_host_load_toggle() -> None:
+        src_clean = strip_comments(src)
+        require("#define HOSTKV_HOST_LD_CG 1" in src_clean, "missing HOSTKV_HOST_LD_CG default")
+        require("ld_host_16" in src_clean, "missing ld_host_16 helper")
+        require("ld_cg_16(src)" in src_clean, "ld_host_16 must route to ld_cg_16")
+
+        def kernel_body(name: str) -> str:
+            m = re.search(
+                r"__global__[^;{]*\b" + re.escape(name) + r"\s*\(", src_clean
+            )
+            require(m is not None, f"kernel {name} not found")
+            brace = src_clean.find("{", m.end())
+            require(brace >= 0, f"kernel {name} body brace not found")
+            depth = 0
+            for i in range(brace, len(src_clean)):
+                if src_clean[i] == "{":
+                    depth += 1
+                elif src_clean[i] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return src_clean[brace : i + 1]
+            raise AssertionError(f"kernel {name} body unbalanced")
+
+        decode_body = kernel_body("hisparse_gather_nv12_split_kernel")
+        ballot_pos = decode_body.find("__ballot_sync")
+        s_any_pos = decode_body.find("s_any")
+        entry_pos = decode_body.find("entry_barrier")
+        require(ballot_pos >= 0, "decode kernel missing __ballot_sync early exit")
+        require(s_any_pos >= 0, "decode kernel missing s_any early exit")
+        require(entry_pos >= 0, "decode kernel missing entry_barrier")
+        require(
+            ballot_pos < entry_pos and s_any_pos < entry_pos,
+            "decode zero-miss early exit must precede entry_barrier",
+        )
+        require("ld_host_16" in decode_body, "decode kernel must use ld_host_16")
+
+        prefill_body = kernel_body("prefill_gather_nv12_split_kernel")
+        require("ld_host_16" in prefill_body, "prefill kernel must use ld_host_16")
+
+        dev_body = kernel_body("prefill_gather_nv12_split_dev_kernel")
+        ov_match = re.search(r"ov\s*!=\s*0\s*\|\|\s*raw_nu\s*<=\s*0", dev_body)
+        dev_entry = dev_body.find("entry_barrier")
+        require(ov_match is not None, "dev kernel missing ov/raw_nu early exit")
+        require(dev_entry >= 0, "dev kernel missing entry_barrier")
+        require(
+            ov_match.start() < dev_entry,
+            "dev kernel early exit must precede entry_barrier",
+        )
+        require("ld_host_16" in dev_body, "dev kernel must use ld_host_16")
+        require(
+            re.search(r"lane\s*<\s*kUint4PerRow", dev_body) is not None,
+            "dev kernel missing lane < kUint4PerRow guard",
+        )
+
+    suite.check(
+        "source guards: early-exit before barrier and HOSTKV_HOST_LD_CG toggle",
+        test_source_early_exit_and_host_load_toggle,
+    )
 
     def test_layout_constants() -> None:
         require(NVFP4_RECORD_BYTES == 288, "record bytes mismatch")
@@ -493,7 +562,7 @@ def run_cpu_selftest(lib_hint: str | None = None) -> int:
         for name in EXPECTED_SYMBOLS:
             require(hasattr(lib, name), f"missing symbol {name} in {candidate}")
 
-    suite.check("compiled library exports all 6 symbols (when present)", test_optional_library_symbols)
+    suite.check("compiled library exports all 8 symbols (when present)", test_optional_library_symbols)
 
     def test_dedup_reference_repeated() -> None:
         host_rows = 777728
@@ -828,6 +897,84 @@ class HostKVLib:
                 ctypes.c_int64(staging_cap_rows),
                 self._p(unique_rows_ptr),
                 ctypes.c_int(num_unique),
+                self._p(local_sync_ptr),
+                self._p(peer_sync_ptr),
+                ctypes.c_int(local_idx),
+                ctypes.c_uint64(spin_cycles),
+                self._p(stream_ptr),
+            )
+        )
+
+    def prefill_dev(
+        self,
+        host_ptr: int,
+        host_rows: int,
+        local_staging_ptr: int,
+        peer_staging_ptr: int,
+        staging_cap_rows: int,
+        unique_rows_ptr: int,
+        num_unique_ptr: int,
+        overflow_ptr: int,
+        max_unique_bound: int,
+        local_sync_ptr: int,
+        peer_sync_ptr: int,
+        local_idx: int,
+        stream_ptr: int,
+        spin_cycles: int = 0,
+    ) -> int:
+        return int(
+            self.lib.sm80_prefill_gather_nv12_split_dev(
+                self._p(host_ptr),
+                ctypes.c_int64(host_rows),
+                self._p(local_staging_ptr),
+                self._p(peer_staging_ptr),
+                ctypes.c_int64(staging_cap_rows),
+                self._p(unique_rows_ptr),
+                self._p(num_unique_ptr),
+                self._p(overflow_ptr),
+                ctypes.c_int(max_unique_bound),
+                self._p(local_sync_ptr),
+                self._p(peer_sync_ptr),
+                ctypes.c_int(local_idx),
+                ctypes.c_uint64(spin_cycles),
+                self._p(stream_ptr),
+            )
+        )
+
+    def dedup_nv12_split(
+        self,
+        flat_ptr: int,
+        N: int,
+        row_to_slot_ptr: int,
+        host_rows: int,
+        unique_ptr: int,
+        remapped_ptr: int,
+        num_unique_ptr: int,
+        overflow_ptr: int,
+        max_unique: int,
+        local_staging_ptr: int,
+        peer_staging_ptr: int,
+        staging_cap_bytes: int,
+        local_sync_ptr: int,
+        peer_sync_ptr: int,
+        local_idx: int,
+        stream_ptr: int,
+        spin_cycles: int = 0,
+    ) -> int:
+        return int(
+            self.lib.sm80_prefill_dedup_nv12_split(
+                self._p(flat_ptr),
+                ctypes.c_int64(N),
+                self._p(row_to_slot_ptr),
+                ctypes.c_int64(host_rows),
+                self._p(unique_ptr),
+                self._p(remapped_ptr),
+                self._p(num_unique_ptr),
+                self._p(overflow_ptr),
+                ctypes.c_int(max_unique),
+                self._p(local_staging_ptr),
+                self._p(peer_staging_ptr),
+                ctypes.c_int64(staging_cap_bytes),
                 self._p(local_sync_ptr),
                 self._p(peer_sync_ptr),
                 ctypes.c_int(local_idx),
@@ -1320,6 +1467,186 @@ def run_multi_gpu_tests(
             report(f"decode gather T={T} topk={topk} swap_c=0..512 bit-exact")
 
         # ------------------------------------------------------------------
+        # Decode zero-miss early-exit: zero barriers and unchanged sync seq
+        # ------------------------------------------------------------------
+        for T_zero in (1, 6, 48, 192):
+            hz, dz, cz = _make_swap_case(
+                T_zero, topk, [0] * T_zero, 3200 + T_zero, host_rows
+            )
+            hz_gpu = hz.to(device)
+            dz_gpu = dz.to(device)
+            cz_gpu = cz.to(device)
+            torch.cuda.synchronize(device)
+            before_slab = local_slab[:4096].clone()
+            dist.barrier()
+            torch.cuda.synchronize(device)
+            rc = lib.decode(
+                host_cpu.data_ptr(),
+                host_rows,
+                local_slab.data_ptr(),
+                peer_slab,
+                slab_slots,
+                hz_gpu.data_ptr(),
+                dz_gpu.data_ptr(),
+                cz_gpu.data_ptr(),
+                T_zero,
+                topk,
+                sync_decode.data_ptr(),
+                peer_sync_decode,
+                local_idx,
+                int(torch.cuda.current_stream(device).cuda_stream),
+                spin_cycles=0,
+            )
+            require(rc == 0, f"zero-miss decode T={T_zero} rc={rc}")
+            torch.cuda.synchronize(device)
+            _read_sync(sync_decode, expected_seq_decode, f"zero-miss decode T={T_zero}")
+            require(
+                torch.equal(local_slab[:4096], before_slab),
+                f"zero-miss decode T={T_zero}: slab modified",
+            )
+            dist.barrier()
+            report(
+                f"decode zero-miss early-exit T={T_zero}: seq unchanged, err=0, slab untouched"
+            )
+
+        # Microbenchmark zero-miss vs active-miss decode latency.
+        zero_us: dict[int, float] = {}
+        for T_mb in (1, 6, 48, 192):
+            hz, dz, cz = _make_swap_case(
+                T_mb, topk, [0] * T_mb, 3300 + T_mb, host_rows
+            )
+            hz_gpu = hz.to(device)
+            dz_gpu = dz.to(device)
+            cz_gpu = cz.to(device)
+            for _ in range(3):
+                require(
+                    lib.decode(
+                        host_cpu.data_ptr(),
+                        host_rows,
+                        local_slab.data_ptr(),
+                        peer_slab,
+                        slab_slots,
+                        hz_gpu.data_ptr(),
+                        dz_gpu.data_ptr(),
+                        cz_gpu.data_ptr(),
+                        T_mb,
+                        topk,
+                        sync_decode.data_ptr(),
+                        peer_sync_decode,
+                        local_idx,
+                        int(torch.cuda.current_stream(device).cuda_stream),
+                        spin_cycles=0,
+                    )
+                    == 0,
+                    "zero-miss bench warmup failed",
+                )
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            z_iters = 100
+            t0 = time.perf_counter()
+            for _ in range(z_iters):
+                require(
+                    lib.decode(
+                        host_cpu.data_ptr(),
+                        host_rows,
+                        local_slab.data_ptr(),
+                        peer_slab,
+                        slab_slots,
+                        hz_gpu.data_ptr(),
+                        dz_gpu.data_ptr(),
+                        cz_gpu.data_ptr(),
+                        T_mb,
+                        topk,
+                        sync_decode.data_ptr(),
+                        peer_sync_decode,
+                        local_idx,
+                        int(torch.cuda.current_stream(device).cuda_stream),
+                        spin_cycles=0,
+                    )
+                    == 0,
+                    "zero-miss bench launch failed",
+                )
+            torch.cuda.synchronize(device)
+            z_elapsed = time.perf_counter() - t0
+            zero_us[T_mb] = z_elapsed / z_iters * 1e6
+            _read_sync(sync_decode, expected_seq_decode, f"zero-miss bench T={T_mb}")
+            dist.barrier()
+
+        active_us: dict[int, float] = {}
+        for T_mb in (1, 6, 48, 192):
+            counts_mb = [64] * T_mb
+            ha, da, ca = _make_swap_case(
+                T_mb, topk, counts_mb, 3400 + T_mb, host_rows
+            )
+            ha_gpu = ha.to(device)
+            da_gpu = da.to(device)
+            ca_gpu = ca.to(device)
+            dist.barrier()
+            torch.cuda.synchronize(device)
+            for _ in range(3):
+                require(
+                    lib.decode(
+                        host_cpu.data_ptr(),
+                        host_rows,
+                        local_slab.data_ptr(),
+                        peer_slab,
+                        slab_slots,
+                        ha_gpu.data_ptr(),
+                        da_gpu.data_ptr(),
+                        ca_gpu.data_ptr(),
+                        T_mb,
+                        topk,
+                        sync_decode.data_ptr(),
+                        peer_sync_decode,
+                        local_idx,
+                        int(torch.cuda.current_stream(device).cuda_stream),
+                        spin_cycles=0,
+                    )
+                    == 0,
+                    "active bench warmup failed",
+                )
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            a_iters = 20
+            t0 = time.perf_counter()
+            for _ in range(a_iters):
+                require(
+                    lib.decode(
+                        host_cpu.data_ptr(),
+                        host_rows,
+                        local_slab.data_ptr(),
+                        peer_slab,
+                        slab_slots,
+                        ha_gpu.data_ptr(),
+                        da_gpu.data_ptr(),
+                        ca_gpu.data_ptr(),
+                        T_mb,
+                        topk,
+                        sync_decode.data_ptr(),
+                        peer_sync_decode,
+                        local_idx,
+                        int(torch.cuda.current_stream(device).cuda_stream),
+                        spin_cycles=0,
+                    )
+                    == 0,
+                    "active bench launch failed",
+                )
+            torch.cuda.synchronize(device)
+            a_elapsed = time.perf_counter() - t0
+            active_us[T_mb] = a_elapsed / a_iters * 1e6
+            expected_seq_decode += 3 + a_iters
+            _read_sync(sync_decode, expected_seq_decode, f"active bench T={T_mb}")
+            dist.barrier()
+        if rank == 0:
+            for T_mb in (1, 6, 48, 192):
+                print(
+                    f"[PASS] bench decode T={T_mb}: zero-miss {zero_us[T_mb]:.1f} us "
+                    f"vs active-miss {active_us[T_mb]:.1f} us",
+                    flush=True,
+                )
+        passed += 1
+
+        # ------------------------------------------------------------------
         # Decode gather CUDA Graph capture + 50x replay with changing arrays
         # ------------------------------------------------------------------
         T_graph = 8
@@ -1412,6 +1739,130 @@ def run_multi_gpu_tests(
         report(f"decode gather CUDA Graph capture + {graph_replays}x replay (changing h/d/c) bit-exact")
 
         # ------------------------------------------------------------------
+        # CUDA Graph replay alternating active-miss / all-zero early-exit
+        # ------------------------------------------------------------------
+        T_alt = T_graph
+        alt_slots = graph_slots
+        alt_h = torch.empty_like(g_h)
+        alt_d = torch.empty_like(g_d)
+        alt_c = torch.empty_like(g_c)
+        local_slab[:alt_slots].fill_(0xA5)
+        h0a, d0a, c0a = _make_swap_case(
+            T_alt, topk, [(i * 37 + 11) % 513 for i in range(T_alt)], 7400, host_rows
+        )
+        c0a[0] = 0
+        c0a[-1] = 512
+        alt_h.copy_(h0a)
+        alt_d.copy_(d0a)
+        alt_c.copy_(c0a)
+        torch.cuda.synchronize(device)
+        ref_alt = _build_ref_slab(
+            host_np, h0a, d0a, c0a, topk, alt_slots, init_val=0xA5
+        )
+        dist.barrier()
+        torch.cuda.synchronize(device)
+        rc = lib.decode(
+            host_cpu.data_ptr(),
+            host_rows,
+            local_slab.data_ptr(),
+            peer_slab,
+            slab_slots,
+            alt_h.data_ptr(),
+            alt_d.data_ptr(),
+            alt_c.data_ptr(),
+            T_alt,
+            topk,
+            sync_decode.data_ptr(),
+            peer_sync_decode,
+            local_idx,
+            int(torch.cuda.current_stream(device).cuda_stream),
+            spin_cycles=0,
+        )
+        require(rc == 0, "alt graph warmup decode rc")
+        torch.cuda.synchronize(device)
+        expected_seq_decode += 1
+        _read_sync(sync_decode, expected_seq_decode, "alt graph warmup")
+        require(
+            torch.equal(local_slab[:alt_slots], ref_alt.to(device)),
+            "alt graph warmup slab mismatch",
+        )
+        torch.cuda.synchronize(device)
+        dist.barrier()
+        torch.cuda.synchronize(device)
+
+        alt_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(alt_graph):
+            rc = lib.decode(
+                host_cpu.data_ptr(),
+                host_rows,
+                local_slab.data_ptr(),
+                peer_slab,
+                slab_slots,
+                alt_h.data_ptr(),
+                alt_d.data_ptr(),
+                alt_c.data_ptr(),
+                T_alt,
+                topk,
+                sync_decode.data_ptr(),
+                peer_sync_decode,
+                local_idx,
+                int(torch.cuda.current_stream(device).cuda_stream),
+                spin_cycles=0,
+            )
+            require(rc == 0, "alt graph capture decode rc")
+        torch.cuda.synchronize(device)
+        alt_replays = 50
+        alt_zero_replays = 0
+        for it in range(alt_replays):
+            if it % 2 == 0:
+                new_c = [((it * 17 + i * 23 + 5) % 513) for i in range(T_alt)]
+                new_c[0] = 0
+                new_c[-1] = 512
+                nh, nd, nc = _make_swap_case(
+                    T_alt, topk, new_c, 7500 + it, host_rows
+                )
+                alt_h.copy_(nh)
+                alt_d.copy_(nd)
+                alt_c.copy_(nc)
+                torch.cuda.synchronize(device)
+                ref_alt = _build_ref_slab(
+                    host_np, nh, nd, nc, topk, alt_slots, ref=ref_alt
+                )
+                dist.barrier()
+                alt_graph.replay()
+                torch.cuda.synchronize(device)
+                expected_seq_decode += 1
+                _read_sync(
+                    sync_decode, expected_seq_decode, f"alt graph active replay {it}"
+                )
+                require(
+                    torch.equal(local_slab[:alt_slots], ref_alt.to(device)),
+                    f"alt graph active replay {it}: slab bit mismatch",
+                )
+            else:
+                alt_c.zero_()
+                torch.cuda.synchronize(device)
+                dist.barrier()
+                alt_graph.replay()
+                torch.cuda.synchronize(device)
+                alt_zero_replays += 1
+                _read_sync(
+                    sync_decode, expected_seq_decode, f"alt graph zero replay {it}"
+                )
+                require(
+                    torch.equal(local_slab[:alt_slots], ref_alt.to(device)),
+                    f"alt graph zero replay {it}: slab modified on early exit",
+                )
+            dist.barrier()
+        del alt_graph
+        torch.cuda.synchronize(device)
+        dist.barrier()
+        report(
+            f"decode graph alternating active/all-zero {alt_replays}x replay "
+            f"({alt_zero_replays} zero-miss no-seq) bit-exact"
+        )
+
+        # ------------------------------------------------------------------
         # Prefill gather: num_unique = 1, 768, 16384, 65536
         # ------------------------------------------------------------------
         expected_seq_prefill = 0
@@ -1451,6 +1902,164 @@ def run_multi_gpu_tests(
             require(torch.equal(local_staging, ref_gpu),
                     f"prefill {num_unique}: staging bit mismatch")
             report(f"prefill gather num_unique={num_unique} bit-exact")
+
+        # ------------------------------------------------------------------
+        # Chained dedup_nv12_split -> gather_nv12_split_dev (zero host sync)
+        # ------------------------------------------------------------------
+        dedup_row_to_slot = torch.full(
+            (host_rows,), -1, dtype=torch.int32, device=device
+        )
+        unique_buf = torch.empty((staging_cap,), dtype=torch.int32, device=device)
+        dedup_counters = torch.zeros((2,), dtype=torch.int32, device=device)
+
+        def run_prefill_chain(
+            flat_cpu: "torch.Tensor",
+            max_unique: int,
+            *,
+            label: str,
+            expect_ov: int,
+            expect_nu: int | None,
+            expect_seq_delta: int,
+        ):
+            nonlocal expected_seq_prefill
+            flat_gpu = flat_cpu.to(device)
+            remapped_gpu = torch.empty(
+                (int(flat_cpu.numel()),), dtype=torch.int32, device=device
+            )
+            local_staging.fill_(0x5A)
+            dedup_row_to_slot.fill_(-1)
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            torch.cuda.synchronize(device)
+            stream = int(torch.cuda.current_stream(device).cuda_stream)
+            rc1 = lib.dedup_nv12_split(
+                flat_gpu.data_ptr(),
+                int(flat_cpu.numel()),
+                dedup_row_to_slot.data_ptr(),
+                host_rows,
+                unique_buf.data_ptr(),
+                remapped_gpu.data_ptr(),
+                dedup_counters.data_ptr(),
+                dedup_counters.data_ptr() + 4,
+                int(max_unique),
+                local_staging.data_ptr(),
+                peer_staging,
+                staging_cap * NVFP4_RECORD_BYTES,
+                sync_prefill.data_ptr(),
+                peer_sync_prefill,
+                local_idx,
+                stream,
+                spin_cycles=0,
+            )
+            require(rc1 == 0, f"{label}: dedup_nv12_split rc={rc1}")
+            rc2 = lib.prefill_dev(
+                host_cpu.data_ptr(),
+                host_rows,
+                local_staging.data_ptr(),
+                peer_staging,
+                staging_cap,
+                unique_buf.data_ptr(),
+                dedup_counters.data_ptr(),
+                dedup_counters.data_ptr() + 4,
+                int(max_unique),
+                sync_prefill.data_ptr(),
+                peer_sync_prefill,
+                local_idx,
+                stream,
+                spin_cycles=0,
+            )
+            require(rc2 == 0, f"{label}: gather_dev rc={rc2}")
+            torch.cuda.synchronize(device)
+            expected_seq_prefill += int(expect_seq_delta)
+            _read_sync(sync_prefill, expected_seq_prefill, label)
+            cnts = dedup_counters.cpu().tolist()
+            require(
+                int(cnts[1]) == int(expect_ov),
+                f"{label}: overflow={cnts[1]} expected {expect_ov}",
+            )
+            if expect_nu is not None:
+                require(
+                    int(cnts[0]) == int(expect_nu),
+                    f"{label}: num_unique={cnts[0]} expected {expect_nu}",
+                )
+            require(
+                bool(torch.all(dedup_row_to_slot == -1).item()),
+                f"{label}: row_to_slot not restored",
+            )
+            return flat_cpu, flat_gpu, remapped_gpu, cnts
+
+        # (a) all -1 -> num_unique=0, gather_dev early-exits with zero barrier.
+        all_neg = torch.full((4 * topk,), -1, dtype=torch.int32)
+        _, _, rem_a, cnts_a = run_prefill_chain(
+            all_neg,
+            staging_cap,
+            label="chain all-invalid",
+            expect_ov=0,
+            expect_nu=0,
+            expect_seq_delta=1,
+        )
+        require(bool(torch.all(rem_a.cpu() == -1).item()), "all-invalid remap != -1")
+        require(
+            bool(torch.all(local_staging == 0x5A).item()),
+            "all-invalid: staging modified",
+        )
+        report("prefill chain: all-invalid dedup -> gather_dev early exit seq+1")
+
+        # (b) normal T=64 -> dedup + gather_dev bit-exact, seq +2.
+        T_chain = 64
+        g_chain = torch.Generator(device="cpu").manual_seed(7311)
+        flat_n = torch.randint(
+            0, 5000, (T_chain * topk,), dtype=torch.int32, generator=g_chain
+        )
+        flat_n[torch.rand((T_chain * topk,), generator=g_chain) < 0.1] = -1
+        nu_ref = int(torch.unique(flat_n[flat_n >= 0]).numel())
+        _, _, rem_n, cnts_n = run_prefill_chain(
+            flat_n,
+            staging_cap,
+            label="chain normal T=64",
+            expect_ov=0,
+            expect_nu=nu_ref,
+            expect_seq_delta=2,
+        )
+        rem_cpu = rem_n.cpu().reshape(-1)
+        valid_n = flat_n >= 0
+        require(
+            bool(torch.all(rem_cpu[~valid_n] == -1).item()),
+            "normal chain: invalid positions remapped != -1",
+        )
+        uniq_cpu = unique_buf[:nu_ref].cpu()
+        require(
+            torch.equal(uniq_cpu[rem_cpu[valid_n].to(torch.long)], flat_n[valid_n]),
+            "normal chain: remap does not point to unique row",
+        )
+        expected_staging = host_np[uniq_cpu.to(torch.long)].to(device)
+        require(
+            torch.equal(local_staging[:nu_ref], expected_staging),
+            "normal chain: staging rows bit mismatch",
+        )
+        require(
+            bool(torch.all(local_staging[nu_ref:] == 0x5A).item()),
+            "normal chain: staging tail overwritten",
+        )
+        report(f"prefill chain: normal T={T_chain} bit-exact (unique={nu_ref}) seq+2")
+
+        # (c) forced overflow max_unique < actual_unique -> gather_dev early exit.
+        flat_ov = (torch.arange(4 * topk, dtype=torch.int32) % 200).contiguous()
+        flat_ov[::7] = -1
+        _, _, _, cnts_ov = run_prefill_chain(
+            flat_ov,
+            50,
+            label="chain overflow",
+            expect_ov=1,
+            expect_nu=None,
+            expect_seq_delta=1,
+        )
+        require(int(cnts_ov[0]) == 0, "overflow chain: num_unique not zero")
+        require(
+            bool(torch.all(local_staging == 0x5A).item()),
+            "overflow chain: gather_dev touched staging on overflow",
+        )
+        report("prefill chain: overflow fail-closed gather_dev early exit seq+1")
 
         # ------------------------------------------------------------------
         # Bandwidth benchmark (both ranks loop together; kernel barrier pairs)

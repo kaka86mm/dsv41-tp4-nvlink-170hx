@@ -11,7 +11,9 @@
 //   * sm80_ipc_get_handle / sm80_ipc_open_handle / sm80_ipc_close_handle
 //   * sm80_hisparse_gather_nv12_split  (full CUDA-Graph safe decode gather)
 //   * sm80_prefill_gather_nv12_split   (intra-island 1/2-split prefill gather)
+//   * sm80_prefill_gather_nv12_split_dev (device-driven zero-sync prefill gather)
 //   * sm80_prefill_dedup_remap         (O(N) zero-sort prefill dedup + remap)
+//   * sm80_prefill_dedup_nv12_split    (dual-NV12 prefill dedup exchange)
 //
 // The two gather kernels use a 64-byte (16 x uint32) per-rank sync buffer:
 //   [0] entry_flag    (peer st.release.sys -> local ld.acquire.sys)
@@ -103,6 +105,18 @@ __device__ __forceinline__ uint4 ld_cg_16(const uint4* src) {
   return v;
 }
 
+#ifndef HOSTKV_HOST_LD_CG
+#define HOSTKV_HOST_LD_CG 1
+#endif
+
+__device__ __forceinline__ uint4 ld_host_16(const uint4* src) {
+#if HOSTKV_HOST_LD_CG
+  return ld_cg_16(src);
+#else
+  return *src;
+#endif
+}
+
 // Returns true on timeout. spin_cycles == 0 selects the 5 s default at 1.5 GHz.
 __device__ __forceinline__ bool spin_eq_sys(const uint32_t* p, uint32_t target,
                                             uint64_t spin_cycles) {
@@ -183,6 +197,21 @@ __global__ void __launch_bounds__(kThreads, 2) hisparse_gather_nv12_split_kernel
     const int32_t* __restrict__ swap_d, const int32_t* __restrict__ swap_c, int T, int topk,
     uint32_t* local_sync, uint32_t* peer_sync, int local_idx, uint64_t spin_cycles) {
   __shared__ uint32_t s_err;
+  __shared__ uint32_t s_any;
+  if (threadIdx.x < 32) {
+    int local_any = 0;
+    for (int t = int(threadIdx.x); t < T; t += 32) {
+      if (swap_c[t] > 0) {
+        local_any = 1;
+        break;
+      }
+    }
+    const unsigned mask = __ballot_sync(0xffffffffu, local_any != 0);
+    if (threadIdx.x == 0) s_any = (mask != 0u) ? 1u : 0u;
+  }
+  __syncthreads();
+  if (s_any == 0u) return;
+
   const uint32_t gen = ld_acq_gpu(&local_sync[kSyncSeq]) + 1u;
   if (entry_barrier(local_sync, peer_sync, &s_err, gen, spin_cycles)) return;
 
@@ -203,7 +232,7 @@ __global__ void __launch_bounds__(kThreads, 2) hisparse_gather_nv12_split_kernel
           int64_t(d_slot) < slab_num_slots && lane < kUint4PerRow) {
         const uint4* src =
             reinterpret_cast<const uint4*>(host_base + int64_t(h_slot) * kRecordBytes) + lane;
-        const uint4 v = ld_cg_16(src);
+        const uint4 v = ld_host_16(src);
         reinterpret_cast<uint4*>(local_base + int64_t(d_slot) * kRecordBytes)[lane] = v;
         st_cg_16(reinterpret_cast<uint4*>(peer_base + int64_t(d_slot) * kRecordBytes) + lane,
                  v);
@@ -242,9 +271,53 @@ __global__ void __launch_bounds__(kThreads, 2) prefill_gather_nv12_split_kernel(
         lane < kUint4PerRow) {
       const uint4* src =
           reinterpret_cast<const uint4*>(host_base + int64_t(h_slot) * kRecordBytes) + lane;
-      const uint4 v = ld_cg_16(src);
+      const uint4 v = ld_host_16(src);
       reinterpret_cast<uint4*>(local_base + int64_t(idx) * kRecordBytes)[lane] = v;
       st_cg_16(reinterpret_cast<uint4*>(peer_base + int64_t(idx) * kRecordBytes) + lane, v);
+    }
+  }
+
+  __syncthreads();
+  exit_barrier(local_sync, peer_sync, gen, spin_cycles);
+}
+
+// Device-driven zero-sync prefill gather: reads the shared dedup counters
+// directly on the GPU and early-exits without touching the NV12 barrier when
+// the dedup produced zero rows or overflowed.
+__global__ void __launch_bounds__(kThreads, 2) prefill_gather_nv12_split_dev_kernel(
+    const void* __restrict__ host_cache, int64_t host_num_rows,
+    void* __restrict__ local_staging, void* __restrict__ peer_staging,
+    int64_t staging_cap_rows, const int32_t* __restrict__ unique_rows,
+    const int32_t* __restrict__ num_unique_ptr,
+    const int32_t* __restrict__ overflow_ptr, uint32_t* local_sync,
+    uint32_t* peer_sync, int local_idx, uint64_t spin_cycles) {
+  __shared__ uint32_t s_err;
+  const int32_t raw_nu = *num_unique_ptr;
+  const int32_t ov = *overflow_ptr;
+  if (ov != 0 || raw_nu <= 0) return;
+
+  const uint32_t gen = ld_acq_gpu(&local_sync[kSyncSeq]) + 1u;
+  if (entry_barrier(local_sync, peer_sync, &s_err, gen, spin_cycles)) return;
+
+  const int64_t num_unique =
+      (int64_t(raw_nu) < staging_cap_rows) ? int64_t(raw_nu) : staging_cap_rows;
+  const int wid = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  uint8_t* const local_base = static_cast<uint8_t*>(local_staging);
+  uint8_t* const peer_base = static_cast<uint8_t*>(peer_staging);
+  const uint8_t* const host_base = static_cast<const uint8_t*>(host_cache);
+
+  const int stride = 2 * int(gridDim.x) * kWarps;
+  for (int64_t idx = int64_t(local_idx + 2 * (int(blockIdx.x) * kWarps + wid));
+       idx < num_unique; idx += stride) {
+    const int32_t h_slot = unique_rows[int(idx)];
+    if (h_slot >= 0 && int64_t(h_slot) < host_num_rows && idx < staging_cap_rows &&
+        lane < kUint4PerRow) {
+      const uint4* src =
+          reinterpret_cast<const uint4*>(host_base + int64_t(h_slot) * kRecordBytes) + lane;
+      const uint4 v = ld_host_16(src);
+      reinterpret_cast<uint4*>(local_base + idx * kRecordBytes)[lane] = v;
+      st_cg_16(reinterpret_cast<uint4*>(peer_base + idx * kRecordBytes) + lane, v);
     }
   }
 
@@ -517,6 +590,45 @@ int sm80_prefill_gather_nv12_split(const void* host_cache, int64_t host_num_rows
   prefill_gather_nv12_split_kernel<<<grid, kThreads, 0, as_stream(stream_ptr)>>>(
       host_cache, host_num_rows, local_staging, peer_staging, staging_cap_rows, unique_rows,
       num_unique, local_sync, peer_sync, local_idx, spin_cycles);
+  return cuda_result(cudaGetLastError());
+}
+
+int sm80_prefill_gather_nv12_split_dev(
+    const void* host_cache, int64_t host_num_rows,
+    void* local_staging, void* peer_staging,
+    int64_t staging_cap_rows, const int32_t* unique_rows,
+    const int32_t* num_unique_ptr, const int32_t* overflow_ptr,
+    int max_unique_bound, uint32_t* local_sync, uint32_t* peer_sync,
+    int local_idx, uint64_t spin_cycles, void* stream_ptr) {
+  using namespace opt_hostkv;
+  if (host_cache == nullptr || local_staging == nullptr ||
+      peer_staging == nullptr || unique_rows == nullptr ||
+      num_unique_ptr == nullptr || overflow_ptr == nullptr ||
+      local_sync == nullptr || peer_sync == nullptr) {
+    return -1;
+  }
+  if (!is_16b_aligned(host_cache) || !is_16b_aligned(local_staging) ||
+      !is_16b_aligned(peer_staging)) {
+    return -1;
+  }
+  if (!is_4b_aligned(unique_rows) || !is_4b_aligned(num_unique_ptr) ||
+      !is_4b_aligned(overflow_ptr) || !is_4b_aligned(local_sync) ||
+      !is_4b_aligned(peer_sync)) {
+    return -1;
+  }
+  if (host_num_rows <= 0 || staging_cap_rows <= 0) return -1;
+  if (max_unique_bound < 0) return -1;
+  if (local_idx != 0 && local_idx != 1) return -1;
+  if (max_unique_bound == 0) return 0;
+
+  int64_t blocks_needed = (int64_t(max_unique_bound) + kWarps - 1) / kWarps;
+  if (blocks_needed < 1) blocks_needed = 1;
+  if (blocks_needed > kMaxGrid) blocks_needed = kMaxGrid;
+  const int grid = static_cast<int>(blocks_needed);
+  prefill_gather_nv12_split_dev_kernel<<<grid, kThreads, 0, as_stream(stream_ptr)>>>(
+      host_cache, host_num_rows, local_staging, peer_staging, staging_cap_rows,
+      unique_rows, num_unique_ptr, overflow_ptr, local_sync, peer_sync,
+      local_idx, spin_cycles);
   return cuda_result(cudaGetLastError());
 }
 
