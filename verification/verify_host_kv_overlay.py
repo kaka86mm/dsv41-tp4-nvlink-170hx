@@ -1275,8 +1275,10 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
             assert mod._gpu_barrier_enabled() is True
             assert mod._hostkv_profile_enabled() is False
             assert mod._numa_mirror_enabled() is True
-            assert mod._nvlink_decode_enabled() is True
+            assert mod._nvlink_decode_enabled() is False
             assert mod._zero_sync_prefill_enabled() is True
+        with env_override({"VLLM_DSV41_HOST_KV_NVLINK_DECODE": "1"}):
+            assert mod._nvlink_decode_enabled() is True
         with env_override({"VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "0"}):
             assert mod._zero_sync_prefill_enabled() is False
             assert mod._fast_unique_enabled() is True

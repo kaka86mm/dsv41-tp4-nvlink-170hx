@@ -38,7 +38,7 @@
 - **HostKV 岛内 NV12 发布屏障 + P0/P1 加固 + `-200 MiB/GPU` 峰值显存修复（[`kernels/hostkv_sm80_kernels.cu`](kernels/hostkv_sm80_kernels.cu), [`overlays/host_kv_offload.py`](overlays/host_kv_offload.py), [`overlays/model.py`](overlays/model.py)）**：
   - 新增第 10 个 HostKV 核 `nv12_island_barrier_kernel`（`14` regs, `0 B spill`, **`17.56 µs/次`**, `VLLM_DSV41_HOST_KV_NV12_PUBLISH_BARRIER=1`），`256K`（`333K` tok）冷预填提速 **`+2.3% ~ +3.5%`**（`12,135.9` 热态 / **`12,277.8 tok/s`** 冷态）。
   - 加固零同步 `gather_dev` 越界与溢出对称 `-1` 映射、`exit_barrier` 释放序、`entry_barrier` 粘性错误快速中止、非捕获定期 `RuntimeError` fail-closed（`33/33` 4 卡 + `59/59` CPU 全过）；在 `overlays/model.py` 中将 `mhc_post_tilelang` 已死张量提前至 `layer.engram(...)` 前释放（峰值净省 **`~200 MiB/GPU`**），满 32 路 120K 同步接入零 OOM 且完整保住 `3.46M–7.64M` 活跃 KV。
-- **如实留档关闭的负向实验**：`VLLM_HIER_V9_FLAT_INT6=0`（`M <= 6` 受双屏障延迟主导，4 卡 A/B 为 `0.930×`）与 `VLLM_DSV41_COST_MS_FUSED=tp4`（保留上游 `tp4_fused`；`tp4_nv12` 使 `prose C=32` 过度投机回退 `-4.5%`，而显式设 `0` 会覆盖 `OPT_PROFILE=auto` 回退 `-11.6%`）。
+- **如实留档关闭项**：`VLLM_HIER_V9_FLAT_INT6=0`（`M <= 6` 受双屏障延迟主导，4 卡 A/B 为 `0.930×`）、`VLLM_DSV41_COST_MS_FUSED=tp4`（保留上游 `tp4_fused`；`tp4_nv12` 使 `prose C=32` 过度投机回退 `-4.5%`，而显式设 `0` 会覆盖 `OPT_PROFILE=auto` 回退 `-11.6%`），以及 **`VLLM_DSV41_HOST_KV_NVLINK_DECODE=0`**（`v0.6.1` 热修：实机复现上游 `hisparse_resolve_residency` 多 warp LRU 原子跨卡非确定性——`T=192` 下 `diffs_swap_c=19/20, diffs_swap_h=19/20`；解码保持本卡 `hisparse_gather_compact` 直读 NUMA 本地双镜像，零跨卡 `gpu_slab` 错写与死锁且 0-miss 仅 `~9 µs`，预填完整保留 `local_idx==0` 单主控确定性 Dual-NV12 路径）。
 
 ### 完整继承 `v0.5.0` + `v0.4.0` + `v0.3.0` 全零溢出底座
 

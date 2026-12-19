@@ -2,6 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
+## [v0.6.1] — 2026-12-19
+
+### Fixed (Critical Production Hotfix — HostKV Cross-Rank Decode Non-Determinism)
+- **Root Cause**: `v0.6.0`'s new `_check_nv12_sync_errors()` fail-closed guard caught a real cross-rank deadlock (`HostKV NV12 sync error flag sticky`) under a live `~410K` mixed prefill + decode workload with heavy Hot-Buffer LRU churn. Direct 2-GPU reproduction on two identical 128-SM CMP 170HX GPUs proved upstream `torch.ops._C_cache_ops.hisparse_resolve_residency` is **non-deterministic across GPUs** due to multi-warp parallel LRU atomics (`T=1`: `diffs_dgi=28/40, diffs_swap_c=2/40`; `T=6`: `diffs_swap_c=10/40, diffs_swap_h=23/40`; `T=192`: `diffs_swap_c=19/20, diffs_swap_h=19/20, diffs_swap_d=19/20`). Any cross-rank NV12 decode gather assuming identical `(swap_h, swap_d, swap_c)` on island partners can both cross-write wrong KV rows into peer `gpu_slab` slots and deadlock when one partner early-exits (`swap_c == 0`) while the other enters `_nv12_sync_dec`.
+- **Source-Level Fix ([`overlays/host_kv_offload.py`](overlays/host_kv_offload.py), [`verification/patch_host_kv_offload.py`](verification/patch_host_kv_offload.py), [`ops/env.example`](ops/env.example), [`ops/start-tp4.sh`](ops/start-tp4.sh))**:
+  - Defaulted **`VLLM_DSV41_HOST_KV_NVLINK_DECODE=0`** in code, `.env`, and `start-tp4.sh`, and skipped exporting/opening unused peer `gpu_slab` CUDA IPC handles when disabled (`HostKV NV12 IPC initialized: decode=False prefill=True (slabs=0, unique_ipc=2, fast_unique=True, numa_mirror=True)`).
+  - Decode now executes local `hisparse_gather_compact` directly against each island's **NUMA-local `5.28 GiB` HostKV mirror** (`mbind=True`, zero cross-QPI traffic, `8.6–9.0 µs` on 0 misses / `13.2 µs` at 32 misses/tok, zero NV12 barriers, zero cross-rank `gpu_slab` corruption or deadlock).
+  - Prefill keeps the **100%-deterministic single-owner** Dual-NV12 path (`sm80_prefill_dedup_nv12_split` where `local_idx == 0` owns dedup and broadcasts bit-identical `(unique_out, cnt, ov)` + zero-sync `gather_dev` + `17.6 µs` `nv12_island_barrier`).
+- **Verification**: `verify_host_kv_overlay.py --cpu-selftest` **`59/59` PASS**; live **`8/8` quality gates PASS** (`147K` warm reuse `0.66 s`); live **`807K` concurrent mixed prefill + decode (`357K + 237K + 213K`)** + **`540K` mixed passkey regression (`300K + 240K`, `2/2` exact passkeys)** with **`0` errors, `0` sticky NV12 flags, `0` OOM, `0` Xids, `0` NVLink delta**.
+
 ## [v0.6.0] — 2026-12-19
 
 ### Added

@@ -253,7 +253,14 @@ def _numa_mirror_enabled() -> bool:
 
 
 def _nvlink_decode_enabled() -> bool:
-    return os.environ.get("VLLM_DSV41_HOST_KV_NVLINK_DECODE", "1").strip() == "1"
+    # Default OFF: upstream `hisparse_resolve_residency` uses parallel warp
+    # atomics for Hot-Buffer LRU residency and is non-deterministic across
+    # GPUs (verified GPU0 vs GPU1: diffs_swap_h=45/50, diffs_swap_c=12/50,
+    # diffs_dgi=34/50). Cross-rank NV12 decode writes would write wrong KV
+    # rows into peer gpu_slab slots and deadlock on asymmetric s_any==0 exits.
+    # With NUMA-local 2x mirrors active, local `hisparse_gather_compact` reads
+    # local NUMA RAM directly (~9 us on 0 misses, zero NV12 barriers).
+    return os.environ.get("VLLM_DSV41_HOST_KV_NVLINK_DECODE", "0").strip() == "1"
 
 
 def _fast_unique_enabled() -> bool:
@@ -959,10 +966,12 @@ INIT_BODY = r'''        self._barrier_16b = torch.zeros((16,), dtype=torch.uint8
                     else None
                 ),
             }
-            for _lid in _layer_ids:
-                _local["slabs"][_lid] = _get_handle(
-                    _layers[_lid].gpu_slab.data_ptr(), f"slab_L{_lid}"
-                )
+            _want_decode = _nvlink_decode_enabled()
+            if _want_decode:
+                for _lid in _layer_ids:
+                    _local["slabs"][_lid] = _get_handle(
+                        _layers[_lid].gpu_slab.data_ptr(), f"slab_L{_lid}"
+                    )
             _gathered: list[Any] = [None] * 4
             try:
                 dist.all_gather_object(
@@ -1023,21 +1032,24 @@ INIT_BODY = r'''        self._barrier_16b = torch.zeros((16,), dtype=torch.uint8
                     )
                     return None
 
-            _dec_slabs_ok = True
+            _dec_slabs_ok = _want_decode
             if isinstance(_peer, dict):
-                for _lid in _layer_ids:
-                    _h = (_peer.get("slabs") or {}).get(_lid)
-                    _ptr = _open_handle(_h, f"slab_L{_lid}")
-                    if _ptr is not None:
-                        self._nv12_peer_slabs[_lid] = _ptr
+                if _want_decode:
+                    for _lid in _layer_ids:
+                        _h = (_peer.get("slabs") or {}).get(_lid)
+                        _ptr = _open_handle(_h, f"slab_L{_lid}")
+                        if _ptr is not None:
+                            self._nv12_peer_slabs[_lid] = _ptr
+                        else:
+                            _dec_slabs_ok = False
+                    _ptr = _open_handle(_peer.get("sync_dec"), "sync_dec")
+                    if _ptr is not None and _ptr != 0:
+                        self._nv12_peer_sync_dec = _ptr
                     else:
+                        self._nv12_peer_sync_dec = 0
                         _dec_slabs_ok = False
-                _ptr = _open_handle(_peer.get("sync_dec"), "sync_dec")
-                if _ptr is not None and _ptr != 0:
-                    self._nv12_peer_sync_dec = _ptr
                 else:
                     self._nv12_peer_sync_dec = 0
-                    _dec_slabs_ok = False
                 _ptr = _open_handle(_peer.get("sync_pre"), "sync_pre")
                 if _ptr is not None and _ptr != 0:
                     self._nv12_peer_sync_pre = _ptr

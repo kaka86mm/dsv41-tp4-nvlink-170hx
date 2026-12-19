@@ -110,6 +110,7 @@ DeepSeek-V4.1-Flash has **40 total layers** (`21` YOCO encoder layers `0..20` pr
 11. **Peak-VRAM burst under LMCache short-circuit (`overlays/model.py`)**: Bypassing synchronous LMCache lookup lets ~29 locally-cached 120K requests enter a single `M=4096` final-prefill step (`capture_aux=True`) simultaneously. Freeing dead `hidden_states, residual, post_mix, res_mix` right before `layer.engram(...)` reclaims **`~200 MiB/GPU`** before `engram.wkv`'s `200 MiB` AllGather allocation, preventing OOM without shrinking `VLLM_KV_CACHE_MEMORY`.
 12. **LMCache `end_session` hygiene**: When short-circuiting `start_load_kv` / `lookup` for locally-covered requests, also bypass `end_session` so LMCache never emits `Session ... not found, skipping touch` warnings.
 13. **`ksplit_nobarrier_split` valid config subset**: Only lock-free `cfg ∈ {32, 38, 42, 48, 62, 82}` are valid for `ksplit_nobarrier_split`; never sweep spin-table IDs into the split path.
+14. **`hisparse_resolve_residency` cross-GPU non-determinism (`v0.6.1` hotfix)**: Upstream `torch.ops._C_cache_ops.hisparse_resolve_residency` uses multi-warp parallel LRU atomics and diverges across identical GPUs (`T=1`: `ddgi=28/40, dsc=2/40`; `T=192`: `dsc=19/20, dsh=19/20, dsd=19/20`). Always keep **`VLLM_DSV41_HOST_KV_NVLINK_DECODE=0`** so decode reads local NUMA-mirrored HostKV via `hisparse_gather_compact` (`~9 µs` on 0 misses, zero cross-rank `gpu_slab` writes), while prefill retains single-owner (`local_idx == 0`) deterministic `sm80_prefill_dedup_nv12_split` + `gather_dev` + `nv12_island_barrier`.
 
 ---
 

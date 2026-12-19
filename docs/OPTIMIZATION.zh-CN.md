@@ -108,6 +108,7 @@ DeepSeek-V4.1-Flash 共 **40 层**（`0..20` 共 **21 层 YOCO 编码层**产出
 11. **LMCache 短路触发的 `M=4096` 同步接入峰值显存（`overlays/model.py`）**：跳过同步 lookup 后约 29 路本地命中 120K 请求会同批汇入 `M=4096` + `capture_aux=True` 尾块。在 `layer.engram(...)` 前立即 `del hidden_states, residual, post_mix, res_mix` 可抢先释放 **`~200 MiB/GPU`**，零成本消除 `engram.wkv` AllGather OOM 且不缩水 KV。
 12. **LMCache `end_session` 闭环**：本地覆盖短路掉 `lookup` 时必须同步跳过 `end_session`，防止服务端持续刷出 `Session ... not found, skipping touch` 告警。
 13. **`ksplit_nobarrier_split` 合法配置集合**：仅有无锁子集 `cfg ∈ {32, 38, 42, 48, 62, 82}` 适用于 `ksplit_nobarrier_split`，扫描器严禁混入带自旋表 ID。
+14. **`hisparse_resolve_residency` 跨卡非确定性（`v0.6.1` 热修）**：上游 `torch.ops._C_cache_ops.hisparse_resolve_residency` 使用多 warp 并行 LRU 原子操作，即便在两张同为 128-SM 的 GPU 上输入位级一致也会分叉（`T=1`: `ddgi=28/40, dsc=2/40`；`T=192`: `dsc=19/20, dsh=19/20, dsd=19/20`）。务必保持 **`VLLM_DSV41_HOST_KV_NVLINK_DECODE=0`**，解码走本卡 `hisparse_gather_compact` 直读 NUMA 本地镜像（0-miss `~9 µs`、零跨卡 `gpu_slab` 错写与死锁），预填保留 `local_idx == 0` 单主控确定性 `sm80_prefill_dedup_nv12_split` + `gather_dev` + `nv12_island_barrier`。
 
 ---
 
