@@ -473,6 +473,14 @@ class DSV41HostKVOffloadManager:
             self.dma_stream.wait_event(ev)
             torch.ops._C_cache_ops.swap_blocks(src_view, dst_view, blk_bytes, mapping)
 
+    def prepare_step(self, idx_mapping, num_reqs: int, req_ids=None) -> None:
+        if torch.cuda.is_current_stream_capturing():
+            return
+        n = min(max(num_reqs, 0), self.max_num_reqs)
+        if n == 0:
+            self.request_state_indices.fill_(-1)
+            return
+
     def resolve_and_fetch_decode(
         self,
         layer_id: int,
@@ -498,6 +506,13 @@ class DSV41HostKVOffloadManager:
     parts.append(
         '''
 
+        g_idx = local_topk
+        g_lens = req_ids
+        if False:
+            if False:
+                return self.resolve_and_fetch_prefill(
+                    layer_id, g_idx, g_lens, distributed=True
+                )
         return st.gpu_slab, hot_indices, valid_counts
 
     def resolve_and_fetch_prefill(
@@ -536,12 +551,16 @@ class FakeLogger:
         self.name = name
         self.warnings: list[str] = []
         self.infos: list[str] = []
+        self.errors: list[str] = []
 
     def warning(self, msg, *args) -> None:
         self.warnings.append(msg % args if args else str(msg))
 
     def info(self, msg, *args) -> None:
         self.infos.append(msg % args if args else str(msg))
+
+    def error(self, msg, *args) -> None:
+        self.errors.append(msg % args if args else str(msg))
 
     def debug(self, msg, *args) -> None:
         pass
@@ -876,6 +895,7 @@ def _make_dummy_manager(mod, *, tp_rank=0, tp_size=4, st=None, max_num_reqs=64):
     mgr._nv12_peer_prefill_staging = 0
     mgr._nv12_ipc_opened_ptrs = []
     mgr._nv12_spin_cycles = 5 * 1500000000
+    mgr._nv12_err_check_counter = 0
     mgr._dedup_row_to_slot = None
     mgr._dedup_unique_buf = None
     mgr._dedup_counters = None
@@ -1026,6 +1046,10 @@ def _patcher_checks(runner: Runner, patcher, orig_text: str) -> None:
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
                 ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
                 ctypes.c_uint64, ctypes.c_void_p,
+            ],
+            "sm80_nv12_island_barrier": [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64,
+                ctypes.c_void_p,
             ],
         }
         got = patcher.HOSTKV_SM80_ARG_TYPES
@@ -1297,16 +1321,23 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
                 self.argtypes = None
                 self.restype = None
 
-        def make_fake_lib(with_dev: bool):
+        def make_fake_lib(with_dev: bool, with_island: bool):
             lib = types.SimpleNamespace()
             for sym in core:
                 setattr(lib, sym, FakeFn())
             if with_dev:
                 setattr(lib, "sm80_prefill_gather_nv12_split_dev", FakeFn())
+            if with_island:
+                setattr(lib, "sm80_nv12_island_barrier", FakeFn())
             return lib
 
-        for with_dev in (False, True):
-            fake = make_fake_lib(with_dev)
+        for with_dev, with_island in (
+            (False, False),
+            (True, False),
+            (True, True),
+            (False, True),
+        ):
+            fake = make_fake_lib(with_dev, with_island)
             with env_override({"HOSTKV_SM80_LIB": "/fake/libhostkv_sm80.so"}):
                 with set_attrs(
                     mod,
@@ -1322,6 +1353,7 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
                             got = mod._load_hostkv_sm80_lib()
             assert got is fake, f"loader failed with_dev={with_dev}"
             assert hasattr(got, "sm80_prefill_gather_nv12_split_dev") is with_dev
+            assert hasattr(got, "sm80_nv12_island_barrier") is with_island
             for sym in core:
                 assert list(getattr(got, sym).argtypes) == list(
                     mod.HOSTKV_SM80_ARG_TYPES[sym]
@@ -1333,6 +1365,12 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
                     mod.HOSTKV_SM80_ARG_TYPES[
                         "sm80_prefill_gather_nv12_split_dev"
                     ]
+                )
+            if with_island:
+                assert list(
+                    got.sm80_nv12_island_barrier.argtypes
+                ) == list(
+                    mod.HOSTKV_SM80_ARG_TYPES["sm80_nv12_island_barrier"]
                 )
 
     runner.check(
@@ -1578,7 +1616,9 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
             return pool, events
 
         # Active: 4 ranks -> 2 islands, NUMA-local 2x mirrors
+        logger = mod.logger
         pools = []
+        info_start_active = len(logger.infos)
         try:
             with fake_pool_dist([0, 0, 1, 1], mem_ok=True) as calls:
                 for r in range(4):
@@ -1601,6 +1641,16 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
             assert pools[0].shm_path == pools[1].shm_path
             assert pools[2].shm_path == pools[3].shm_path
             assert pools[0].shm_path != pools[2].shm_path
+            active_infos = logger.infos[info_start_active:]
+            assert any(
+                "Allocated 2x NUMA-mirrored DSV41 Host KV pools" in msg
+                and "GiB/island" in msg
+                for msg in active_infos
+            ), f"missing 2x NUMA log: {active_infos}"
+            assert not any(
+                "Allocated 1x shared DSV41 Host KV pool" in msg
+                for msg in active_infos
+            ), f"misleading 1x shared log active: {active_infos}"
             # Non-owner close must NOT unlink; island owner close unlinks.
             pools[1].close()
             assert os.path.exists(pools[0].shm_path)
@@ -1625,9 +1675,19 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
             ("low_mem", dict(env_numa="1", mem_ok=False, expected_nodes_reported=[0, 0, 1, 1]), [0, 0, 1, 1]),
         ):
             pool = None
+            info_start = len(logger.infos)
             try:
                 with fake_pool_dist(dist_nodes, mem_ok=kwargs["mem_ok"]):
                     pool, ev = make_pool(0, 4, **kwargs)
+                inactive_infos = logger.infos[info_start:]
+                assert any(
+                    "Allocated 1x shared DSV41 Host KV pool" in msg
+                    for msg in inactive_infos
+                ), f"{label}: missing 1x shared log: {inactive_infos}"
+                assert not any(
+                    "Allocated 2x NUMA-mirrored DSV41 Host KV pools" in msg
+                    for msg in inactive_infos
+                ), f"{label}: unexpected 2x log: {inactive_infos}"
                 assert pool.numa_mirror_active is False, label
                 assert pool.island_id == 0, label
                 assert pool.numa_node == -1, label
@@ -2532,6 +2592,7 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
             def __init__(self):
                 self.dedup_rc = 0
                 self.legacy_rc = 0
+                self.inject_overflow = False
                 self.dedup_calls = []
                 self.gather_calls = []
 
@@ -2562,7 +2623,7 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
                 vals = [int(raw[i]) for i in range(int(n))]
                 valid = [v for v in vals if 0 <= v < int(host_rows)]
                 uniq = sorted(set(valid), reverse=True)
-                if len(uniq) > int(max_rows):
+                if self.inject_overflow or len(uniq) > int(max_rows):
                     ctypes.c_int32.from_address(int(cnt_ptr)).value = 0
                     ctypes.c_int32.from_address(int(ov_ptr)).value = 1
                     rm = (ctypes.c_int32 * int(n)).from_address(int(remap_ptr))
@@ -2858,7 +2919,6 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
             lib_obj,
             *,
             zero_sync: str,
-            expect_dev: bool,
             tp_rank: int = 0,
             profile: str = "0",
         ):
@@ -2899,7 +2959,7 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
 
         lib4 = FakeDevPrefillLib()
         mgr4, counters4, hc4, gidx4, clens4, out4, rem4 = run_legacy_case(
-            lib4, zero_sync="0", expect_dev=False
+            lib4, zero_sync="0"
         )
         assert len(lib4.dedup_calls) == 1
         assert len(lib4.gather_dev_calls) == 0
@@ -2923,7 +2983,7 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
         lib5 = FakeCorePrefillLib()
         assert not hasattr(lib5, "sm80_prefill_gather_nv12_split_dev")
         mgr5, counters5, hc5, gidx5, clens5, out5, rem5 = run_legacy_case(
-            lib5, zero_sync="1", expect_dev=False
+            lib5, zero_sync="1"
         )
         assert len(lib5.dedup_calls) == 1
         assert len(lib5.gather_calls) == 1
@@ -2941,7 +3001,7 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
         lib6 = FakeDevPrefillLib(dev_rc=7)
         lib6.legacy_rc = 7
         mgr6, counters6, hc6, gidx6, clens6, out6, rem6 = run_legacy_case(
-            lib6, zero_sync="1", expect_dev=True
+            lib6, zero_sync="1"
         )
         assert len(lib6.dedup_calls) == 1 and len(lib6.gather_dev_calls) == 1
         assert len(lib6.gather_calls) == 1
@@ -2961,7 +3021,7 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
         # 7) PROFILE=1 disables dev gather on every rank (rank 1 stays symmetric).
         lib7 = FakeDevPrefillLib()
         mgr7, counters7, hc7, gidx7, clens7, out7, rem7 = run_legacy_case(
-            lib7, zero_sync="1", expect_dev=False, tp_rank=1, profile="1"
+            lib7, zero_sync="1", tp_rank=1, profile="1"
         )
         assert len(lib7.dedup_calls) == 1
         assert len(lib7.gather_dev_calls) == 0
@@ -2974,6 +3034,226 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
         assert torch.equal(
             out7.reshape(-1, NVFP4_RECORD_BYTES)[:nu7], hc7[uniq7.to(torch.long)]
         )
+
+        # 8) OOB v >= host_rows: real nv12 split dedup skips OOB (no overflow),
+        #    remaps OOB -> -1, and dev gather proceeds bit-exact.
+        host_oob = torch.randint(
+            0, 256, (40000, NVFP4_RECORD_BYTES), dtype=torch.uint8,
+            generator=torch.Generator().manual_seed(9911),
+        )
+        flat_oob = torch.tensor(
+            [0, 1, 2, 3, 40000, 40005, -1, 2, 7, 8, 9, 10, 40000, 11, 12, 13],
+            dtype=torch.int32,
+        )
+        gidx_oob = torch.Tensor._make_subclass(
+            CudaLikeTensor, flat_oob.view(2, 8).clone()
+        )
+        clens_oob = torch.full((2,), 8, dtype=torch.int32)
+        lib_oob = FakeDevPrefillLib()
+        counters_oob = CountersProxy(forbid=True)
+        mgr_oob = make_mgr(
+            lib_oob, host_oob, staging_rows=4096, blk_sz=64, counters=counters_oob
+        )
+        _OP_STATE["gather_calls"].clear()
+        _DIST_STATE["forbid"] = True
+        _DIST_STATE["calls"] = 0
+        try:
+            with env_override(
+                {
+                    "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                    "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                    "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                    "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                    "VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "0",
+                }
+            ):
+                with set_attrs(mod.torch.cuda, current_stream=lambda device=None: fake_stream):
+                    out_oob, rem_oob, _lens_oob = mgr_oob.resolve_and_fetch_prefill(
+                        0, gidx_oob, clens_oob, distributed=True
+                    )
+        finally:
+            _DIST_STATE["forbid"] = False
+        assert len(lib_oob.dedup_calls) == 1
+        assert len(lib_oob.gather_dev_calls) == 1
+        assert len(lib_oob.gather_calls) == 0
+        assert len(_OP_STATE["gather_calls"]) == 0
+        assert int(counters_oob.real[1].item()) == 0
+        rem_oob_cpu = rem_oob.cpu().reshape(-1)
+        oob_mask = (flat_oob >= 40000) | (flat_oob < 0)
+        assert torch.equal(
+            rem_oob_cpu[oob_mask], torch.full_like(rem_oob_cpu[oob_mask], -1)
+        )
+        valid_oob = (flat_oob >= 0) & (flat_oob < 40000)
+        nu_oob = int(counters_oob.real[0].item())
+        uniq_oob = mgr_oob._dedup_unique_buf[:nu_oob].clone()
+        assert torch.equal(
+            uniq_oob[rem_oob_cpu[valid_oob].to(torch.long)], flat_oob[valid_oob]
+        )
+
+        # 9) Explicit ov=1 injection with N <= _dedup_cap: remapped all -1
+        #    (fail-closed) and staging untouched.
+        flat_ov_inj = torch.tensor(
+            [10, 20, 30, 40, 50, -1, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150],
+            dtype=torch.int32,
+        )
+        gidx_ov_inj = torch.Tensor._make_subclass(
+            CudaLikeTensor, flat_ov_inj.view(2, 8).clone()
+        )
+        clens_ov_inj = torch.full((2,), 8, dtype=torch.int32)
+        lib_ov_inj = FakeDevPrefillLib()
+        lib_ov_inj.inject_overflow = True
+        counters_ov_inj = CountersProxy()
+        mgr_ov_inj = make_mgr(
+            lib_ov_inj, host_oob, staging_rows=4096, blk_sz=64,
+            counters=counters_ov_inj,
+        )
+        mgr_ov_inj._prefill_staging.fill_(0x5A)
+        _OP_STATE["gather_calls"].clear()
+        _DIST_STATE["forbid"] = True
+        _DIST_STATE["calls"] = 0
+        try:
+            with env_override(
+                {
+                    "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                    "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                    "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                    "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                    "VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "0",
+                }
+            ):
+                with set_attrs(mod.torch.cuda, current_stream=lambda device=None: fake_stream):
+                    out_ov_inj, rem_ov_inj, _ = mgr_ov_inj.resolve_and_fetch_prefill(
+                        0, gidx_ov_inj, clens_ov_inj, distributed=True
+                    )
+        finally:
+            _DIST_STATE["forbid"] = False
+        assert len(lib_ov_inj.dedup_calls) == 1
+        assert len(lib_ov_inj.gather_dev_calls) == 1
+        assert len(_OP_STATE["gather_calls"]) == 0
+        assert int(counters_ov_inj.real[1].item()) == 1
+        assert bool(torch.all(rem_ov_inj.cpu() == -1).item())
+        assert bool(torch.all(mgr_ov_inj._prefill_staging == 0x5A).item())
+        assert int(out_ov_inj.shape[0]) == 4096 // 64
+
+        # 10) force_oneshot=True never touches persistent staging or nv12 paths.
+        flat_fo = torch.tensor(
+            [1, 2, 2, 3, -1, 4, 5, 39999, 6, 7, 8, 9, 10, 11, 12, 13],
+            dtype=torch.int32,
+        )
+        gidx_fo = torch.Tensor._make_subclass(
+            CudaLikeTensor, flat_fo.view(2, 8).clone()
+        )
+        clens_fo = torch.full((2,), 8, dtype=torch.int32)
+        lib_fo = FakeDevPrefillLib()
+        counters_fo = CountersProxy(forbid=True)
+        mgr_fo = make_mgr(
+            lib_fo, host_oob, staging_rows=4096, blk_sz=64, counters=counters_fo
+        )
+        orig_stage_fo = mgr_fo._prefill_staging
+        orig_ptr_fo = orig_stage_fo.data_ptr()
+        orig_stage_fo.fill_(0x5A)
+        _OP_STATE["gather_calls"].clear()
+        _DIST_STATE["forbid"] = True
+        _DIST_STATE["calls"] = 0
+        try:
+            with env_override(
+                {
+                    "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                    "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                    "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                    "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                    "VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "0",
+                }
+            ):
+                with set_attrs(mod.torch.cuda, current_stream=lambda device=None: fake_stream):
+                    out_fo, rem_fo, _ = mgr_fo.resolve_and_fetch_prefill(
+                        0, gidx_fo, clens_fo, distributed=True, force_oneshot=True
+                    )
+        finally:
+            _DIST_STATE["forbid"] = False
+        assert len(lib_fo.dedup_calls) == 0
+        assert len(lib_fo.gather_dev_calls) == 0
+        assert len(lib_fo.gather_calls) == 0
+        assert len(_OP_STATE["gather_calls"]) == 1
+        assert mgr_fo._prefill_staging is orig_stage_fo
+        assert mgr_fo._prefill_staging.data_ptr() == orig_ptr_fo
+        assert int(mgr_fo._prefill_staging_rows) == 4096
+        assert bool(torch.all(mgr_fo._prefill_staging == 0x5A).item())
+        assert out_fo.data_ptr() != orig_ptr_fo
+        assert tuple(out_fo.shape) == (1, 64, NVFP4_RECORD_BYTES)
+        valid_fo = (flat_fo >= 0) & (flat_fo < 40000)
+        uniq_fo = torch.unique(flat_fo[valid_fo])
+        rem_fo_cpu = rem_fo.cpu().reshape(-1)
+        assert torch.equal(
+            rem_fo_cpu[~valid_fo], torch.full_like(rem_fo_cpu[~valid_fo], -1)
+        )
+        assert torch.equal(
+            out_fo.reshape(-1, NVFP4_RECORD_BYTES)[:int(uniq_fo.numel())],
+            host_oob[uniq_fo],
+        )
+
+        # 11) N == 0 (all -1) early-return must not reassign tiny IPC staging.
+        flat_zero = torch.full((16,), -1, dtype=torch.int32)
+        gidx_zero = torch.Tensor._make_subclass(
+            CudaLikeTensor, flat_zero.view(2, 8).clone()
+        )
+        clens_zero = torch.zeros((2,), dtype=torch.int32)
+        lib_zero = FakeCorePrefillLib()
+        counters_zero = CountersProxy(forbid=True)
+        mgr_zero = make_mgr(
+            lib_zero, host_oob, staging_rows=64, blk_sz=64, counters=counters_zero
+        )
+        tiny_stage = torch.empty((16, NVFP4_RECORD_BYTES), dtype=torch.uint8)
+        tiny_ptr = tiny_stage.data_ptr()
+        mgr_zero._prefill_staging = tiny_stage
+        mgr_zero._prefill_staging_rows = 16
+        _OP_STATE["gather_calls"].clear()
+        _DIST_STATE["forbid"] = True
+        _DIST_STATE["calls"] = 0
+        try:
+            with env_override(
+                {
+                    "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                    "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                    "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                    "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                    "VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "0",
+                }
+            ):
+                with set_attrs(mod.torch.cuda, current_stream=lambda device=None: fake_stream):
+                    out_zero, rem_zero, _ = mgr_zero.resolve_and_fetch_prefill(
+                        0, gidx_zero, clens_zero, distributed=True
+                    )
+        finally:
+            _DIST_STATE["forbid"] = False
+        assert mgr_zero._prefill_staging is tiny_stage
+        assert mgr_zero._prefill_staging.data_ptr() == tiny_ptr
+        assert int(mgr_zero._prefill_staging_rows) == 16
+        assert len(lib_zero.dedup_calls) == 0
+        assert len(lib_zero.gather_calls) == 0
+        assert len(_OP_STATE["gather_calls"]) == 0
+        assert out_zero.data_ptr() != tiny_ptr
+        assert tuple(out_zero.shape) == (1, 64, NVFP4_RECORD_BYTES)
+        assert bool(torch.all(rem_zero.cpu() == -1).item())
+
+        mgr_zero._prefill_staging = None
+        mgr_zero._prefill_staging_rows = 0
+        with env_override(
+            {
+                "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                "VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "0",
+            }
+        ):
+            with set_attrs(mod.torch.cuda, current_stream=lambda device=None: fake_stream):
+                out_zero2, _r, _ = mgr_zero.resolve_and_fetch_prefill(
+                    0, gidx_zero, clens_zero, distributed=True
+                )
+        assert mgr_zero._prefill_staging is None
+        assert int(mgr_zero._prefill_staging_rows) == 0
+        assert tuple(out_zero2.shape) == (1, 64, NVFP4_RECORD_BYTES)
 
     runner.check(
         "prefill_zero_sync_dev: zero_sync_legacy_overflow_old_so_and_rc_fallback",
@@ -3368,15 +3648,30 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
                 self.closes.append(int(ptr))
                 return 0
 
-        def run_setup(*, tp_rank=0, fail_open=False, agree_fail=False, env_mode="nv12_split"):
+        def run_setup(
+            *,
+            tp_rank=0,
+            fail_open=False,
+            agree_fail=False,
+            env_mode="nv12_split",
+            layer_specs=None,
+            env_extra=None,
+        ):
             lib = FakeIpcLib(fail_open=fail_open)
             mgr = _make_dummy_manager(mod, tp_rank=tp_rank, tp_size=4, st=None, max_num_reqs=8)
-            spec = mod.SourceLayerSpec(0, 2, 128, 128)
-            st = types.SimpleNamespace(
-                spec=spec,
-                gpu_slab=torch.zeros((8, 64, NVFP4_RECORD_BYTES), dtype=torch.uint8),
-            )
-            mgr.layers = {0: st}
+            if layer_specs is None:
+                layer_specs = [(0, 2, 128, 128)]
+            mgr.layers = {}
+            for _lid, _cr, _bsz, _hot in layer_specs:
+                _spec = mod.SourceLayerSpec(_lid, _cr, _bsz, _hot)
+                _st = _make_layer_state(
+                    torch.zeros((1024, NVFP4_RECORD_BYTES), dtype=torch.uint8),
+                    blk_sz=_spec.states_per_block,
+                    cr=_cr,
+                )
+                _st.spec = _spec
+                mgr.layers[_lid] = _st
+            st = mgr.layers[layer_specs[0][0]]
             mgr.tp_cpu_group = object()
             mgr._hostkv_lib = lib
             mgr._prefill_staging = None
@@ -3427,12 +3722,13 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
                     else:
                         out[:] = [obj for _ in range(4)]
 
-            with env_override(
-                {
-                    "VLLM_DSV41_HOST_KV_PREFILL_MODE": env_mode,
-                    "VLLM_DSV41_HOST_KV_NVLINK_DECODE": "1",
-                }
-            ):
+            _env_map = {
+                "VLLM_DSV41_HOST_KV_PREFILL_MODE": env_mode,
+                "VLLM_DSV41_HOST_KV_NVLINK_DECODE": "1",
+            }
+            if env_extra:
+                _env_map.update(env_extra)
+            with env_override(_env_map):
                 with set_attrs(mod.dist, all_gather_object=all_gather_object):
                     mgr._setup_nv12_ipc()
             return mgr, lib, st
@@ -3496,6 +3792,169 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
         assert mgr_ha._nv12_prefill_ready is False
         assert len(mgr_ha._nv12_ipc_opened_ptrs) == 2  # slab + 1 shared sync handle
 
+
+        # 4-layer L2/L8/L14=64 + L20 cr=1 blk_sz=128 => LCM staging align 128
+        mgr_l20, lib_l20, _st_l20 = run_setup(
+            tp_rank=0,
+            layer_specs=[
+                (2, 2, 128, 128),
+                (8, 2, 128, 128),
+                (14, 2, 128, 128),
+                (20, 1, 128, 128),
+            ],
+        )
+        _max48 = (48 * 1024 * 1024) // NVFP4_RECORD_BYTES
+        _expected128 = ((_max48 + 127) // 128) * 128
+        assert mgr_l20._prefill_staging_rows == _expected128
+        assert mgr_l20._prefill_staging_rows % 128 == 0
+        assert mgr_l20._prefill_staging_rows % 64 == 0
+        assert int(mgr_l20.layers[20].spec.states_per_block) == 128
+        assert set(mgr_l20._nv12_peer_slabs) == {2, 8, 14, 20}
+
+        class _L20DevLib:
+            def __init__(self):
+                self.dedup_calls = []
+                self.gather_dev_calls = []
+
+            def sm80_prefill_dedup_nv12_split(self, *args):
+                self.dedup_calls.append(args)
+                (
+                    flat_ptr, n, _row_ptr, host_rows, uniq_ptr, remap_ptr,
+                    cnt_ptr, ov_ptr, max_rows, _local_stg, _peer_stg,
+                    _stg_bytes, _sync, _peer_sync, _parity, _spin, _stream,
+                ) = args
+                raw = (ctypes.c_int32 * int(n)).from_address(int(flat_ptr))
+                vals = [int(raw[i]) for i in range(int(n))]
+                uniq = sorted([v for v in vals if 0 <= v < int(host_rows)], reverse=True)
+                assert len(uniq) <= int(max_rows)
+                uc = (ctypes.c_int32 * max(1, len(uniq))).from_address(int(uniq_ptr))
+                for i, v in enumerate(uniq):
+                    uc[i] = int(v)
+                rmap = {v: i for i, v in enumerate(uniq)}
+                rm = (ctypes.c_int32 * int(n)).from_address(int(remap_ptr))
+                for i, v in enumerate(vals):
+                    rm[i] = int(rmap.get(v, -1)) if 0 <= v < int(host_rows) else -1
+                ctypes.c_int32.from_address(int(cnt_ptr)).value = len(uniq)
+                ctypes.c_int32.from_address(int(ov_ptr)).value = 0
+                return 0
+
+            def sm80_prefill_gather_nv12_split_dev(self, *args):
+                self.gather_dev_calls.append(args)
+                (
+                    host_ptr, host_rows, local_stg, _peer_stg, stg_rows,
+                    uniq_ptr, cnt_ptr, ov_ptr, _max_unique, _sync, _peer_sync,
+                    _parity, _spin, _stream,
+                ) = args
+                ov = ctypes.c_int32.from_address(int(ov_ptr)).value
+                raw_nu = ctypes.c_int32.from_address(int(cnt_ptr)).value
+                if ov != 0 or raw_nu <= 0:
+                    return 0
+                for i in range(min(int(raw_nu), int(stg_rows))):
+                    row = (ctypes.c_int32 * 1).from_address(int(uniq_ptr) + 4 * i)[0]
+                    if 0 <= int(row) < int(host_rows):
+                        ctypes.memmove(
+                            int(local_stg) + i * NVFP4_RECORD_BYTES,
+                            int(host_ptr) + int(row) * NVFP4_RECORD_BYTES,
+                            NVFP4_RECORD_BYTES,
+                        )
+                return 0
+
+        l20lib = _L20DevLib()
+        host_l20 = torch.randint(
+            0, 256, (40000, NVFP4_RECORD_BYTES), dtype=torch.uint8,
+            generator=torch.Generator().manual_seed(5521),
+        )
+        mgr_l20.layers[20].host_cache = host_l20
+        mgr_l20._hostkv_lib = l20lib
+        mgr_l20.host_pool = types.SimpleNamespace(numa_mirror_active=True)
+        mgr_l20._nv12_prefill_ready = True
+        flat_l20 = torch.tensor(
+            [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            dtype=torch.int32,
+        )
+        gidx_l20 = torch.Tensor._make_subclass(
+            CudaLikeTensor, flat_l20.view(2, 8).clone()
+        )
+        clens_l20 = torch.full((2,), 8, dtype=torch.int32)
+        _l20_stream = types.SimpleNamespace(cuda_stream=5150)
+        with env_override(
+            {
+                "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                "VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "0",
+            }
+        ):
+            with set_attrs(mod.torch.cuda, current_stream=lambda device=None: _l20_stream):
+                out_l20, rem_l20, _ = mgr_l20.resolve_and_fetch_prefill(
+                    20, gidx_l20, clens_l20, distributed=True
+                )
+        assert len(l20lib.dedup_calls) == 1
+        assert len(l20lib.gather_dev_calls) == 1
+        d_l20 = l20lib.dedup_calls[0]
+        g_l20 = l20lib.gather_dev_calls[0]
+        assert int(d_l20[8]) == _expected128
+        assert int(d_l20[11]) == _expected128 * NVFP4_RECORD_BYTES
+        assert int(g_l20[4]) == _expected128
+        assert tuple(out_l20.shape) == (_expected128 // 128, 128, NVFP4_RECORD_BYTES)
+        nu_l20 = int(ctypes.c_int32.from_address(int(d_l20[6])).value)
+        uniq_l20 = torch.tensor(
+            [
+                ctypes.c_int32.from_address(int(d_l20[4]) + 4 * i).value
+                for i in range(nu_l20)
+            ],
+            dtype=torch.int32,
+        )
+        assert torch.equal(
+            out_l20.reshape(-1, NVFP4_RECORD_BYTES)[:nu_l20],
+            host_l20[uniq_l20.to(torch.long)],
+        )
+        rem_l20_cpu = rem_l20.cpu().reshape(-1)
+        assert torch.equal(uniq_l20[rem_l20_cpu.to(torch.long)], flat_l20)
+
+        # STAGING_MB=64 gives full 64 MiB capacity (uncapped dedup cap).
+        mgr64, lib64, _st64 = run_setup(
+            tp_rank=0, env_extra={"VLLM_DSV41_HOST_KV_NV12_STAGING_MB": "64"}
+        )
+        _expected64 = ((((64 * 1024 * 1024) // NVFP4_RECORD_BYTES) + 63) // 64) * 64
+        assert mgr64._prefill_staging_rows == _expected64
+        assert mgr64._prefill_staging_rows > _max48
+
+        class _CapLib:
+            def __init__(self):
+                self.dedup_calls = []
+
+            def sm80_prefill_dedup_nv12_split(self, *args):
+                self.dedup_calls.append(args)
+                ctypes.c_int32.from_address(int(args[6])).value = 0
+                ctypes.c_int32.from_address(int(args[7])).value = 0
+                return 0
+
+        caplib = _CapLib()
+        mgr64.layers[0].host_cache = torch.zeros((40000, NVFP4_RECORD_BYTES), dtype=torch.uint8)
+        mgr64._hostkv_lib = caplib
+        mgr64.host_pool = types.SimpleNamespace(numa_mirror_active=True)
+        mgr64._nv12_prefill_ready = True
+        gidx64 = torch.Tensor._make_subclass(
+            CudaLikeTensor, torch.tensor([[1, 2, 3, 4]], dtype=torch.int32)
+        )
+        clens64 = torch.tensor([4], dtype=torch.int32)
+        with env_override(
+            {
+                "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                "VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "0",
+            }
+        ):
+            with set_attrs(mod.torch.cuda, current_stream=lambda device=None: _l20_stream):
+                mgr64.resolve_and_fetch_prefill(0, gidx64, clens64, distributed=True)
+        assert len(caplib.dedup_calls) == 1
+        assert int(caplib.dedup_calls[0][8]) == _expected64
+        assert int(caplib.dedup_calls[0][11]) == _expected64 * NVFP4_RECORD_BYTES
+
     runner.check("init_ipc: setup_handles_partner_agreement_spike_cap_and_close", nv12_ipc_setup_and_close)
 
     # ---- Barrier dispatch in publish_compressed_records ---------------------
@@ -3505,16 +3964,29 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
         comm: BarrierComm,
         is_prefill: bool = True,
         host_pool=None,
+        lib=None,
+        env_publish: str | None = None,
+        nv12_ready: bool = False,
+        peer_sync_pre: int = 0,
+        spin_cycles: int | None = None,
     ):
         st = _make_layer_state(torch.zeros((1024, NVFP4_RECORD_BYTES), dtype=torch.uint8))
         mgr = _make_dummy_manager(mod, tp_rank=0, tp_size=4, st=st, max_num_reqs=8)
         if host_pool is not None:
             mgr.host_pool = host_pool
+        if lib is not None:
+            mgr._hostkv_lib = lib
+            mgr._nv12_prefill_ready = nv12_ready
+            mgr._nv12_sync_pre = torch.zeros((16,), dtype=torch.int32)
+            mgr._nv12_peer_sync_pre = int(peer_sync_pre)
+            if spin_cycles is not None:
+                mgr._nv12_spin_cycles = int(spin_cycles)
         _set_tp_group_with_comm(env, comm)
 
         class FakeStream:
             def __init__(self):
                 self.sync_calls = 0
+                self.cuda_stream = 7777
 
             def synchronize(self):
                 self.sync_calls += 1
@@ -3535,6 +4007,7 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
                 {
                     "VLLM_DSV41_HOST_KV_GPU_BARRIER": env_barrier,
                     "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                    "VLLM_DSV41_HOST_KV_NV12_PUBLISH_BARRIER": env_publish,
                 }
             ):
                 mgr.publish_compressed_records(
@@ -3561,6 +4034,12 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
             "should_calls": list(comm.should_host_ag_calls),
             "store_calls": len(quantize.store_calls),
             "last_store": dict(quantize.store_calls[-1]) if quantize.store_calls else None,
+            "mgr": mgr,
+            "local_sync_ptr": (
+                int(mgr._nv12_sync_pre.data_ptr())
+                if getattr(mgr, "_nv12_sync_pre", None) is not None
+                else 0
+            ),
         }
 
     def barrier_healthy():
@@ -3630,6 +4109,288 @@ def _behavior_checks(runner: Runner, mod, env: dict) -> None:
         "publish_barrier: is_prefill=False issues zero barriers",
         barrier_decode_skip,
     )
+    class _PublishIslandLib:
+        def __init__(self, rc: int = 0):
+            self.rc = rc
+            self.calls = []
+
+        def sm80_nv12_island_barrier(self, *args):
+            self.calls.append(args)
+            return self.rc
+
+    def publish_barrier_island_dispatch():
+        active_pool = types.SimpleNamespace(
+            numa_mirror_active=True, write_rank=0, write_world=4
+        )
+        inactive_pool = types.SimpleNamespace(
+            numa_mirror_active=False, write_rank=0, write_world=4
+        )
+        # 1) NUMA mirror active + island barrier available -> 2-rank island call,
+        #    zero 4-rank host_all_gather calls.
+        lib = _PublishIslandLib(rc=0)
+        comm = BarrierComm()
+        res = run_publish_barrier_case(
+            env_barrier="1",
+            comm=comm,
+            host_pool=active_pool,
+            lib=lib,
+            nv12_ready=True,
+            peer_sync_pre=0xDEF000,
+            spin_cycles=123,
+        )
+        assert len(lib.calls) == 1
+        assert len(comm.host_all_gather_calls) == 0
+        assert len(comm.should_host_ag_calls) == 0
+        assert res["stream_sync"] == 0 and res["barrier"] == 0
+        args = lib.calls[0]
+        assert args[0] == res["local_sync_ptr"] and args[0] != 0
+        assert args[1] == 0xDEF000
+        assert args[2] == 123
+        assert args[3] == 7777
+        # 2) numa_mirror_active=False -> 4-rank host_all_gather, no island call.
+        lib2 = _PublishIslandLib(rc=0)
+        comm2 = BarrierComm()
+        res2 = run_publish_barrier_case(
+            env_barrier="1",
+            comm=comm2,
+            host_pool=inactive_pool,
+            lib=lib2,
+            nv12_ready=True,
+            peer_sync_pre=0xDEF000,
+        )
+        assert len(lib2.calls) == 0
+        assert len(comm2.host_all_gather_calls) == 1
+        assert res2["stream_sync"] == 0 and res2["barrier"] == 0
+        # 3) island kernel rc != 0 -> clean fallback to host_all_gather.
+        lib3 = _PublishIslandLib(rc=7)
+        comm3 = BarrierComm()
+        res3 = run_publish_barrier_case(
+            env_barrier="1",
+            comm=comm3,
+            host_pool=active_pool,
+            lib=lib3,
+            nv12_ready=True,
+            peer_sync_pre=0xDEF000,
+        )
+        assert len(lib3.calls) == 1
+        assert len(comm3.host_all_gather_calls) == 1
+        assert res3["stream_sync"] == 0 and res3["barrier"] == 0
+        # 4) env disabled -> host_all_gather.
+        lib4 = _PublishIslandLib(rc=0)
+        comm4 = BarrierComm()
+        run_publish_barrier_case(
+            env_barrier="1",
+            comm=comm4,
+            host_pool=active_pool,
+            lib=lib4,
+            nv12_ready=True,
+            peer_sync_pre=0xDEF000,
+            env_publish="0",
+        )
+        assert len(lib4.calls) == 0
+        assert len(comm4.host_all_gather_calls) == 1
+        # 5) older .so missing sm80_nv12_island_barrier -> host_all_gather.
+        lib5 = types.SimpleNamespace()
+        comm5 = BarrierComm()
+        run_publish_barrier_case(
+            env_barrier="1",
+            comm=comm5,
+            host_pool=active_pool,
+            lib=lib5,
+            nv12_ready=True,
+            peer_sync_pre=0xDEF000,
+        )
+        assert len(comm5.host_all_gather_calls) == 1
+        # 6) prefill not nv12-ready -> host_all_gather.
+        lib6 = _PublishIslandLib(rc=0)
+        comm6 = BarrierComm()
+        run_publish_barrier_case(
+            env_barrier="1",
+            comm=comm6,
+            host_pool=active_pool,
+            lib=lib6,
+            nv12_ready=False,
+            peer_sync_pre=0xDEF000,
+        )
+        assert len(lib6.calls) == 0
+        assert len(comm6.host_all_gather_calls) == 1
+
+    runner.check(
+        "publish_barrier: island_2rank_when_numa_mirror_active_vs_4rank_fallback",
+        publish_barrier_island_dispatch,
+    )
+
+    def nv12_sync_err_check_fail_closed():
+        class _ErrLib:
+            def __init__(self):
+                self.prefill_calls = []
+                self.decode_calls = []
+
+            def sm80_prefill_dedup_nv12_split(self, *args):
+                self.prefill_calls.append(args)
+                return 11
+
+            def sm80_hisparse_gather_nv12_split(self, *args):
+                self.decode_calls.append(args)
+                return 11
+
+        fake_stream = types.SimpleNamespace(cuda_stream=4242)
+        host_cache = torch.randint(
+            0, 256, (1024, NVFP4_RECORD_BYTES), dtype=torch.uint8,
+            generator=torch.Generator().manual_seed(8811),
+        )
+        lib = _ErrLib()
+        st = _make_layer_state(host_cache)
+        mgr = _make_dummy_manager(mod, tp_rank=0, tp_size=4, st=st, max_num_reqs=8)
+        mgr._hostkv_lib = lib
+        mgr.host_pool = types.SimpleNamespace(numa_mirror_active=True)
+        mgr._prefill_staging = torch.empty(
+            (4096, NVFP4_RECORD_BYTES), dtype=torch.uint8
+        )
+        mgr._prefill_staging_rows = 4096
+        mgr._nv12_prefill_ready = True
+        mgr._nv12_decode_ready = True
+        mgr._nv12_peer_prefill_staging = 0xABC000
+        mgr._nv12_peer_sync_pre = 0xDEF000
+        mgr._nv12_peer_sync_dec = 0x123456
+        mgr._nv12_peer_slabs = {0: 0x12340000}
+        mgr._nv12_sync_pre = torch.zeros((16,), dtype=torch.int32)
+        mgr._nv12_sync_dec = torch.zeros((16,), dtype=torch.int32)
+        mgr._nv12_sync_pre[5] = 1
+        logger = mod.logger
+        err_before = len(logger.errors)
+
+        flat = torch.tensor([1, 2, 3, 4, 5, 6, 7, 8], dtype=torch.int32)
+        gidx = torch.Tensor._make_subclass(
+            CudaLikeTensor, flat.view(2, 4).clone()
+        )
+        clens = torch.full((2,), 4, dtype=torch.int32)
+        _OP_STATE["gather_calls"].clear()
+        _DIST_STATE["forbid"] = True
+        _DIST_STATE["calls"] = 0
+        raised_prefill = False
+        try:
+            with env_override(
+                {
+                    "VLLM_DSV41_HOST_KV_FAST_UNIQUE": "1",
+                    "VLLM_DSV41_HOST_KV_PREFILL_MODE": "nv12_split",
+                    "VLLM_DSV41_HOST_KV_PROFILE": "0",
+                    "VLLM_DSV41_HOST_KV_ZERO_SYNC_PREFILL": "1",
+                    "VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "1",
+                }
+            ):
+                with set_attrs(
+                    mod.torch.cuda,
+                    current_stream=lambda device=None: fake_stream,
+                    is_current_stream_capturing=lambda: False,
+                ):
+                    try:
+                        mgr.resolve_and_fetch_prefill(0, gidx, clens, distributed=True)
+                    except RuntimeError as exc:
+                        raised_prefill = True
+                        assert "sticky" in str(exc)
+                        assert "prefill_err=1" in str(exc)
+        finally:
+            _DIST_STATE["forbid"] = False
+        assert raised_prefill is True
+        assert mgr._nv12_prefill_ready is False
+        assert mgr._nv12_decode_ready is False
+        assert len(lib.prefill_calls) == 0
+        assert len(logger.errors) == err_before + 1
+        assert "prefill_err=1" in logger.errors[-1]
+
+        # prepare_step non-capturing sticky check -> raise + both flags False.
+        mgr._nv12_decode_ready = True
+        mgr._nv12_prefill_ready = True
+        mgr._nv12_sync_pre[5] = 0
+        mgr._nv12_sync_dec[5] = 1
+        mgr._nv12_err_check_counter = 0
+        st.swap_h = torch.arange(2 * 512, dtype=torch.int32).view(2, 512)
+        st.swap_d = torch.zeros((2, 512), dtype=torch.int32)
+        st.swap_c = torch.tensor([3, 0], dtype=torch.int32)
+        local_topk = torch.zeros((2, 512), dtype=torch.int32)
+        req_ids = torch.zeros((2,), dtype=torch.int32)
+        bt = torch.zeros((2, 4), dtype=torch.int32)
+        _OP_STATE["gather_calls"].clear()
+        raised_prepare = False
+        with env_override(
+            {
+                "VLLM_DSV41_HOST_KV_NVLINK_DECODE": "1",
+                "VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "1",
+            }
+        ):
+            with set_attrs(
+                mod.torch.cuda,
+                current_stream=lambda device=None: fake_stream,
+                is_current_stream_capturing=lambda: False,
+            ):
+                try:
+                    mgr.prepare_step(torch.zeros((0,), dtype=torch.int32), 0)
+                except RuntimeError as exc:
+                    raised_prepare = True
+                    assert "sticky" in str(exc)
+                    assert "decode_err=1" in str(exc)
+        assert raised_prepare is True
+        assert mgr._nv12_decode_ready is False
+        assert mgr._nv12_prefill_ready is False
+        assert len(logger.errors) == err_before + 2
+        assert "decode_err=1" in logger.errors[-1]
+
+        # No-op when both NV12 flags are already False: no tensor read/raise.
+        mgr._nv12_decode_ready = False
+        mgr._nv12_prefill_ready = False
+        mgr._nv12_sync_dec[5] = 1
+        mgr._nv12_sync_pre[5] = 1
+        mgr._nv12_err_check_counter = 0
+        with env_override({"VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "1"}):
+            with set_attrs(
+                mod.torch.cuda,
+                is_current_stream_capturing=lambda: False,
+            ):
+                mgr._check_nv12_sync_errors()
+                assert int(mgr._nv12_err_check_counter) == 0
+        assert mgr._nv12_decode_ready is False
+        assert mgr._nv12_prefill_ready is False
+
+        # Strictly non-capturing: during capture helper skips tensor reads.
+        mgr._nv12_decode_ready = True
+        mgr._nv12_prefill_ready = True
+        mgr._nv12_sync_dec[5] = 3
+        mgr._nv12_sync_pre[5] = 3
+        mgr._nv12_err_check_counter = 0
+        with env_override({"VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "1"}):
+            with set_attrs(
+                mod.torch.cuda,
+                is_current_stream_capturing=lambda: True,
+            ):
+                mgr._check_nv12_sync_errors()
+            assert mgr._nv12_decode_ready is True
+            assert mgr._nv12_prefill_ready is True
+            assert int(mgr._nv12_err_check_counter) == 0
+            # Periodic N=2: first call no-op, second raises fail-closed.
+            mgr._nv12_sync_dec[5] = 1
+            mgr._nv12_err_check_counter = 0
+            raised_periodic = False
+            with set_attrs(
+                mod.torch.cuda,
+                is_current_stream_capturing=lambda: False,
+            ):
+                with env_override({"VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY": "2"}):
+                    mgr._check_nv12_sync_errors()
+                    assert mgr._nv12_decode_ready is True
+                    try:
+                        mgr._check_nv12_sync_errors()
+                    except RuntimeError:
+                        raised_periodic = True
+                    assert raised_periodic is True
+                    assert mgr._nv12_decode_ready is False
+                    assert mgr._nv12_prefill_ready is False
+
+    runner.check(
+        "nv12_sync_err: periodic_non_capturing_sticky_flag_fail_closed",
+        nv12_sync_err_check_fail_closed,
+    )
+
     runner.check(
         "numa_write: publish_and_flush_use_write_rank_world",
         publish_and_flush_numa_write_rank,

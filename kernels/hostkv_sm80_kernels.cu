@@ -146,7 +146,11 @@ __device__ __forceinline__ bool entry_barrier(uint32_t* local_sync, uint32_t* pe
                                               uint32_t* s_err, uint32_t gen,
                                               uint64_t spin_cycles) {
   const uint32_t tid = threadIdx.x;
+  if (tid == 0) *s_err = ld_acq_gpu(&local_sync[kSyncErrFlag]);
+  __syncthreads();
+  if (*s_err != 0u) return true;
   if (blockIdx.x == 0 && tid == 0) {
+    __threadfence_system();
     st_rel_sys(&peer_sync[kSyncEntryFlag], gen);
     if (spin_eq_sys(&local_sync[kSyncEntryFlag], gen, spin_cycles))
       atomicAdd(&local_sync[kSyncErrFlag], 1u);
@@ -171,8 +175,9 @@ __device__ __forceinline__ bool entry_barrier(uint32_t* local_sync, uint32_t* pe
   return false;
 }
 
-__device__ __forceinline__ void exit_barrier(uint32_t* local_sync, uint32_t* peer_sync,
+__device__ __forceinline__ bool exit_barrier(uint32_t* local_sync, uint32_t* peer_sync,
                                              uint32_t gen, uint64_t spin_cycles) {
+  bool is_last_cta = false;
   if (threadIdx.x == 0) {
     __threadfence_system();
     const uint32_t done = atomicAdd(&local_sync[kSyncDoneCnt], 1u) + 1u;
@@ -182,8 +187,10 @@ __device__ __forceinline__ void exit_barrier(uint32_t* local_sync, uint32_t* pee
       st_rel_sys(&peer_sync[kSyncExitFlag], gen);
       if (spin_eq_sys(&local_sync[kSyncExitFlag], gen, spin_cycles))
         atomicAdd(&local_sync[kSyncErrFlag], 1u);
+      is_last_cta = true;
     }
   }
+  return is_last_cta;
 }
 
 // ---------------------------------------------------------------------------
@@ -310,7 +317,7 @@ __global__ void __launch_bounds__(kThreads, 2) prefill_gather_nv12_split_dev_ker
   const int stride = 2 * int(gridDim.x) * kWarps;
   for (int64_t idx = int64_t(local_idx + 2 * (int(blockIdx.x) * kWarps + wid));
        idx < num_unique; idx += stride) {
-    const int32_t h_slot = unique_rows[int(idx)];
+    const int32_t h_slot = unique_rows[idx];
     if (h_slot >= 0 && int64_t(h_slot) < host_num_rows && idx < staging_cap_rows &&
         lane < kUint4PerRow) {
       const uint4* src =
@@ -336,6 +343,7 @@ __global__ void dedup_reset_kernel(int32_t* num_unique_out, int32_t* overflow_ou
   }
 }
 
+template <bool oob_is_overflow>
 __global__ void __launch_bounds__(kThreads, 2) dedup_claim_kernel(
     const int32_t* __restrict__ flat_indices, int64_t N, int32_t* __restrict__ row_to_slot,
     int64_t host_num_rows, int32_t* __restrict__ unique_out,
@@ -346,7 +354,7 @@ __global__ void __launch_bounds__(kThreads, 2) dedup_claim_kernel(
     const int32_t r = flat_indices[i];
     if (r < 0) continue;
     if (int64_t(r) >= host_num_rows) {
-      atomicExch(overflow_out, 1);
+      if (oob_is_overflow) atomicExch(overflow_out, 1);
       continue;
     }
     if (atomicCAS(&row_to_slot[r], -1, -2) == -1) {
@@ -365,9 +373,17 @@ __global__ void __launch_bounds__(kThreads, 2) dedup_claim_kernel(
 __global__ void __launch_bounds__(kThreads, 2) dedup_remap_kernel(
     const int32_t* __restrict__ flat_indices, int64_t N,
     const int32_t* __restrict__ row_to_slot, int64_t host_num_rows,
+    const int32_t* __restrict__ overflow_ptr,
     int32_t* __restrict__ remapped_out) {
+  const bool force_overflow =
+      (overflow_ptr != nullptr) &&
+      ((*reinterpret_cast<const volatile int32_t*>(overflow_ptr)) != 0);
   const int64_t stride = int64_t(gridDim.x) * blockDim.x;
   for (int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < N; i += stride) {
+    if (force_overflow) {
+      remapped_out[i] = -1;
+      continue;
+    }
     const int32_t r = flat_indices[i];
     if (r >= 0 && int64_t(r) < host_num_rows) {
       const int32_t s = row_to_slot[r];
@@ -440,8 +456,8 @@ __global__ void __launch_bounds__(kThreads, 2) dedup_nv12_xfer_kernel(
   }
 
   __syncthreads();
-  exit_barrier(local_sync, peer_sync, gen, spin_cycles);
-  if (local_idx == 0 && blockIdx.x == 0 && threadIdx.x == 0) {
+  const bool is_last_cta = exit_barrier(local_sync, peer_sync, gen, spin_cycles);
+  if (local_idx == 0 && is_last_cta) {
     if (ld_acq_gpu(&local_sync[kSyncErrFlag]) != 0u || ov != 0) {
       *num_unique_out = 0;
       *overflow_out = 1;
@@ -476,6 +492,21 @@ __global__ void __launch_bounds__(kThreads, 2) dedup_nv12_scatter_kernel(
       row_to_slot[u] = i;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Track #1c: 2-rank intra-island NV12 publish barrier (single CTA)
+// ---------------------------------------------------------------------------
+
+__global__ void __launch_bounds__(32) nv12_island_barrier_kernel(
+    uint32_t* local_sync, uint32_t* peer_sync, uint64_t spin_cycles) {
+  __shared__ uint32_t s_err;
+  __threadfence_system();
+  __syncthreads();
+  const uint32_t gen = ld_acq_gpu(&local_sync[kSyncSeq]) + 1u;
+  if (entry_barrier(local_sync, peer_sync, &s_err, gen, spin_cycles)) return;
+  __syncthreads();
+  exit_barrier(local_sync, peer_sync, gen, spin_cycles);
 }
 
 // ---------------------------------------------------------------------------
@@ -659,14 +690,15 @@ int sm80_prefill_dedup_remap(const int32_t* flat_indices, int64_t N,
   const int64_t blocks_needed = (N - 1) / kThreads + 1;
   const int grid = (blocks_needed > 65535) ? 65535 : static_cast<int>(blocks_needed);
 
-  dedup_claim_kernel<<<grid, kThreads, 0, stream>>>(
+  dedup_claim_kernel<true><<<grid, kThreads, 0, stream>>>(
       flat_indices, N, row_to_slot, host_num_rows, unique_out, num_unique_out, overflow_out,
       max_unique);
   err = cudaGetLastError();
   if (err != cudaSuccess) return cuda_result(err);
 
   dedup_remap_kernel<<<grid, kThreads, 0, stream>>>(flat_indices, N, row_to_slot,
-                                                    host_num_rows, remapped_out);
+                                                    host_num_rows, overflow_out,
+                                                    remapped_out);
   err = cudaGetLastError();
   if (err != cudaSuccess) return cuda_result(err);
 
@@ -713,7 +745,7 @@ int sm80_prefill_dedup_nv12_split(const int32_t* flat_indices, int64_t N,
     if (err != cudaSuccess) return cuda_result(err);
 
     if (N > 0) {
-      dedup_claim_kernel<<<grid, kThreads, 0, stream>>>(
+      dedup_claim_kernel<false><<<grid, kThreads, 0, stream>>>(
           flat_indices, N, row_to_slot, host_num_rows, unique_out, num_unique_out,
           overflow_out, max_unique);
       err = cudaGetLastError();
@@ -728,7 +760,7 @@ int sm80_prefill_dedup_nv12_split(const int32_t* flat_indices, int64_t N,
 
     if (N > 0) {
       dedup_remap_kernel<<<grid, kThreads, 0, stream>>>(
-          flat_indices, N, row_to_slot, host_num_rows, remapped_out);
+          flat_indices, N, row_to_slot, host_num_rows, overflow_out, remapped_out);
       err = cudaGetLastError();
       if (err != cudaSuccess) return cuda_result(err);
 
@@ -753,7 +785,7 @@ int sm80_prefill_dedup_nv12_split(const int32_t* flat_indices, int64_t N,
 
     if (N > 0) {
       dedup_remap_kernel<<<grid, kThreads, 0, stream>>>(
-          flat_indices, N, row_to_slot, host_num_rows, remapped_out);
+          flat_indices, N, row_to_slot, host_num_rows, overflow_out, remapped_out);
       err = cudaGetLastError();
       if (err != cudaSuccess) return cuda_result(err);
 
@@ -764,6 +796,16 @@ int sm80_prefill_dedup_nv12_split(const int32_t* flat_indices, int64_t N,
     }
     return 0;
   }
+}
+
+int sm80_nv12_island_barrier(uint32_t* local_sync, uint32_t* peer_sync,
+                             uint64_t spin_cycles, void* stream_ptr) {
+  using namespace opt_hostkv;
+  if (local_sync == nullptr || peer_sync == nullptr) return -1;
+  if (!is_4b_aligned(local_sync) || !is_4b_aligned(peer_sync)) return -1;
+  nv12_island_barrier_kernel<<<1, 32, 0, as_stream(stream_ptr)>>>(
+      local_sync, peer_sync, spin_cycles);
+  return cuda_result(cudaGetLastError());
 }
 
 }  // extern "C"

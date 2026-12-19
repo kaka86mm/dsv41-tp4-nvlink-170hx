@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Idempotent, fail-closed patcher adding HierNv12 H2_INT6.
 
-Adds a 6-bit packed prefill all-reduce path to overlays/host_shm_all_reduce.py:
+Adds a 6-bit packed prefill all-reduce path to overlays-1214/host_shm_all_reduce.py:
 
   * `hier_nv12_rs_int6` / `hier_nv12_add_ag_int6` kernels using a 208-byte
     superblock (192 B packed 6-bit data + 16 B FP16 scales) instead of the
@@ -14,9 +14,9 @@ Adds a 6-bit packed prefill all-reduce path to overlays/host_shm_all_reduce.py:
     use_int8=False always selects exact BF16.
 
 Usage:
-    python3 verification/patch_h2_int6.py overlays/host_shm_all_reduce.py
-    python3 verification/patch_h2_int6.py overlays/host_shm_all_reduce.py --check
-    python3 verification/patch_h2_int6.py overlays/host_shm_all_reduce.py --dry-run
+    python3 opt20pct/patch_h2_int6.py overlays-1214/host_shm_all_reduce.py
+    python3 opt20pct/patch_h2_int6.py overlays-1214/host_shm_all_reduce.py --check
+    python3 opt20pct/patch_h2_int6.py overlays-1214/host_shm_all_reduce.py --dry-run
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import tempfile
 from pathlib import Path
 
 MARKER_TAG = "H2_INT6_PATCH"
-REGION_NAMES = ("kernels", "launch_h2", "init_env", "call_h2")
+REGION_NAMES = ("kernels", "launch_h2", "init_env", "call_h2", "log_h2")
 
 _MARKER_RE = re.compile(
     r"^(?P<indent>[ \t]*)(?P<prefix>#|//)[ \t]*"
@@ -544,9 +544,9 @@ LAUNCH_H2_FUNC = r'''void launch_h2_pipelined(at::Tensor inp, at::Tensor out,
         reinterpret_cast<const hiernv12::Vec<float, 4>*>(my_slice_buf.data_ptr()),
         reinterpret_cast<const hiernv12::Vec<float, 4>*>(peer_slice_buf.data_ptr()),
         reinterpret_cast<hiernv12::Vec<float, 4>*>(out.data_ptr()),
-        reinterpret_cast<uint8_t*>(static_cast<void*>(local_ipc)),
-        reinterpret_cast<uint8_t*>(static_cast<void*>(peer_ipc)),
-        reinterpret_cast<uint8_t*>(static_cast<void*>(my_host_dev)),
+        reinterpret_cast<uint8_t*>(local_ipc),
+        reinterpret_cast<uint8_t*>(peer_ipc),
+        reinterpret_cast<uint8_t*>(my_host_dev),
         reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
         static_cast<int>(rank), nunits, split_u, ipc_h1_base, ipc_slot_bytes,
         static_cast<unsigned long long>(spin_cycles));
@@ -554,39 +554,71 @@ LAUNCH_H2_FUNC = r'''void launch_h2_pipelined(at::Tensor inp, at::Tensor out,
   CUDA_CHECK(cudaGetLastError());
 }'''
 
-# The FP32 branch must keep the original pointer conversions (integers are
-# implicitly convertible in C++ but avoid static_cast<void*> on int64_t).
-LAUNCH_H2_FUNC = LAUNCH_H2_FUNC.replace(
-    "reinterpret_cast<uint8_t*>(static_cast<void*>(local_ipc)),\n"
-    "        reinterpret_cast<uint8_t*>(static_cast<void*>(peer_ipc)),\n"
-    "        reinterpret_cast<uint8_t*>(static_cast<void*>(my_host_dev)),\n"
-    "        reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),\n"
-    "        static_cast<int>(rank), nunits, split_u, ipc_h1_base, ipc_slot_bytes,\n"
-    "        static_cast<unsigned long long>(spin_cycles));\n"
-    "  }\n"
-    "  CUDA_CHECK(cudaGetLastError());",
-    "reinterpret_cast<uint8_t*>(local_ipc),\n"
-    "        reinterpret_cast<uint8_t*>(peer_ipc),\n"
-    "        reinterpret_cast<uint8_t*>(my_host_dev),\n"
-    "        reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),\n"
-    "        static_cast<int>(rank), nunits, split_u, ipc_h1_base, ipc_slot_bytes,\n"
-    "        static_cast<unsigned long long>(spin_cycles));\n"
-    "  }\n"
-    "  CUDA_CHECK(cudaGetLastError());",
-)
-
 INIT_ENV_ANCHOR = 'self.hier_h2_int8 = int(os.environ.get("VLLM_HIER_AR_H2_INT8", "0"))'
 INIT_ENV_BODY = 'self.hier_h2_int6 = 1 if os.environ.get("VLLM_HIER_AR_H2_INT6", "0").strip() == "1" else 0'
 
 CALL_H2_ANCHOR = "h2_int8 = self.hier_h2_int8 if use_int8 is None else (1 if use_int8 else 0)"
 CALL_H2_BODY_LINES = (
     "if use_int8 is None:",
-    '    h2_int8 = 2 if getattr(self, "hier_h2_int6", 0) == 1 else (1 if self.hier_h2_int8 else 0)',
-    "elif use_int8:",
-    '    h2_int8 = 2 if getattr(self, "hier_h2_int6", 0) == 1 else 1',
+    '    h2_int8 = 2 if self.hier_h2_int6 == 1 else (1 if self.hier_h2_int8 else 0)',
+    "elif use_int8 is False or use_int8 == 0:",
+    "    h2_int8 = 0",
+    "elif isinstance(use_int8, bool):",
+    '    h2_int8 = 2 if self.hier_h2_int6 == 1 else 1',
+    "elif int(use_int8) in (1, 2):",
+    "    h2_int8 = int(use_int8)",
     "else:",
     "    h2_int8 = 0",
 )
+
+LOG_H2_ANCHOR = """logger.info_once(
+                "Host-shm all-reduce enabled in HierNv12 v8.1 mode for messages <= %d B "
+                "(world=4, islands=(0,1)+(2,3), split=%d/%d, flat<=%d B [v8<=40K], "
+                "h1<=%d B [bf16:%d blk, int8>=%d B:%d blk, fd>=%d B:%d blk/%dt], "
+                "h2 chunks=%d [%d blk, int8=%s], ag<=%d B/rank, shm=%.1f MiB, "
+                "vram=%.1f MiB per GPU).",
+                self.host_cap,
+                self.hier_split_pct,
+                100 - self.hier_split_pct,
+                self.hier_flat_max,
+                self.hier_h1_max,
+                self.hier_h1_blocks,
+                self.hier_h1_int8_min,
+                self.hier_h1_int8_blocks,
+                self.hier_h1_int8_fd_min,
+                self.hier_h1_fd_blocks,
+                self.hier_h1_fd_tiles,
+                self.hier_h2_chunks,
+                self.hier_h2_blocks,
+                "on" if self.hier_h2_int8 else "off",
+                self.hier_ag_max,
+                shm_mib,
+                vram_mib,
+            )"""
+LOG_H2_BODY = """logger.info_once(
+    "Host-shm all-reduce enabled in HierNv12 v8.1 mode for messages <= %d B "
+    "(world=4, islands=(0,1)+(2,3), split=%d/%d, flat<=%d B [v8<=40K], "
+    "h1<=%d B [bf16:%d blk, int8>=%d B:%d blk, fd>=%d B:%d blk/%dt], "
+    "h2 chunks=%d [%d blk, quant=%s], ag<=%d B/rank, shm=%.1f MiB, "
+    "vram=%.1f MiB per GPU).",
+    self.host_cap,
+    self.hier_split_pct,
+    100 - self.hier_split_pct,
+    self.hier_flat_max,
+    self.hier_h1_max,
+    self.hier_h1_blocks,
+    self.hier_h1_int8_min,
+    self.hier_h1_int8_blocks,
+    self.hier_h1_int8_fd_min,
+    self.hier_h1_fd_blocks,
+    self.hier_h1_fd_tiles,
+    self.hier_h2_chunks,
+    self.hier_h2_blocks,
+    "int6" if self.hier_h2_int6 else ("int8" if self.hier_h2_int8 else "bf16"),
+    self.hier_ag_max,
+    shm_mib,
+    vram_mib,
+)"""
 
 KERNELS_ANCHOR = (
     "// =========================================================================\n"
@@ -778,7 +810,6 @@ def patch_text(text: str) -> str:
             raise PatchError("init_env anchor line contains unexpected extra text")
         init_block = _block("init_env", "#", INIT_ENV_BODY, indent)
         insert_at = line_end + 1 if line_end < len(text) else len(text)
-        sep = "" if insert_at == len(text) else ""
         text = text[:insert_at] + init_block + ("\n" if line_end < len(text) else "") + text[insert_at:]
         markers = _find_markers(text)
 
@@ -801,6 +832,25 @@ def patch_text(text: str) -> str:
             raise PatchError("call_h2 anchor line contains unexpected extra text")
         call_block = _block("call_h2", "#", "\n".join(CALL_H2_BODY_LINES), indent)
         text = text[:line_start] + call_block + text[line_end:]
+        markers = _find_markers(text)
+
+    # ---- Region 5: log_h2 (replace H2 startup log call, Python #) ----
+    if "log_h2" in markers:
+        indent = markers["log_h2"][0][2]
+        log_block = _block("log_h2", "#", LOG_H2_BODY, indent or " " * 12)
+        text = _replace_marked(text, markers["log_h2"], log_block, "log_h2")
+        markers = _find_markers(text)
+    else:
+        idx = _unique_anchor(text, LOG_H2_ANCHOR, "log_h2")
+        line_start = text.rfind("\n", 0, idx) + 1
+        indent = text[line_start:idx]
+        if indent.strip():
+            raise PatchError("log_h2 anchor is not at line indentation start")
+        end = idx + len(LOG_H2_ANCHOR)
+        if end < len(text) and text[end] == "\n":
+            end += 1
+        log_block = _block("log_h2", "#", LOG_H2_BODY, indent)
+        text = text[:line_start] + log_block + "\n" + text[end:]
         markers = _find_markers(text)
 
     return text

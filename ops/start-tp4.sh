@@ -90,6 +90,11 @@ docker run -d \
   -e VLLM_SPARSE_INDEXER_MAX_LOGITS_MB="${VLLM_SPARSE_INDEXER_MAX_LOGITS_MB:-96}" \
   -e VLLM_HDLAB_CUBLASLT_PAD="${VLLM_HDLAB_CUBLASLT_PAD:-1}" \
   -e VLLM_DSV41_INDEXER_MIXED_DECODE_SHARD="${VLLM_DSV41_INDEXER_MIXED_DECODE_SHARD:-1}" \
+  -e VLLM_DSV41_INDEXER_READER_COMPACT_MULTIREQ="${VLLM_DSV41_INDEXER_READER_COMPACT_MULTIREQ:-1}" \
+  -e VLLM_DSV41_INDEXER_VARLEN_GROUP="${VLLM_DSV41_INDEXER_VARLEN_GROUP:-1}" \
+  -e VLLM_DSV41_INDEXER_C1_SHARD="${VLLM_DSV41_INDEXER_C1_SHARD:-1}" \
+  -e VLLM_LMCACHE_SKIP_LOCAL_COVERED_LOOKUP="${VLLM_LMCACHE_SKIP_LOCAL_COVERED_LOOKUP:-1}" \
+  -e VLLM_DSV41_COST_MS_FUSED="${VLLM_DSV41_COST_MS_FUSED:-tp4}" \
   -e VLLM_DSV41_HOST_KV_STATS_LOG="${VLLM_DSV41_HOST_KV_STATS_LOG:-0}" \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False \
   -e NCCL_IB_DISABLE=1 \
@@ -99,6 +104,8 @@ docker run -d \
   -e VLLM_DSV41_HOST_KV_OFFLOAD="${VLLM_DSV41_HOST_KV_OFFLOAD:-1}" \
   -e VLLM_DSV41_HOST_KV_PREFILL_MODE="${VLLM_DSV41_HOST_KV_PREFILL_MODE:-nv12_split}" \
   -e VLLM_DSV41_HOST_KV_GPU_BARRIER="${VLLM_DSV41_HOST_KV_GPU_BARRIER:-1}" \
+  -e VLLM_DSV41_HOST_KV_NV12_PUBLISH_BARRIER="${VLLM_DSV41_HOST_KV_NV12_PUBLISH_BARRIER:-1}" \
+  -e VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY="${VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY:-256}" \
   -e VLLM_DSV41_HOST_KV_PROFILE="${VLLM_DSV41_HOST_KV_PROFILE:-0}" \
   -e HOSTKV_SM80_LIB=/opt/opt20pct/libhostkv_sm80.so \
   -e VLLM_DSV41_HOST_KV_NUMA_MIRROR="${VLLM_DSV41_HOST_KV_NUMA_MIRROR:-1}" \
@@ -131,12 +138,21 @@ docker run -d \
   -e VLLM_HIER_V9_MHC_FUSE="${VLLM_HIER_V9_MHC_FUSE:-1}" \
   -e VLLM_HIER_V9_BF16_MAX_ROWS="${VLLM_HIER_V9_BF16_MAX_ROWS:-6}" \
   -e VLLM_HIER_V9_AR_DTYPE="${VLLM_HIER_V9_AR_DTYPE:-int6}" \
+  -e VLLM_HIER_V9_FLAT_INT6="${VLLM_HIER_V9_FLAT_INT6:-0}" \
+  -e VLLM_HIER_AG_H1="${VLLM_HIER_AG_H1:-1}" \
   -e VLLM_DSV41_YOCO_DYNAMIC_SKIP="${VLLM_DSV41_YOCO_DYNAMIC_SKIP:-1}" \
   -e VLLM_DSV41_DSPARK_MIXED_TRIM="${VLLM_DSV41_DSPARK_MIXED_TRIM:-1}" \
   -e VLLM_DSV41_ENGRAM_INPLACE="${VLLM_DSV41_ENGRAM_INPLACE:-1}" \
   -e OPT_BF16TC_MOE_LIB=/opt/opt20pct/libmxfp4_bf16tc.so \
   -e VLLM_OPT_BF16TC_MOE="${VLLM_OPT_BF16TC_MOE:-1}" \
   -e VLLM_OPT_BF16TC_MIN_M="${VLLM_OPT_BF16TC_MIN_M:-193}" \
+  -e VLLM_OPT_TP4_HYBRID_MOE="${VLLM_OPT_TP4_HYBRID_MOE:-1}" \
+  -e VLLM_OPT_TP4_HYBRID_MIN_M="${VLLM_OPT_TP4_HYBRID_MIN_M:-128}" \
+  -e VLLM_OPT_TP4_HYBRID_THRESH="${VLLM_OPT_TP4_HYBRID_THRESH:-16}" \
+  -e VLLM_OPT_TP4_HYBRID_BM="${VLLM_OPT_TP4_HYBRID_BM:-32}" \
+  -e VLLM_OPT_TP4_HYBRID_CONCURRENT="${VLLM_OPT_TP4_HYBRID_CONCURRENT:-1}" \
+  -e VLLM_OPT_TP4_HYBRID_LIB=/opt/opt20pct/libmxfp4_bf16tc.so \
+  -e VLLM_OPT_TP4_KSPLIT_NOBAR="${VLLM_OPT_TP4_KSPLIT_NOBAR:-1}" \
   -e VLLM_OPT_MHC_BF16_FN="${VLLM_OPT_MHC_BF16_FN:-1}" \
   -e VLLM_OPT_DENSE_HDLAB_SEL="${VLLM_OPT_DENSE_HDLAB_SEL:-0}" \
   -e VLLM_DSV41_ENGRAM_NUMA_INTERLEAVE=0 \
@@ -187,6 +203,10 @@ docker run -d \
   -v "${OVERLAY_DIR}/dflash_speculator.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py:ro" \
   -v "${OVERLAY_DIR}/engram.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/common/engram.py:ro" \
   -v "${OVERLAY_DIR}/cudagraph_utils.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/worker/gpu/cudagraph_utils.py:ro" \
+  -v "${OVERLAY_DIR}/mqa_logits.py:/usr/local/lib/python3.14/dist-packages/vllm/models/deepseek_v41/nvidia/specialized_decode/ampere/mqa_logits.py:ro" \
+  -v "${OVERLAY_DIR}/lmcache_mp_connector.py:/opt/lmcache-patched/lmcache/integration/vllm/lmcache_mp_connector.py:ro" \
+  -v "${OVERLAY_DIR}/dsv41_measured_policy.py:/usr/local/lib/python3.14/dist-packages/vllm/v1/core/sched/dsv41_measured_policy.py:ro" \
+  -v "${OVERLAY_DIR}/dsv4_mxfp4_decode.py:/usr/local/lib/python3.14/dist-packages/vllm/model_executor/layers/fused_moe/dsv4_mxfp4_decode.py:ro" \
   -v "${OVERLAY_DIR}/libsm80_kernels.so:/opt/hdlab/libsm80_kernels.so:ro" \
   -v "${OVERLAY_DIR}/libmxfp4_bf16tc.so:/opt/opt20pct/libmxfp4_bf16tc.so:ro" \
   -v "${OVERLAY_DIR}/libhostkv_sm80.so:/opt/opt20pct/libhostkv_sm80.so:ro" \
@@ -226,4 +246,4 @@ docker run -d \
   --reasoning-parser=deepseek_v41 \
   --api-key="${VLLM_API_KEY}"
 
-echo "Started deepseek-v4.1-flash-tp4 (${GPU_POWER_LIMIT_W:-270}W + 1214 + Dual-NV12 HostKV 3.46-7.64M + HierNv12 v9 int6 + Certified TP-local top_p async + YOCO skip-tail + ${LMCACHE_L1_SIZE_GB:-64}G L1 / ${LMCACHE_L2_MAX_GB:-120}G L2)"
+echo "Started deepseek-v4.1-flash-tp4 v0.6.0 (${GPU_POWER_LIMIT_W:-270}W + 1214 + Dual-NV12 HostKV[NUMA/NV12/ZeroSync/IslandBar] 3.46-7.64M + HierNv12 v9[int6/ag_h1=${VLLM_HIER_AG_H1:-1}/flat_int6=${VLLM_HIER_V9_FLAT_INT6:-0}] + H2_INT6 + HybridTP4MoE=${VLLM_OPT_TP4_HYBRID_MOE:-1} + TP4Ksplit=${VLLM_OPT_TP4_KSPLIT_NOBAR:-1} + VarlenIdxGroup + LMCacheSC + Policy=${VLLM_DSV41_COST_MS_FUSED:-tp4} + ${LMCACHE_L1_SIZE_GB:-64}G L1 / ${LMCACHE_L2_MAX_GB:-120}G L2)"

@@ -218,6 +218,46 @@ _KSPLIT_NOBAR_SWIGLU_SPIN: dict[int, tuple[int, int]] = {
 }
 
 
+# <<< OPT_TP4_KSPLIT_TABLES_BEGIN
+OPT_TP4_KSPLIT_M24 = {(1280, 8192): 31, (1280, 12288): 32, (2048, 5120): 49}
+OPT_TP4_KSPLIT_M32 = {(576, 5120): 86, (1280, 8192): 48, (1280, 12288): 42, (2048, 5120): 46}
+OPT_TP4_KSPLIT_M48 = {(1280, 8192): 66, (1280, 12288): 62, (2048, 5120): 61}
+OPT_TP4_KSPLIT_M64 = {(576, 5120): 86, (1280, 8192): 86, (1280, 12288): 82, (2048, 5120): 81}
+OPT_TP4_KSPLIT_SWIGLU = {8: 13}
+
+def _opt_tp4_ksplit_enabled() -> bool:
+    return os.environ.get("VLLM_OPT_TP4_KSPLIT_NOBAR", "1") == "1"
+
+def _opt_tp4_ksplit_lookup(M: int, K: int, N: int):
+    if not _opt_tp4_ksplit_enabled() or M <= 16 or M > 64:
+        return None
+    if M <= 24:
+        tbl = OPT_TP4_KSPLIT_M24
+    elif M <= 32:
+        tbl = OPT_TP4_KSPLIT_M32
+    elif M <= 48:
+        tbl = OPT_TP4_KSPLIT_M48
+    else:
+        tbl = OPT_TP4_KSPLIT_M64
+    return tbl.get((K, N))
+
+def _opt_tp4_ksplit_swiglu_lookup(M: int):
+    if not _opt_tp4_ksplit_enabled() or M < 1 or M > 64:
+        return None
+    if M <= 8:
+        bucket = 8
+    elif M <= 16:
+        bucket = 16
+    elif M <= 24:
+        bucket = 24
+    elif M <= 32:
+        bucket = 32
+    elif M <= 48:
+        bucket = 48
+    else:
+        bucket = 64
+    return OPT_TP4_KSPLIT_SWIGLU.get(bucket)
+# >>> OPT_TP4_KSPLIT_TABLES_END
 def _sm_count(device: torch.device | None) -> int:
     if device is None or device.type != "cuda":
         return 0
@@ -330,6 +370,12 @@ def select(M: int, K: int, N: int, sm_count: int = 0):
                 ctas = sm_count
             return ("streamk", cfg, ctas)
         return None
+    # <<< OPT_TP4_KSPLIT_SELECT_BEGIN
+    if _opt_tp4_ksplit_enabled():
+        _tp4_kn = _opt_tp4_ksplit_lookup(M, K, N)
+        if _tp4_kn is not None and _ksplit_nobar_fits(_tp4_kn, N, sm_count):
+            return ("ksplit_nobar", _tp4_kn, 0)
+    # >>> OPT_TP4_KSPLIT_SELECT_END
     if M <= 64 and os.environ.get("VLLM_DSV41_DENSE_KSPLIT_NOBAR", "0") == "1":
         if M <= 16:
             kn = KSPLIT_NOBAR_M16.get((K, N))
@@ -631,6 +677,22 @@ def try_apply_swiglu(x: torch.Tensor, layer, limit: float = 0.0) -> torch.Tensor
         return None
     part, _cnt, part4 = scr
     w, s = layer.weight, layer.weight_scale.view(torch.uint8)
+    # <<< OPT_TP4_KSPLIT_SWIGLU_BEGIN
+    if (
+        _opt_tp4_ksplit_enabled()
+        and size_k == 5120
+        and size_n == 1152
+    ):
+        _tp4_sw = _opt_tp4_ksplit_swiglu_lookup(M)
+        if (
+            _tp4_sw is not None
+            and hasattr(ops, "ksplit_nobarrier_swiglu")
+            and _ksplit_nobar_swiglu_fits(_tp4_sw, size_n, _sm_count(x2.device))
+        ):
+            _tp4_sw_out = torch.empty(M, size_n // 2, dtype=torch.bfloat16, device=x2.device)
+            ops.ksplit_nobarrier_swiglu(x2, w, s, _tp4_sw_out, part, _tp4_sw, float(limit))
+            return _tp4_sw_out.reshape(*x.shape[:-1], size_n // 2)
+    # >>> OPT_TP4_KSPLIT_SWIGLU_END
     half_n = size_n // 2
     if M <= 32:
         # On SP=True backbone (5120, 4608), shared_w13 runs on aux_stream()

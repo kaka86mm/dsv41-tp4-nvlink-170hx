@@ -39,8 +39,16 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-CU_PATH = HERE.parent / "kernels" / "hostkv_sm80_kernels.cu"
-DEFAULT_LIB = HERE.parent / "kernels" / "libhostkv_sm80.so"
+CU_PATH = (
+    HERE / "hostkv_sm80_kernels.cu"
+    if (HERE / "hostkv_sm80_kernels.cu").is_file()
+    else HERE.parent / "kernels" / "hostkv_sm80_kernels.cu"
+)
+DEFAULT_LIB = (
+    HERE / "libhostkv_sm80.so"
+    if (HERE / "libhostkv_sm80.so").is_file()
+    else HERE.parent / "overlays" / "libhostkv_sm80.so"
+)
 
 NVFP4_RECORD_BYTES = 288
 UINT4S_PER_ROW = 18
@@ -51,6 +59,9 @@ SYNC_ENTRY_READY = 2
 SYNC_DONE_CNT = 3
 SYNC_SEQ = 4
 SYNC_ERR_FLAG = 5
+SYNC_ABORT_CNT = 6
+SYNC_DEDUP_CNT = 7
+SYNC_DEDUP_OV = 8
 
 EXPECTED_SYMBOLS = (
     "sm80_ipc_get_handle",
@@ -61,6 +72,7 @@ EXPECTED_SYMBOLS = (
     "sm80_prefill_gather_nv12_split_dev",
     "sm80_prefill_dedup_remap",
     "sm80_prefill_dedup_nv12_split",
+    "sm80_nv12_island_barrier",
 )
 
 # Authoritative C parameter type list for every extern "C" export.
@@ -150,6 +162,12 @@ ARG_C_TYPES = {
         "uint32_t*",     # local_sync
         "uint32_t*",     # peer_sync
         "int",           # local_idx
+        "uint64_t",      # spin_cycles
+        "void*",         # stream_ptr
+    ),
+    "sm80_nv12_island_barrier": (
+        "uint32_t*",     # local_sync
+        "uint32_t*",     # peer_sync
         "uint64_t",      # spin_cycles
         "void*",         # stream_ptr
     ),
@@ -432,9 +450,9 @@ def run_cpu_selftest(lib_hint: str | None = None) -> int:
             f"extern C symbol set mismatch: got {sorted(parsed)}, "
             f"want {sorted(EXPECTED_SYMBOLS)}",
         )
-        require(len(EXPECTED_SYMBOLS) == 8, "must have exactly 8 exported symbols")
+        require(len(EXPECTED_SYMBOLS) == 9, "must have exactly 9 exported symbols")
 
-    suite.check("extern C exports: all 8 symbols present, no extras", test_parse_and_symbols)
+    suite.check("extern C exports: all 9 symbols present, no extras", test_parse_and_symbols)
 
     def test_arg_types() -> None:
         require(set(ARG_TYPES) == set(EXPECTED_SYMBOLS), "ARG_TYPES symbol set mismatch")
@@ -460,6 +478,7 @@ def run_cpu_selftest(lib_hint: str | None = None) -> int:
         require(counts["sm80_ipc_get_handle"] == 2, "get_handle arity != 2")
         require(counts["sm80_ipc_open_handle"] == 2, "open_handle arity != 2")
         require(counts["sm80_ipc_close_handle"] == 1, "close_handle arity != 1")
+        require(counts["sm80_nv12_island_barrier"] == 4, "island barrier arity != 4")
 
     suite.check("ABI parity: exact parameter count and types match ARG_TYPES", test_arg_types)
 
@@ -545,6 +564,9 @@ def run_cpu_selftest(lib_hint: str | None = None) -> int:
             (3, "kSyncDoneCnt"),
             (4, "kSyncSeq"),
             (5, "kSyncErrFlag"),
+            (6, "kSyncAbortCnt"),
+            (7, "kSyncDedupCnt"),
+            (8, "kSyncDedupOv"),
         ):
             require(f"{name} = {idx}" in cleaned, f"missing sync offset {name} = {idx}")
 
@@ -562,7 +584,7 @@ def run_cpu_selftest(lib_hint: str | None = None) -> int:
         for name in EXPECTED_SYMBOLS:
             require(hasattr(lib, name), f"missing symbol {name} in {candidate}")
 
-    suite.check("compiled library exports all 8 symbols (when present)", test_optional_library_symbols)
+    suite.check("compiled library exports all 9 symbols (when present)", test_optional_library_symbols)
 
     def test_dedup_reference_repeated() -> None:
         host_rows = 777728
@@ -983,6 +1005,22 @@ class HostKVLib:
             )
         )
 
+    def island_barrier(
+        self,
+        local_sync_ptr: int,
+        peer_sync_ptr: int,
+        spin_cycles: int = 0,
+        stream_ptr: int = 0,
+    ) -> int:
+        return int(
+            self.lib.sm80_nv12_island_barrier(
+                self._p(local_sync_ptr),
+                self._p(peer_sync_ptr),
+                ctypes.c_uint64(spin_cycles),
+                self._p(stream_ptr),
+            )
+        )
+
     def dedup_remap(
         self,
         flat_ptr: int,
@@ -1270,6 +1308,18 @@ def run_dedup_gpu_tests(lib: HostKVLib, device, rank: int = 0) -> int:
     for rc in bad_calls:
         require(rc < 0, f"invalid dedup args returned {rc} >= 0")
     report("dedup_remap invalid args fail closed (negative rc)")
+
+    # Island barrier invalid args fail closed (no GPU launch on bad args).
+    probe = torch.zeros((32,), dtype=torch.int32, device=device)
+    bad_island = [
+        lib.island_barrier(0, probe.data_ptr(), 0, 0),
+        lib.island_barrier(probe.data_ptr(), 0, 0, 0),
+        lib.island_barrier(probe.data_ptr() + 1, probe.data_ptr() + 4, 0, 0),
+        lib.island_barrier(probe.data_ptr(), probe.data_ptr() + 2, 0, 0),
+    ]
+    for rc in bad_island:
+        require(rc < 0, f"invalid island barrier args returned {rc} >= 0")
+    report("nv12_island_barrier invalid args fail closed (negative rc)")
 
     return passed
 
@@ -2046,7 +2096,7 @@ def run_multi_gpu_tests(
         # (c) forced overflow max_unique < actual_unique -> gather_dev early exit.
         flat_ov = (torch.arange(4 * topk, dtype=torch.int32) % 200).contiguous()
         flat_ov[::7] = -1
-        _, _, _, cnts_ov = run_prefill_chain(
+        _, _, rem_ov, cnts_ov = run_prefill_chain(
             flat_ov,
             50,
             label="chain overflow",
@@ -2059,7 +2109,119 @@ def run_multi_gpu_tests(
             bool(torch.all(local_staging == 0x5A).item()),
             "overflow chain: gather_dev touched staging on overflow",
         )
-        report("prefill chain: overflow fail-closed gather_dev early exit seq+1")
+        # Overflow remapped_out must be all -1 and bit-identical on all ranks
+        # (including island partners 0<->1, 2<->3) for zero Rank-0/1 divergence.
+        require(
+            bool(torch.all(rem_ov == -1).item()),
+            "overflow chain: remapped_out not all -1 on local rank",
+        )
+        rem_ov_all = [torch.empty_like(rem_ov) for _ in range(world)]
+        dist.all_gather(rem_ov_all, rem_ov)
+        for r in range(world):
+            require(
+                bool(torch.all(rem_ov_all[r] == -1).item()),
+                f"overflow chain: rank {r} remapped_out not all -1",
+            )
+        report(
+            "prefill chain: overflow fail-closed gather_dev early exit seq+1 "
+            "(all-ranks remapped=-1)"
+        )
+
+        # (d) OOB row indices (r >= host_num_rows) must be skipped by claim
+        #     without overflow and mapped to -1 in dedup_remap on every rank.
+        flat_oob = (torch.arange(4 * topk, dtype=torch.int32) % 4000).contiguous()
+        flat_oob[1::11] = host_rows
+        flat_oob[3::17] = host_rows + 12345
+        flat_oob[5::19] = -1
+        valid_oob = (flat_oob >= 0) & (flat_oob < host_rows)
+        nu_oob_expected = int(torch.unique(flat_oob[valid_oob]).numel())
+        _, _, rem_oob, cnts_oob = run_prefill_chain(
+            flat_oob,
+            staging_cap,
+            label="chain oob skipped",
+            expect_ov=0,
+            expect_nu=nu_oob_expected,
+            expect_seq_delta=2,
+        )
+        require(int(cnts_oob[1]) == 0, "oob chain: unexpected overflow")
+        rem_oob_cpu = rem_oob.cpu()
+        oob_pos = flat_oob >= host_rows
+        require(
+            bool(torch.all(rem_oob_cpu[oob_pos] == -1).item()),
+            "oob chain: OOB remapped positions not -1",
+        )
+        require(
+            bool(torch.all(rem_oob_cpu[~valid_oob] == -1).item()),
+            "oob chain: negative positions not -1",
+        )
+        uniq_oob = unique_buf[:nu_oob_expected].cpu()
+        rem_valid_oob = rem_oob_cpu[valid_oob]
+        require(
+            bool(torch.all(rem_valid_oob >= 0).item())
+            and torch.equal(uniq_oob[rem_valid_oob.long()], flat_oob[valid_oob]),
+            "oob chain: valid remap/unique mismatch",
+        )
+        require(
+            torch.equal(
+                local_staging[:nu_oob_expected].cpu(),
+                host_np[uniq_oob.long()],
+            ),
+            "oob chain: staging rows mismatch",
+        )
+        report(
+            f"prefill chain: OOB rows skipped no-overflow, remapped=-1, "
+            f"valid gather bit-exact (unique={nu_oob_expected})"
+        )
+
+        # (e) 2-rank intra-island NV12 barrier: correctness over back-to-back
+        #     generations + latency.
+        dist.barrier()
+        torch.cuda.synchronize(device)
+        island_iters = 10
+        for it in range(island_iters):
+            rc = lib.island_barrier(
+                sync_prefill.data_ptr(),
+                peer_sync_prefill,
+                0,
+                int(torch.cuda.current_stream(device).cuda_stream),
+            )
+            require(rc == 0, f"island barrier iter {it} rc={rc}")
+            torch.cuda.synchronize(device)
+            expected_seq_prefill += 1
+            _read_sync(
+                sync_prefill, expected_seq_prefill, f"island barrier {it}"
+            )
+            dist.barrier()
+        report(
+            f"nv12_island_barrier: {island_iters} generations synchronized "
+            f"bit-exact on rank {rank}"
+        )
+
+        dist.barrier()
+        torch.cuda.synchronize(device)
+        island_bench_iters = 100
+        t0 = time.perf_counter()
+        for _ in range(island_bench_iters):
+            rc = lib.island_barrier(
+                sync_prefill.data_ptr(),
+                peer_sync_prefill,
+                0,
+                int(torch.cuda.current_stream(device).cuda_stream),
+            )
+            require(rc == 0, "island barrier bench rc != 0")
+        torch.cuda.synchronize(device)
+        island_elapsed_us = (time.perf_counter() - t0) * 1e6
+        expected_seq_prefill += island_bench_iters
+        _read_sync(sync_prefill, expected_seq_prefill, "island barrier bench")
+        dist.barrier()
+        if rank == 0:
+            print(
+                f"[PASS] bench nv12_island_barrier: {island_bench_iters} calls in "
+                f"{island_elapsed_us:.1f} us "
+                f"({island_elapsed_us / island_bench_iters:.2f} us/call)",
+                flush=True,
+            )
+        passed += 1
 
         # ------------------------------------------------------------------
         # Bandwidth benchmark (both ranks loop together; kernel barrier pairs)

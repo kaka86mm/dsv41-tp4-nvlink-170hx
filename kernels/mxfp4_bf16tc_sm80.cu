@@ -182,7 +182,7 @@ void mxfp4_bf16tc_moe_kernel(
     int max_m_blocks,
     int num_experts) {
     using Tile = Bf16Tile<BM, FUSE_SWIGLU>;
-    constexpr bool kSqueezeAPtrs = (BM == 64) && (!FUSE_SWIGLU);
+    constexpr bool kSqueezeAPtrs = (BM == 64) && (!FUSE_SWIGLU) && (OPT_BF16TC_BM64_CTAS == 4);
     constexpr int BK = 64;
     constexpr int M_TILES = BM / 16;
     constexpr int N_FRAGMENTS = 4;
@@ -281,7 +281,7 @@ void mxfp4_bf16tc_moe_kernel(
     const int a_c8 = tid & 7;
     const int a_swiz = a_c8 ^ (a_r0 & 7);
     uint32_t a_valid_mask = 0u;
-    const __nv_bfloat16* a_reg_ptrs[kSqueezeAPtrs ? 1 : A_CHUNKS];
+    [[maybe_unused]] const __nv_bfloat16* a_reg_ptrs[kSqueezeAPtrs ? 1 : A_CHUNKS];
     #pragma unroll
     for (int it = 0; it < A_CHUNKS; ++it) {
         const int ar = s_a_row[it * ROWS_PER_COPY + a_r0];
@@ -292,7 +292,7 @@ void mxfp4_bf16tc_moe_kernel(
     }
     const uint32_t s_A_dst0 =
         smem_u32(reinterpret_cast<uint16_t*>(pipe_base) + a_r0 * BK + (a_swiz << 3));
-    const __nv_bfloat16* A_k = A + (a_c8 << 3);
+    [[maybe_unused]] const __nv_bfloat16* A_k = A + (a_c8 << 3);
 
     const int b_kt_sub = warp_id >> 1;
     const int b_ns = warp_id & 1;
@@ -539,7 +539,7 @@ static int ensure_bf16tc_attrs(int dev, bool stream_capturing) {
         return 0;
     }
     if (stream_capturing) return 0;
-    constexpr int smem = Bf16Tile<BM>::shared_bytes;
+    constexpr int smem = Bf16Tile<BM, FUSE_SWIGLU>::shared_bytes;
     if (cudaFuncSetAttribute(
             mxfp4_bf16tc_moe_kernel<BM, FUSE_SWIGLU, Prescaled>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
@@ -599,7 +599,7 @@ static int launch_bf16tc_moe(
     }
 
     mxfp4_bf16tc_moe_kernel<BM, FUSE_SWIGLU, Prescaled>
-        <<<grid, Bf16Tile<BM>::threads, Bf16Tile<BM>::shared_bytes, stream>>>(
+        <<<grid, Bf16Tile<BM, FUSE_SWIGLU>::threads, Bf16Tile<BM, FUSE_SWIGLU>::shared_bytes, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(A),
             reinterpret_cast<const uint4*>(B_marlin),
             reinterpret_cast<const uint8_t*>(S_marlin),
@@ -613,6 +613,130 @@ static int launch_bf16tc_moe(
     // cudaPeekAtLastError (not cudaGetLastError) keeps sticky errors raised by
     // unrelated earlier ops visible to the caller.
     return (cudaPeekAtLastError() == cudaSuccess) ? 0 : -2;
+}
+
+__device__ __forceinline__ int warp_inclusive_scan(int v) {
+    const int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int n = __shfl_up_sync(0xFFFFFFFFu, v, off);
+        if (lane >= off) v += n;
+    }
+    return v;
+}
+
+// Track #7: single-CTA deterministic CUDA-Graph-safe hybrid align for Pure TP=4.
+// Splits slots per expert into `sm` (0 < cnt <= thresh, block size sm_bs) and
+// `lg` (cnt > thresh, block size lg_bs). Shared: 4*512+2 int32 = 8200 B.
+__global__ __launch_bounds__(512, 1)
+void sm80_align_hybrid_tp4_kernel(
+    const int32_t* __restrict__ topk_ids,
+    int slots,
+    int num_experts,
+    int thresh,
+    int sm_bs,
+    int lg_bs,
+    int32_t* __restrict__ sorted_sm,
+    int32_t* __restrict__ eids_sm,
+    int32_t* __restrict__ ntpp_sm,
+    int32_t* __restrict__ sorted_lg,
+    int32_t* __restrict__ eids_lg,
+    int32_t* __restrict__ ntpp_lg) {
+    __shared__ int32_t s_buf[4 * 512 + 2];
+    int32_t* s_cnt = s_buf;
+    int32_t* s_off_sm = s_buf + 512;
+    int32_t* s_off_lg = s_buf + 1024;
+    int32_t* s_cur = s_buf + 1536;
+    int32_t* s_tot = s_buf + 2048;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+
+    // Pass 1: count valid expert occurrences in shared memory.
+    if (tid < num_experts) s_cnt[tid] = 0;
+    __syncthreads();
+    for (int i = tid; i < slots; i += 512) {
+        const int e = topk_ids[i];
+        if (static_cast<unsigned>(e) < static_cast<unsigned>(num_experts)) {
+            atomicAdd(&s_cnt[e], 1);
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: block-wide exclusive prefix over padded sm/lg token counts.
+    const int c = (tid < num_experts) ? s_cnt[tid] : 0;
+    const int sm_pad =
+        (c > 0 && c <= thresh) ? (((c + sm_bs - 1) / sm_bs) * sm_bs) : 0;
+    const int lg_pad =
+        (c > thresh) ? (((c + lg_bs - 1) / lg_bs) * lg_bs) : 0;
+
+    const int sm_inc = warp_inclusive_scan(sm_pad);
+    if (lane == 31) s_cur[wid] = sm_inc;
+    __syncthreads();
+    if (wid == 0) {
+        int w = (lane < 16) ? s_cur[lane] : 0;
+        w = warp_inclusive_scan(w);
+        if (lane < 16) s_cur[lane] = w;
+        if (lane == 15) s_tot[0] = w;
+    }
+    __syncthreads();
+    const int sm_excl = sm_inc - sm_pad + ((wid > 0) ? s_cur[wid - 1] : 0);
+    __syncthreads();
+
+    const int lg_inc = warp_inclusive_scan(lg_pad);
+    if (lane == 31) s_cur[wid] = lg_inc;
+    __syncthreads();
+    if (wid == 0) {
+        int w = (lane < 16) ? s_cur[lane] : 0;
+        w = warp_inclusive_scan(w);
+        if (lane < 16) s_cur[lane] = w;
+        if (lane == 15) s_tot[1] = w;
+    }
+    __syncthreads();
+    const int lg_excl = lg_inc - lg_pad + ((wid > 0) ? s_cur[wid - 1] : 0);
+    __syncthreads();
+
+    if (tid < num_experts) {
+        s_off_sm[tid] = sm_excl;
+        s_off_lg[tid] = lg_excl;
+        if (c > 0 && c <= thresh) {
+            const int blks = (c + sm_bs - 1) / sm_bs;
+            const int b0 = sm_excl / sm_bs;
+            for (int k = 0; k < blks; ++k) eids_sm[b0 + k] = tid;
+            s_cur[tid] = sm_excl;
+        } else if (c > thresh) {
+            const int blks = (c + lg_bs - 1) / lg_bs;
+            const int b0 = lg_excl / lg_bs;
+            for (int k = 0; k < blks; ++k) eids_lg[b0 + k] = tid;
+            s_cur[tid] = lg_excl;
+        } else {
+            s_cur[tid] = 0;
+        }
+    }
+    __syncthreads();
+
+    const int total_sm = s_tot[0];
+    const int total_lg = s_tot[1];
+    if (tid == 0) {
+        *ntpp_sm = total_sm;
+        *ntpp_lg = total_lg;
+    }
+    for (int i = tid; i < total_sm; i += 512) sorted_sm[i] = slots;
+    for (int i = tid; i < total_lg; i += 512) sorted_lg[i] = slots;
+    __syncthreads();
+
+    // Pass 3: scatter slot indices into their bucket (valid values only).
+    for (int i = tid; i < slots; i += 512) {
+        const int e = topk_ids[i];
+        if (static_cast<unsigned>(e) < static_cast<unsigned>(num_experts)) {
+            const int pos = atomicAdd(&s_cur[e], 1);
+            if (s_cnt[e] <= thresh) {
+                sorted_sm[pos] = i;
+            } else {
+                sorted_lg[pos] = i;
+            }
+        }
+    }
 }
 
 }  // namespace opt_bf16tc
@@ -693,6 +817,37 @@ int opt_mxfp4_bf16tc_w2(
             default: return -3;
         }
     }
+}
+
+int sm80_align_hybrid_tp4(
+    const int32_t* topk_ids,
+    int slots,
+    int num_experts,
+    int thresh,
+    int sm_bs,
+    int lg_bs,
+    int32_t* sorted_sm,
+    int32_t* eids_sm,
+    int32_t* ntpp_sm,
+    int32_t* sorted_lg,
+    int32_t* eids_lg,
+    int32_t* ntpp_lg,
+    int64_t stream_ptr) {
+    if (topk_ids == nullptr || sorted_sm == nullptr || eids_sm == nullptr ||
+        ntpp_sm == nullptr || sorted_lg == nullptr || eids_lg == nullptr ||
+        ntpp_lg == nullptr) {
+        return -1;
+    }
+    if (slots < 0 || slots > 4096) return -1;
+    if (num_experts < 1 || num_experts > 512) return -1;
+    if (thresh < 0) return -1;
+    if (!(sm_bs == 8 || sm_bs == 16)) return -1;
+    if (!(lg_bs == 16 || lg_bs == 32 || lg_bs == 64)) return -1;
+    auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    opt_bf16tc::sm80_align_hybrid_tp4_kernel<<<1, 512, 0, stream>>>(
+        topk_ids, slots, num_experts, thresh, sm_bs, lg_bs,
+        sorted_sm, eids_sm, ntpp_sm, sorted_lg, eids_lg, ntpp_lg);
+    return (cudaPeekAtLastError() == cudaSuccess) ? 0 : -2;
 }
 
 }  // extern "C"

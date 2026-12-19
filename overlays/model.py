@@ -3559,6 +3559,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         previous_post = mhc_post_tilelang(
                             hidden_states, residual, post_mix, res_mix
                         )
+                        # Release ~200 MiB (residual 160 MiB + hidden_states 40 MiB at M=4096)
+                        # before layer.engram allocates its 200 MiB wkv all-gather output.
+                        del hidden_states, residual, post_mix, res_mix
                         if capture_aux:
                             aux_hidden_by_layer[idx] = previous_post.mean(dim=1)
                         residual = layer.engram(
@@ -3566,7 +3569,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                             engram_hashes[:, layer.engram.layer_hash_index],
                             engram_mask,
                         )
-                        del previous_post, hidden_states, post_mix, res_mix
+                        del previous_post
                         post_mix, res_mix, x_in, attn_pre = mhc_pre_fn(
                             residual,
                             layer.hc_attn_fn,

@@ -2,6 +2,49 @@
 
 All notable changes to this project are documented in this file.
 
+## [v0.6.0] — 2026-12-19
+
+### Added
+- **Hybrid TP=4 Split-Hot/Cold MoE (`VLLM_OPT_TP4_HYBRID_MOE=1`, [`kernels/mxfp4_bf16tc_sm80.cu`](kernels/mxfp4_bf16tc_sm80.cu), [`overlays/dsv4_mxfp4_decode.py`](overlays/dsv4_mxfp4_decode.py), [`verification/patch_tp4_hybrid_moe.py`](verification/patch_tp4_hybrid_moe.py))**:
+  - Adds the 13th kernel `sm80_align_hybrid_tp4_kernel` (`22` regs, `0 B stack / 0 B spill`), partitioning decode experts into cold (`count < 16` → `dsv4_mxfp4_decode` `dec2`) and hot (`count >= 16` → zero-spill `BF16-TC BM=32`) dispatched concurrently across auxiliary CUDA streams (`MIN_M=128, THRESH=16, BM=32, CONCURRENT=1`, `+20 MiB` CUDA graph pool).
+  - Verified on GPU-0 (`verification/bench_bf16tc_occ.py --hybrid-bench`): **`6/6` wins** (`1.08–1.185×` @ `M=128`, `1.001–1.054×` @ `M=192`, `cos >= 0.999994`). Live 1-variable A/B (`hyb0 → hyb1`) slashes `C=32` step time by **`-1.30 to -2.45 ms`**: `counting C=32` jumps to **`4,433.1 tok/s (41.89 ms, +5.6%)`** @ `T=0.0` and **`4,334.0 tok/s (42.72 ms, +5.3%)`** @ `T=1.0, p=0.95`.
+- **170HX-Swept TP=4 Dense `KSPLIT_NOBAR` & `ksplit_nobarrier_split` Dispatch (`VLLM_OPT_TP4_KSPLIT_NOBAR=1`, [`overlays/dsv41_dense_mxfp8.py`](overlays/dsv41_dense_mxfp8.py), [`verification/sweep_dense_ksplit.py`](verification/sweep_dense_ksplit.py), [`verification/patch_dense_tp4_ksplit.py`](verification/patch_dense_tp4_ksplit.py))**:
+  - Empirical GPU-0 sweep on CMP 170HX (`benchmarks/results/tp4-270w-1214-v060-dense-ksplit.json`) unlocks lock-free `ksplit_nobarrier_split` (`cfg ∈ {32, 42, 62, 82}`) for `(1280, 12288)` (**`3.67×–6.10×`**, `M=24: 101.48 → 16.62 µs`) plus tuned `ksplit_nobar` for `(2048, 5120)`, `(1280, 8192)`, `(576, 5120)`, and `swiglu` (`1.04×–1.38×`, all `cos = 1.0`, exhaustive `M=1..64` PASS), lifting `counting C=8` **`+4.5% to +6.5%`** (`2,613.7 / 2,618.6 tok/s`, `17.82 / 17.78 ms`).
+- **Zero-VRAM `HierNv12` `hier_ag_h1_4` Indexer AllGather (`VLLM_HIER_AG_H1=1`, [`overlays/host_shm_all_reduce.py`](overlays/host_shm_all_reduce.py), [`overlays/ampere_indexer.py`](overlays/ampere_indexer.py), [`verification/patch_hier_v9_ext.py`](verification/patch_hier_v9_ext.py))**:
+  - Adds 3 zero-spill `hier_ag_h1_4` instantiations (`48` regs, `4 B` smem, `0 B spill`) with dedicated `4 × 128 KiB` isolated ping-pong IPC/host slots (`0.5 MiB/GPU`), accelerating indexer top-k AllGather by **`1.81×–1.92×`** on 4-GPU A/B (`96 KB: 70.59 → 36.77 µs`, `122.9 KB: 73.49 → 40.58 µs`, exact `bd == 0`).
+- **Varlen Grouped `paged_mqa_logits`, `C=1` TP=4 Indexer Row Sharding, & Multi-Request Compact Reader ([`overlays/ampere_indexer.py`](overlays/ampere_indexer.py), [`overlays/mqa_logits.py`](overlays/mqa_logits.py), [`verification/patch_indexer_v060.py`](verification/patch_indexer_v060.py))**:
+  - `VLLM_DSV41_INDEXER_VARLEN_GROUP=1`, `VLLM_DSV41_INDEXER_C1_SHARD=1`, `VLLM_DSV41_INDEXER_READER_COMPACT_MULTIREQ=1`: deduplicates varlen shared-memory query decode (`group=6`), shards `C=1` indexer across TP=4, and supports multi-request `row_req_ids` in compact candidate prefill reader (**`2.48×`** @ 120K `rows=48`, `1.172 → 0.473 ms`, `6/6` GPU bit-exact `max_abs = 0.0`).
+- **LMCache Local-Covered Lookup Short-Circuit + `end_session` Bypass (`VLLM_LMCACHE_SKIP_LOCAL_COVERED_LOOKUP=1`, [`overlays/lmcache_mp_connector.py`](overlays/lmcache_mp_connector.py), [`verification/patch_lmcache_shortcircuit.py`](verification/patch_lmcache_shortcircuit.py))**:
+  - Skips synchronous LMCache ZMQ `lookup` AND `end_session` RPCs when all prefix blocks are already covered in local GPU + HostKV tiers (`0` `Session ... not found` warnings), slashing 120K warm TTFT by **`-14.4% to -33.8%`** (`C=1: 0.65 → 0.56 s`, `C=8: 1.87–2.05 → 1.48–1.59 s`, `C=32: 5.83–6.34 → 4.20–4.65 s`).
+- **HostKV Intra-Island NV12 Publish Barrier (`VLLM_DSV41_HOST_KV_NV12_PUBLISH_BARRIER=1`, [`kernels/hostkv_sm80_kernels.cu`](kernels/hostkv_sm80_kernels.cu), [`overlays/host_kv_offload.py`](overlays/host_kv_offload.py))**:
+  - Adds the 10th HostKV kernel `nv12_island_barrier_kernel` (`14` regs, `4 B` smem, `0 B spill`, **`17.56 µs/call`** on 4-GPU test) to synchronize island partners inside `publish_compressed_records` without cross-socket barriers, boosting `256K` (`333K` tok) cold prefill **`+2.34% to +3.54%`** (`11,858.2 → 12,135.9` warm / **`12,277.8 tok/s`** cool).
+
+### Hardening & Bug Fixes (`v0.5.0` Deep-Review + Peak-VRAM Fix)
+- **`C=32` 120K Peak-VRAM OOM Fix (`overlays/model.py`, `L3559–L3571`)**: Moving `del hidden_states, residual, post_mix, res_mix` immediately after `mhc_post_tilelang` and **before** `layer.engram(...)` reclaims **`~200 MiB/GPU`** before `engram.wkv` allocates its `200 MiB` AllGather output during simultaneous LMCache-short-circuited `M=4096` warm-admission bursts — achieving **`0` OOM / `0` `expandable_segments` warnings** while preserving `VLLM_KV_CACHE_MEMORY=1600000000` (`3.46M–7.64M` active KV).
+- **HostKV P0/P1 Hardening ([`kernels/hostkv_sm80_kernels.cu`](kernels/hostkv_sm80_kernels.cu), [`overlays/host_kv_offload.py`](overlays/host_kv_offload.py))**:
+  - `prefill_gather_nv12_split_dev_kernel` bounds-checks OOB indices and symmetrically remaps overflow rows to `-1` across all 4 ranks (verified `33/33` 4-GPU PASS).
+  - Fixed `exit_barrier` last-CTA release ordering + transfer race and added top-of-`entry_barrier` fast-abort on sticky `kSyncErrFlag`; overlay checks sticky errors periodically outside graph capture (`VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY=256`) and raises `RuntimeError` fail-closed instead of rank-local disable deadlocks.
+  - Added L20 `math.lcm` staging alignment, `force_oneshot=True` on decode tier-B overflow, 64 MiB staging uncap with `N==0` IPC pointer preservation, and `2x NUMA-mirrored` startup logging (`59/59` CPU selftest PASS).
+- **BF16-TC & `H2_INT6` Cleanup**: Unified `kSqueezeAPtrs` / `Bf16Tile<BM, FUSE_SWIGLU>` / `[[maybe_unused]]` in `mxfp4_bf16tc_sm80.cu`; accepted `None/False/True/0/1/2` for `use_int8` and logged `quant=int6` on startup in `host_shm_all_reduce.py`.
+
+### Honest Negatives Kept OFF (Env-Gated, Documented)
+- **`VLLM_HIER_V9_FLAT_INT6=0`** (`hier_v9_flat_int6_post_collapse<0/1>`, `94/95` regs, `0 B spill`): 4-GPU A/B measured `70.75 → 76.06 µs` (`0.930×`) at `M <= 6` because `M <= 6` is 2-barrier latency-bound, not bandwidth-bound. Kept OFF by default.
+- **`VLLM_DSV41_COST_MS_FUSED=tp4`** (stock `tp4_fused` policy, **NOT** `tp4_nv12` and **NOT** `0`): Live A/B proved `tp4_nv12` (`k=2→3` slope `1.211→1.375`) over-drafted `prose C=32` (`-4.5%`), while explicit `0` overrode `VLLM_DSV41_OPT_PROFILE=auto` down to single-GPU `COST_MS_BASE` (`-11.6%`). Setting explicit `tp4` locks `prose C=32` into uniform `k=2` full graphs (`37.57–39.77 ms`).
+
+### Benchmarks (`v0.6.0` vs `v0.5.0`, `DeepSeek-V4.1-Flash-1214`, `270W`, `HostKV=1`, `running=0->0`)
+- **Short-Context Decode (`max_tokens=500`, `25/27` tok/s wins vs `v0.5.0`, `9/9` on `C=32`, `9/9` code, `9/9` prose)**:
+  - `C=32`: `counting` **`4,433.1 tok/s (41.89 ms, +5.6% / -2.34 ms)`** @ `T=0.0`, **`4,357.4 (42.67 ms, +5.2%)`** @ `T=1.0, p=1.0`, **`4,334.0 (42.72 ms, +5.3% / -2.05 ms)`** @ `T=1.0, p=0.95`; `code` **`2,989.9 (45.88 ms, -2.23 ms)`** @ `T=0.0`, **`2,512.3 (53.03 ms, +4.4% / -2.45 ms)`** @ `T=1.0, p=0.95`; `prose` **`1,935.9 (39.77 ms)`** @ `T=0.0`, **`1,839.8 (39.68 ms, +1.9% / -1.30 ms)`** @ `T=1.0, p=0.95`, **`1,833.7 (37.57 ms, +2.4% / -1.91 ms)`** @ `T=1.0, p=1.0`.
+  - `C=8`: `counting` **`2,613.7 (17.82 ms, +4.5%)`** @ `T=0.0` & **`2,618.6 (17.78 ms, +6.5% / -1.16 ms)`** @ `T=1.0, p=0.95`; `code` **`1,693.1 (21.74 ms, +2.9%)`** @ `T=0.0` & **`1,405.8 (22.88 ms, +2.0% / -0.86 ms)`** @ `T=1.0, p=0.95`; `prose` **`1,004.7`** @ `T=0.0` & **`924.3 (19.85 ms, -0.98 ms)`** @ `T=1.0, p=0.95`.
+  - `C=1`: `counting` **`607.1 (9.68 ms)`** @ `T=1.0, p=1.0` & **`600.1 (9.79 ms)`** @ `T=1.0, p=0.95`; `code` breaks sub-10 ms at **`463.5 (9.89 ms)`** @ `T=0.0` & **`434.5 (9.92 ms)`** @ `T=1.0, p=1.0`; `prose` hits **`274.1 (9.30 ms, +4.6%)`** @ `T=0.0` & **`275.7 (9.54 ms, +4.5%)`** @ `T=1.0, p=0.95`.
+- **120K Pure Concurrent Decode + Warm TTFT (`32 × 119K = 3,817,433` unique active KV, `99.5–99.6%` hit, `0` preemptions)**:
+  - `C=32`: `counting` **`3,576.6 (51.96 ms, +2.7%)`** @ `T=0.0` & **`3,541.4 (52.43 ms, +2.0%, TTFT 4.50 s / -25.0%)`** @ `T=1.0, p=0.95`; `code` **`2,056.2 (48.92 ms / med 40.78, TTFT 4.20 s / -33.8%)`** @ `T=0.0` & **`1,914.1 (med 42.12, TTFT 4.34 s / -25.6%)`** @ `T=1.0, p=0.95`; `prose` **`1,606.4 (44.91 ms / med 41.59, TTFT 4.65 s / -20.9%)`** @ `T=1.0, p=0.95`.
+  - `C=8` (`T=1.0, p=0.95`): `counting` **`2,156.9 (21.57 ms, +2.9%, TTFT 1.54 s / -25.0%)`**, `code` **`1,067.1 (+1.6%, TTFT 1.59 s / -20.9%)`**, `prose` **`809.6 (+0.6%, TTFT 1.48 s / -20.9%)`**.
+  - `C=1` (`T=1.0, p=0.95`): `counting` **`524.0 (11.22 ms, +2.2%, TTFT 0.56 s / -14.4%)`**, `code` **`273.5 (10.94 ms, TTFT 0.56 s)`**, `prose` **`223.4 (10.76 ms, TTFT 0.60 s)`**.
+- **Cold Prefill (`cached_tokens=0`, `running=0->0`, `HYBRID_MOE` is decode-only `M <= 192`)**:
+  - Final `v0.6.0` (post-decode warm): `32K` `14,811.8`, `64K` `14,122.5`, `128K` **`13,496.5`** (`+0.8%`), `256K` **`12,135.9`** (**`+2.3%`**), `32×119K` prime `13,928.0 tok/s` (`3.82M` tok, `0` preemptions).
+  - Pre-decode cool ablation (`hyb0`, identical prefill path): `32K` **`15,100.3`** (`+1.2%`), `64K` **`14,415.3`** (`+1.1%`), `128K` **`13,625.7`** (`+1.7%`), `256K` **`12,277.8 tok/s`** (**`+3.5%`**), `32×118K` prime `14,026.7 tok/s`.
+- **Quality & Hardware Health**: **`8/8` live gates PASS** (147K cold needle `13,804–14,182 tok/s`, 147K warm reuse `0.64–0.66 s / 99.6%`, native vision, 3-tool parallel calling, structured JSON, seeded `T=1.0` determinism), **`55/55`** compiled custom SM80 kernels (`51` active) at **`0 B stack / 0 B spill`**, idle free VRAM `1,119–1,171 MiB/GPU`, `0` LMCache `Session not found` warnings, `48/48` NVLink active (`replay=0, recovery=0` delta), `0` OOM, `0` Xids, `0` preemptions.
+
 ## [v0.5.0] — 2026-12-18
 
 ### Added
@@ -28,9 +71,9 @@ All notable changes to this project are documented in this file.
   - `256K` (`332.9K`): `11,502.4 →` **`11,858.2 tok/s`** (`28.073 s`, **`+3.1%`**)
   - `32 × 118K` concurrent priming (`3.76M` unique tokens, `wave=4`): `13,575.0 →` **`14,069.2 tok/s`** (`267.6 s`, **`+3.6%`**, `0` preemptions)
 - **Short-Context Decode (`max_tokens=500`)**:
-  - `C=1` **breaks sub-10 ms across all `counting` & `prose` modes with `HostKV=1`**: `counting` **`607.4 tok/s (9.68 ms)`** @ `T=0.0` (`-0.32 ms`) & **`591.2 tok/s (9.94 ms)`** @ `T=1.0, p=0.95` (`-0.33 ms`, **`+3.3%`**); `code` **`458.0 tok/s (10.11 ms)`** (`+4.3%`); `prose` **`263.9 tok/s (9.76 ms)`** @ `T=1.0, p=0.95` (`-0.41 ms`, **`+5.2%`**).
+  - `C=1` **breaks sub-10 ms across all `counting` & `prose` modes with `HostKV=1`**: `counting` **`607.4 tok/s (9.68 ms)`** @ `T=0.0` (`-0.32 ms`) & **`591.2 tok/s (9.94 ms)`** @ `T=1.0, p=0.95` (`-0.33 ms`, **`+3.3%`**); `code` **`458.0 tok/s (10.11 ms)`** @ `T=0.0` (`+4.3%`); `prose` **`263.9 tok/s (9.76 ms)`** @ `T=1.0, p=0.95` (`-0.41 ms`, **`+5.2%`**).
   - `C=8`: `code` **`1,645.3 tok/s (21.77 ms)`** @ `T=0.0` (`+4.9%`, `-1.08 ms`) & **`1,378.2 tok/s (23.74 ms)`** @ `T=1.0, p=0.95` (`+3.6%`); `prose` **`1,003.6 tok/s (20.18 ms)`** @ `T=0.0` (`+5.1%`, `-1.74 ms`).
-  - `C=32`: `counting` **`4,197.6 tok/s (44.23 ms)`** @ `T=0.0` (`+0.7%`); `code` **`2,946.1 tok/s (48.11 ms)`** (`-1.05 ms`); `prose` **`1,935.2 tok/s (39.03 ms)`** (`+1.9%`, `-1.79 ms`) & **`1,805.3 tok/s`** @ `T=1.0, p=0.95`.
+  - `C=32`: `counting` **`4,197.6 tok/s (44.23 ms)`** @ `T=0.0` (`+0.7%`); `code` **`2,946.1 tok/s (48.11 ms)`** @ `T=0.0` (`-1.05 ms`); `prose` **`1,935.2 tok/s (39.03 ms)`** @ `T=0.0` (`+1.9%`, `-1.79 ms`) & **`1,805.3 tok/s`** @ `T=1.0, p=0.95`.
 - **120K Pure Concurrent Decode (`3.76M` unique HostKV, `99.2–99.4%` hit, `0` preemptions)**:
   - `C=1` (`T=1.0, p=0.95`): `counting` **`512.8`** (`11.46 ms`, `-0.23 ms`), `code` **`316.2`** (`11.21 ms`, **`+5.3%`**), `prose` **`225.0`** (`11.00 ms`, `-0.46 ms` step).
   - `C=8` (`T=1.0, p=0.95`): `counting` **`2,095.9`** (`22.13 ms`), `code` **`1,050.4`** (**`+7.5%`**), `prose` **`804.4`** (`23.38 ms`, `-0.50 ms` step).

@@ -19,18 +19,22 @@ import ctypes
 import importlib.util
 import os
 import re
+import struct
 import sys
 from pathlib import Path
 
 import torch
 
 HERE = Path(__file__).resolve().parent
-CU_PATH = HERE.parent / "kernels" / "mxfp4_bf16tc_sm80.cu"
-PATCH_PATH = HERE.parent / "overlays" / "marlin_moe.py"
-
-E2M1_VALUES = (
-    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
-    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+CU_PATH = (
+    HERE / "mxfp4_bf16tc_sm80.cu"
+    if (HERE / "mxfp4_bf16tc_sm80.cu").is_file()
+    else HERE.parent / "kernels" / "mxfp4_bf16tc_sm80.cu"
+)
+PATCH_PATH = (
+    HERE / "patch_track_b_v2.py"
+    if (HERE / "patch_track_b_v2.py").is_file()
+    else HERE.parent / "overlays" / "marlin_moe.py"
 )
 
 DENSE_SHAPES = (
@@ -41,6 +45,130 @@ DENSE_SHAPES = (
     (5120, 1152),
     (576, 5120),
 )
+
+
+HYBRID_ARG_TYPES = [
+    "c_void_p", "c_int", "c_int", "c_int", "c_int", "c_int",
+    "c_void_p", "c_void_p", "c_void_p",
+    "c_void_p", "c_void_p", "c_void_p", "c_int64",
+]
+
+
+def _hybrid_argtypes():
+    return [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+    ]
+
+
+def simulate_align_hybrid(topk_ids, num_experts, thresh, sm_bs, lg_bs):
+    """Pure-Python reference for sm80_align_hybrid_tp4."""
+    slots = len(topk_ids)
+    counts = [0] * num_experts
+    for e in topk_ids:
+        if 0 <= e < num_experts:
+            counts[e] += 1
+    sorted_sm, eids_sm, off_sm = [], [], [0] * num_experts
+    sorted_lg, eids_lg, off_lg = [], [], [0] * num_experts
+    cur_sm = 0
+    cur_lg = 0
+    for e, c in enumerate(counts):
+        if 0 < c <= thresh:
+            blks = (c + sm_bs - 1) // sm_bs
+            off_sm[e] = cur_sm
+            eids_sm.extend([e] * blks)
+            sorted_sm.extend([slots] * (blks * sm_bs))
+            cur_sm += blks * sm_bs
+        elif c > thresh:
+            blks = (c + lg_bs - 1) // lg_bs
+            off_lg[e] = cur_lg
+            eids_lg.extend([e] * blks)
+            sorted_lg.extend([slots] * (blks * lg_bs))
+            cur_lg += blks * lg_bs
+    cur_sm_pos = off_sm[:]
+    cur_lg_pos = off_lg[:]
+    for i, e in enumerate(topk_ids):
+        if 0 <= e < num_experts:
+            if counts[e] <= thresh:
+                sorted_sm[cur_sm_pos[e]] = i
+                cur_sm_pos[e] += 1
+            else:
+                sorted_lg[cur_lg_pos[e]] = i
+                cur_lg_pos[e] += 1
+    return sorted_sm, eids_sm, cur_sm, sorted_lg, eids_lg, cur_lg
+
+
+def verify_hybrid_layout(topk_ids, num_experts, thresh, sm_bs, lg_bs,
+                         sorted_sm, eids_sm, ntpp_sm, sorted_lg, eids_lg, ntpp_lg):
+    """Return list of mismatches; empty means exact layout match."""
+    errs = []
+    slots = len(topk_ids)
+    counts = [0] * num_experts
+    for e in topk_ids:
+        if 0 <= e < num_experts:
+            counts[e] += 1
+    expected = {}
+    for i, e in enumerate(topk_ids):
+        if 0 <= e < num_experts:
+            expected.setdefault(e, []).append(i)
+
+    sm_flat = [int(v) for v in sorted_sm]
+    lg_flat = [int(v) for v in sorted_lg]
+    e_sm = [int(v) for v in eids_sm]
+    e_lg = [int(v) for v in eids_lg]
+    ntpp_s = int(ntpp_sm)
+    ntpp_l = int(ntpp_lg)
+
+    exp_sm_tot = sum(((c + sm_bs - 1) // sm_bs) * sm_bs for c in counts if 0 < c <= thresh)
+    exp_lg_tot = sum(((c + lg_bs - 1) // lg_bs) * lg_bs for c in counts if c > thresh)
+    exp_sm_blk = sum((c + sm_bs - 1) // sm_bs for c in counts if 0 < c <= thresh)
+    exp_lg_blk = sum((c + lg_bs - 1) // lg_bs for c in counts if c > thresh)
+    if ntpp_s != exp_sm_tot or ntpp_l != exp_lg_tot:
+        errs.append(f"ntpp mismatch sm={ntpp_s}/{exp_sm_tot} lg={ntpp_l}/{exp_lg_tot}")
+    if len(sm_flat) != exp_sm_tot or len(lg_flat) != exp_lg_tot:
+        errs.append(f"sorted len mismatch sm={len(sm_flat)}/{exp_sm_tot} lg={len(lg_flat)}/{exp_lg_tot}")
+    if len(e_sm) != exp_sm_blk or len(e_lg) != exp_lg_blk:
+        errs.append(f"eids len mismatch sm={len(e_sm)}/{exp_sm_blk} lg={len(e_lg)}/{exp_lg_blk}")
+    if errs:
+        return errs
+
+    for bucket, flat, eids, bs, pred in (
+        ("sm", sm_flat, e_sm, sm_bs, lambda c: 0 < c <= thresh),
+        ("lg", lg_flat, e_lg, lg_bs, lambda c: c > thresh),
+    ):
+        pos = 0
+        bi = 0
+        seen = 0
+        for e in range(num_experts):
+            c = counts[e]
+            if not pred(c):
+                continue
+            blks = (c + bs - 1) // bs
+            if eids[bi:bi + blks] != [e] * blks:
+                errs.append(f"{bucket}: eids mismatch at e={e}")
+                return errs
+            bi += blks
+            chunk = flat[pos:pos + blks * bs]
+            vals = [v for v in chunk if v != slots]
+            if len(vals) != c:
+                errs.append(f"{bucket}: count mismatch at e={e}: {len(vals)} != {c}")
+                return errs
+            if sorted(vals) != sorted(expected[e]):
+                errs.append(f"{bucket}: slot set mismatch at e={e}")
+                return errs
+            if chunk[c:] != [slots] * (blks * bs - c):
+                errs.append(f"{bucket}: padding not sentinel at e={e}")
+                return errs
+            if len(set(vals)) != len(vals):
+                errs.append(f"{bucket}: duplicate slot at e={e}")
+                return errs
+            seen += len(vals)
+            pos += blks * bs
+        if pos != len(flat) or bi != len(eids):
+            errs.append(f"{bucket}: trailing mismatch pos={pos}/{len(flat)} bi={bi}/{len(eids)}")
+    return errs
 
 
 # ---------------------------------------------------------------------------
@@ -144,10 +272,12 @@ def _parse_c_args(body: str, name: str) -> list[str]:
     for raw in args_text.split(","):
         arg = raw.strip()
         arg = re.sub(r"\s+[A-Za-z_][A-Za-z0-9_]*$", "", arg).strip()
-        if "void" in arg and "*" in arg:
+        if "*" in arg:
             out.append("c_void_p")
-        elif arg == "int":
+        elif arg in ("int", "int32_t"):
             out.append("c_int")
+        elif arg == "int64_t":
+            out.append("c_int64")
         elif arg == "float":
             out.append("c_float")
         else:
@@ -181,9 +311,9 @@ def _parse_patch_argtypes(text: str, name: str) -> list[str]:
     return out
 
 
-def tile_stats(bm: int, ctas64: int = 4) -> dict[str, int]:
+def tile_stats(bm: int, ctas64: int = 4, fuse_swiglu: bool = False) -> dict[str, int]:
     threads = 128
-    min_ctas = ctas64 if bm == 64 else 4
+    min_ctas = (3 if fuse_swiglu else ctas64) if bm == 64 else 4
     stages = 3 if bm == 64 else 4
     meta_bytes = ((bm * 12 + (bm // 16) * 4 + 127) // 128) * 128
     a_bytes = bm * 64 * 2
@@ -207,8 +337,10 @@ def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PA
     cu = open(cu_path, "r", encoding="utf-8").read()
     patch = open(patch_path, "r", encoding="utf-8").read()
     errors: list[str] = []
+    n_checks = [0]
 
     def check(cond: bool, msg: str) -> None:
+        n_checks[0] += 1
         if not cond:
             errors.append(msg)
 
@@ -240,11 +372,29 @@ def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PA
         check(tok in cu, f"expected register-squeezed symbol {tok} missing")
     check("s_off1" not in cu, "s_off1 live register should be removed")
 
+    # 2b. P1-7 / P2-2 / P2-4 source checks.
+    check(re.search(
+        r"kSqueezeAPtrs\s*=\s*\(\s*BM\s*==\s*64\s*\)\s*&&\s*\(\s*!FUSE_SWIGLU\s*\)\s*&&\s*\(\s*OPT_BF16TC_BM64_CTAS\s*==\s*4\s*\)",
+        cu) is not None,
+        "kSqueezeAPtrs must require BM==64 && !FUSE_SWIGLU && OPT_BF16TC_BM64_CTAS==4")
+    check(re.search(r"Bf16Tile<BM>\s*::", cu) is None,
+          "Bf16Tile<BM> must be Bf16Tile<BM, FUSE_SWIGLU>")
+    check(re.search(r"\[\[maybe_unused\]\]\s+const\s+__nv_bfloat16\*\s+a_reg_ptrs", cu) is not None,
+          "a_reg_ptrs must be [[maybe_unused]]")
+    check(re.search(r"\[\[maybe_unused\]\]\s+const\s+__nv_bfloat16\*\s+A_k", cu) is not None,
+          "A_k must be [[maybe_unused]]")
+
     # 3. SMEM arithmetic.
     stats = {bm: tile_stats(bm) for bm in (16, 32, 64)}
+    stats_w13_64 = tile_stats(64, fuse_swiglu=True)
     check(stats[64]["shared_bytes"] == 38528,
           f"BM=64 shared_bytes expected 38528, got {stats[64]['shared_bytes']}")
     check(stats[64]["min_ctas"] == 4, "BM=64 min_ctas expected 4")
+    check(stats_w13_64["min_ctas"] == 3, "BM=64 fuse_swiglu min_ctas expected 3")
+    check(tile_stats(64, ctas64=3)["min_ctas"] == 3,
+          "BM=64 ctas64=3 min_ctas expected 3")
+    check(tile_stats(64, ctas64=3, fuse_swiglu=False)["min_ctas"] == 3,
+          "BM=64 ctas64=3 w2 min_ctas expected 3")
     check(4 * stats[64]["shared_bytes"] == 154112,
           "4 CTAs/SM for BM=64 expected 154112 bytes")
     check(4 * stats[64]["shared_bytes"] <= 167936,
@@ -284,12 +434,80 @@ def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PA
     except AssertionError as exc:
         check(False, f"pack/unpack roundtrip failed: {exc}")
 
+    # 6. Boundary UE8M0 scale test (e = 0, 127, 128; prescaled vs 2-step fallback).
+    def _bf16_value(bits: int) -> float:
+        return struct.unpack("<f", struct.pack("<I", (bits & 0xFFFF) << 16))[0]
+
+    try:
+        for e in (0, 127, 128):
+            bits = (e + 126) << 7
+            check(bits <= 0x7F00,
+                  f"e8m0 prescaled bits overflow for e={e}: 0x{bits:04x}")
+            val = _bf16_value(bits)
+            check(val == 2.0 ** (e - 1),
+                  f"e8m0 prescaled mismatch e={e}: {val} != {2.0 ** (e - 1)}")
+            raw = 0x40 if e == 0 else (e << 7)
+            check(_bf16_value(raw) * (2.0 ** 126) == 2.0 ** (e - 1),
+                  f"e8m0 2-step fallback mismatch e={e}")
+        check((129 + 126) << 7 == 0x7F80,
+              "e=129 must overflow prescaled path (fallback required)")
+        # Double-packed bf16x2 layout check.
+        b = (128 + 126) << 7
+        check((b | (b << 16)) == 0x7F007F00, "bf16x2 pack mismatch for e=128")
+    except Exception as exc:
+        check(False, f"UE8M0 boundary test failed: {exc}")
+
+    # 7. Track #7 sm80_align_hybrid_tp4 ABI + pure-Python layout simulation.
+    try:
+        body = _extract_extern_c_body(cu)
+        c_sig = _parse_c_args(body, "sm80_align_hybrid_tp4")
+        check(c_sig == HYBRID_ARG_TYPES,
+              f"sm80_align_hybrid_tp4 ABI mismatch C={c_sig} expected={HYBRID_ARG_TYPES}")
+        check(len(_hybrid_argtypes()) == len(HYBRID_ARG_TYPES),
+              "bench hybrid argtypes length mismatch")
+        check("sm80_align_hybrid_tp4_kernel<<<1, 512, 0, stream>>>" in cu,
+              "hybrid align kernel must launch 1 block x 512 threads")
+        check("__launch_bounds__(512, 1)" in cu,
+              "hybrid align kernel missing __launch_bounds__(512, 1)")
+        # Validate pure-Python reference + invariants on several distributions.
+        import random
+        rng = random.Random(20261219)
+        cases = [
+            ([], 384, 8, 8, 16),
+            ([0], 1, 8, 8, 16),
+            ([0, 0, 0], 1, 8, 8, 16),               # all sm
+            ([0] * 200, 1, 8, 8, 32),               # all lg
+            ([0, 1, 2, -1, 3, 999, 2] + [5] * 9, 8, 8, 8, 32),
+        ]
+        for _ in range(3):
+            slots = rng.choice([64, 384, 1536, 2304])
+            ids = [rng.randrange(384) for _ in range(slots)]
+            cases.append((ids, 384, 8, 8, rng.choice([16, 32, 64])))
+        for ids, E, th, sm_bs, lg_bs in cases:
+            r = simulate_align_hybrid(ids, E, th, sm_bs, lg_bs)
+            r_sm, r_e_sm, r_n_sm, r_lg, r_e_lg, r_n_lg = r
+            errs = verify_hybrid_layout(
+                ids, E, th, sm_bs, lg_bs,
+                r_sm, r_e_sm, r_n_sm, r_lg, r_e_lg, r_n_lg,
+            )
+            check(not errs, f"hybrid reference self-check failed: {errs[:2]}")
+            # No overlap / no dropped valid tokens.
+            slots = len(ids)
+            all_vals = [v for v in r_sm if v != slots] + [v for v in r_lg if v != slots]
+            valid = [i for i, e in enumerate(ids) if 0 <= e < E]
+            check(sorted(all_vals) == sorted(valid),
+                  "hybrid partition dropped/duplicated tokens")
+            check(len(all_vals) == len(set(all_vals)),
+                  "hybrid partition has overlapping outputs")
+    except AssertionError as exc:
+        check(False, f"hybrid ABI/simulation error: {exc}")
+
     if errors:
         print("[cpu-selftest] FAIL")
         for e in errors:
             print("  - " + e)
         raise SystemExit(1)
-    print("[cpu-selftest] PASS")
+    print(f"[cpu-selftest] PASS ({n_checks[0]} checks)")
     for bm in (16, 32, 64):
         st = stats[bm]
         print(
@@ -298,6 +516,12 @@ def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PA
             f"scale={st['scale_bytes']} shared={st['shared_bytes']} "
             f"ctas_shared={st['min_ctas'] * st['shared_bytes']}"
         )
+    print(
+        f"  BM=64 w13 (FUSE_SWIGLU=True): min_ctas={stats_w13_64['min_ctas']} "
+        f"shared={stats_w13_64['shared_bytes']} "
+        f"ctas_shared={stats_w13_64['min_ctas'] * stats_w13_64['shared_bytes']}"
+    )
+    print("  hybrid align ABI + partition simulation: PASS")
 
 
 # ---------------------------------------------------------------------------
@@ -323,6 +547,9 @@ def load_bf16tc_lib(path: str):
         ctypes.c_int, ctypes.c_void_p,
     ]
     lib.opt_mxfp4_bf16tc_w2.restype = ctypes.c_int
+    if hasattr(lib, "sm80_align_hybrid_tp4"):
+        lib.sm80_align_hybrid_tp4.argtypes = _hybrid_argtypes()
+        lib.sm80_align_hybrid_tp4.restype = ctypes.c_int
     return lib
 
 
@@ -333,86 +560,6 @@ def make_routing(M: int, E: int, topk: int, device, seed: int):
     tw = torch.rand((M, topk), device=device, generator=g, dtype=torch.float32)
     tw = (tw / tw.sum(dim=1, keepdim=True)).contiguous()
     return topk_ids, tw
-
-
-def align_block_size(topk_ids: torch.Tensor, bm: int, E: int):
-    """Equivalent sorted-token/block layout used by the MoE kernel."""
-    M, topk = topk_ids.shape
-    valid = M * topk
-    flat = topk_ids.reshape(-1).to(torch.int64).cpu()
-    order = torch.argsort(flat, stable=True)
-    counts = torch.bincount(flat, minlength=E).tolist()
-    flat_sorted = flat[order].tolist()
-    sorted_ids = []
-    expert_ids = []
-    pos = 0
-    for e in range(E):
-        c = int(counts[e])
-        if c == 0:
-            continue
-        nblocks = (c + bm - 1) // bm
-        padded = flat_sorted[pos : pos + c]
-        sorted_ids.extend(padded)
-        sorted_ids.extend([valid] * (nblocks * bm - c))
-        expert_ids.extend([e] * nblocks)
-        pos += c
-    s = torch.tensor(sorted_ids, dtype=torch.int32, device=topk_ids.device)
-    ex = torch.tensor(expert_ids, dtype=torch.int32, device=topk_ids.device)
-    npad = torch.tensor([s.numel()], dtype=torch.int32, device=topk_ids.device)
-    return s, ex, npad
-
-
-def build_weights(E: int, H: int, INTER: int, prescaled: int, device, seed: int):
-    """Returns marlin-packed w13/w2 + their exact bf16 logical dequantized copies."""
-    lut = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=device)
-    lo = 118
-    hi = 129 if prescaled else 131
-
-    def build_one(N: int, K: int, sd: int):
-        g = torch.Generator(device=device).manual_seed(sd)
-        w_m = torch.empty((E, K // 16, 2 * N), dtype=torch.int32, device=device)
-        s_m = torch.empty((E, K // 32, N), dtype=torch.uint8, device=device)
-        w_ref = torch.empty((E, N, K), dtype=torch.bfloat16, device=device)
-        chunk = 4
-        for e0 in range(0, E, chunk):
-            e1 = min(E, e0 + chunk)
-            n = e1 - e0
-            nib = torch.randint(0, 16, (n, N, K), device=device, generator=g, dtype=torch.uint8)
-            sc = torch.randint(lo, hi, (n, K // 32, N), device=device, generator=g, dtype=torch.uint8)
-            pw, ps = pack_marlin_mxfp4(nib, sc)
-            w_m[e0:e1] = pw
-            s_m[e0:e1] = ps
-            vals = lut[nib.to(torch.int64)]
-            sf = torch.pow(2.0, sc.to(torch.float32) - 127.0).repeat_interleave(32, dim=1)
-            w_ref[e0:e1] = (vals * sf.transpose(1, 2)).to(torch.bfloat16)
-        return w_m, s_m, w_ref
-
-    w13, s13, w13_ref = build_one(2 * INTER, H, seed)
-    w2, s2, w2_ref = build_one(H, INTER, seed + 1)
-    return w13, s13, w13_ref, w2, s2, w2_ref
-
-
-def reference_moe(x, w13_ref, w2_ref, topk_ids, tw, INTER):
-    M, H = x.shape
-    topk = topk_ids.shape[1]
-    mid_ref = torch.zeros((M * topk, INTER), dtype=torch.float32, device=x.device)
-    out_ref = torch.zeros((M * topk, H), dtype=torch.float32, device=x.device)
-    slot_ids = torch.arange(M * topk, device=x.device).reshape(M, topk)
-    for e in torch.unique(topk_ids).tolist():
-        mask = topk_ids == e
-        tok_idx = mask.nonzero(as_tuple=False)[:, 0]
-        slot_idx = slot_ids[mask]
-        xe = x[tok_idx].to(torch.float32)
-        w13 = w13_ref[e].to(torch.float32)
-        gate = xe @ w13[:INTER].T
-        up = xe @ w13[INTER:].T
-        mid = (gate / (1.0 + torch.exp(-gate))) * up
-        mid_bf = mid.to(torch.bfloat16)
-        mid_ref[slot_idx] = mid_bf.to(torch.float32)
-        w2 = w2_ref[e].to(torch.float32)
-        out = (mid_bf.to(torch.float32) @ w2.T) * tw.reshape(-1)[slot_idx, None]
-        out_ref[slot_idx] = out
-    return mid_ref, out_ref
 
 
 def cos_sim(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -537,13 +684,23 @@ def run_gpu_test(args):
                     result[name] = (mid.clone(), res_sum.clone(), cout)
                 d_mid = float((result["ctas3"][0].float() - result["ctas4"][0].float()).abs().max())
                 d_out = float((result["ctas3"][1].float() - result["ctas4"][1].float()).abs().max())
-                assert d_mid == 0.0 and d_out == 0.0, (
+                bits_mid = int(
+                    (result["ctas3"][0].view(torch.uint16)
+                     != result["ctas4"][0].view(torch.uint16)).sum().item()
+                )
+                bits_out = int(
+                    (result["ctas3"][1].view(torch.uint16)
+                     != result["ctas4"][1].view(torch.uint16)).sum().item()
+                )
+                assert d_mid == 0.0 and d_out == 0.0 and bits_mid == 0 and bits_out == 0, (
                     f"ctas3 vs ctas4 not bit-exact: prescaled={prescaled} BM={bm} M={M} "
-                    f"max_diff mid={d_mid} out={d_out}"
+                    f"max_diff mid={d_mid} out={d_out} "
+                    f"bit_mismatch mid={bits_mid} out={bits_out}"
                 )
                 print(
                     f"  PASS prescaled={prescaled} BM={bm:2d} M={M:4d} "
-                    f"out_cos={result['ctas3'][2]:.7f} ctas3==ctas4 (max_diff=0.0)"
+                    f"out_cos={result['ctas3'][2]:.7f} ctas3==ctas4 "
+                    f"(max_diff=0.0 uint16_diff=0/0)"
                 )
         if prescaled == 0:
             del w13, s13, w2, s2, s13_e8, s2_e8
@@ -647,6 +804,120 @@ def run_gpu_test(args):
 
 
 # ---------------------------------------------------------------------------
+# Track #7: Hybrid TP=4 align / MoE benchmark (GPU-0)
+# ---------------------------------------------------------------------------
+def run_hybrid_bench(args):
+    if not torch.cuda.is_available():
+        raise SystemExit("[FAIL] --hybrid-bench requires CUDA")
+    torch.cuda.set_device(0)
+    lib_path = args.lib_bf16tc or args.lib_ctas4
+    if not lib_path:
+        raise SystemExit("[FAIL] --hybrid-bench requires --lib-bf16tc (or --lib-ctas4)")
+    lib = load_bf16tc_lib(lib_path)
+    for sym in ("sm80_align_hybrid_tp4", "opt_mxfp4_bf16tc_w13_swiglu",
+                "opt_mxfp4_bf16tc_w2", "opt_mxfp4_bf16tc_init"):
+        if not hasattr(lib, sym):
+            raise SystemExit(f"[FAIL] {lib_path} missing symbol {sym}")
+    rc = lib.opt_mxfp4_bf16tc_init()
+    assert rc == 0, f"opt_mxfp4_bf16tc_init rc={rc}"
+
+    device = torch.device("cuda:0")
+    E, topk, H, INTER = args.e, args.topk, args.hidden, args.inter
+    ms = [int(v) for v in args.hybrid_ms.split(",") if v.strip()]
+    thresh = int(args.hybrid_thresh)
+    sm_bs = 8
+    lg_bs = int(args.hybrid_bm)
+    assert lg_bs in (16, 32, 64), lg_bs
+
+    # Random Marlin-packed weights (same layout as --gpu-test) and scales <=128.
+    g = torch.Generator(device=device).manual_seed(4242)
+    w13 = torch.randint(-2**31, 2**31 - 1, (E, H // 16, 4 * INTER),
+                        dtype=torch.int32, device=device, generator=g).contiguous()
+    w2 = torch.randint(-2**31, 2**31 - 1, (E, INTER // 16, 2 * H),
+                       dtype=torch.int32, device=device, generator=g).contiguous()
+    s13 = torch.randint(115, 129, (E, H // 32, 2 * INTER),
+                        dtype=torch.uint8, device=device, generator=g).contiguous()
+    s2 = torch.randint(115, 129, (E, INTER // 32, H),
+                       dtype=torch.uint8, device=device, generator=g).contiguous()
+    stream = torch.cuda.current_stream(device).cuda_stream
+
+    print(f"\n=== Hybrid align / MoE benchmark (GPU 0, E={E} topk={topk} "
+          f"H={H} INTER={INTER} thresh={thresh} sm_bs={sm_bs} lg_bs={lg_bs}) ===")
+    print(f"{'M':>5} {'slots':>6} | {'sm':>6} {'lg':>6} | {'align us':>9} "
+          f"{'hot us':>9} {'full us':>9} | {'check':>6}")
+    max_M = max(ms)
+    mid_buf = torch.empty((max_M * topk, INTER), dtype=torch.bfloat16, device=device)
+    out_buf = torch.empty((max_M * topk, H), dtype=torch.bfloat16, device=device)
+    for M in ms:
+        slots = M * topk
+        topk_ids, tw = make_routing(M, E, topk, device, seed=31000 + M)
+        tid_i32 = topk_ids.reshape(-1).to(torch.int32).contiguous()
+        max_blk_sm = (slots + E * (sm_bs - 1)) // sm_bs + 2
+        max_blk_lg = (slots + E * (lg_bs - 1)) // lg_bs + 2
+        sorted_sm = torch.empty(max_blk_sm * sm_bs, dtype=torch.int32, device=device)
+        eids_sm = torch.empty(max_blk_sm, dtype=torch.int32, device=device)
+        ntpp_sm = torch.zeros(1, dtype=torch.int32, device=device)
+        sorted_lg = torch.empty(max_blk_lg * lg_bs, dtype=torch.int32, device=device)
+        eids_lg = torch.empty(max_blk_lg, dtype=torch.int32, device=device)
+        ntpp_lg = torch.zeros(1, dtype=torch.int32, device=device)
+
+        def run_align():
+            return lib.sm80_align_hybrid_tp4(
+                tid_i32.data_ptr(), int(slots), int(E), thresh, sm_bs, lg_bs,
+                sorted_sm.data_ptr(), eids_sm.data_ptr(), ntpp_sm.data_ptr(),
+                sorted_lg.data_ptr(), eids_lg.data_ptr(), ntpp_lg.data_ptr(),
+                stream,
+            )
+
+        rc = run_align()
+        assert rc == 0, f"sm80_align_hybrid_tp4 rc={rc}"
+        torch.cuda.synchronize()
+        ns = int(ntpp_sm.item())
+        nl = int(ntpp_lg.item())
+        errs = verify_hybrid_layout(
+            tid_i32.cpu().tolist(), E, thresh, sm_bs, lg_bs,
+            sorted_sm[:ns].cpu().tolist(), eids_sm[: ns // sm_bs].cpu().tolist(), ns,
+            sorted_lg[:nl].cpu().tolist(), eids_lg[: nl // lg_bs].cpu().tolist(), nl,
+        )
+        chk = "PASS" if not errs else "FAIL"
+        if errs:
+            print("  layout errors:", errs[:4])
+        align_ms = median_ms(run_align, args.warmup, args.iters)
+
+        x = (torch.randn((M, H), device=device, generator=g, dtype=torch.float32)
+             * 0.25).to(torch.bfloat16).contiguous()
+        mid = mid_buf[:slots]
+        out = out_buf[:slots]
+
+        def run_hot():
+            r1 = lib.opt_mxfp4_bf16tc_w13_swiglu(
+                x.data_ptr(), w13.data_ptr(), s13.data_ptr(), mid.data_ptr(),
+                sorted_lg.data_ptr(), eids_lg.data_ptr(), ntpp_lg.data_ptr(),
+                int(M), int(2 * INTER), int(H), int(topk), lg_bs,
+                max_blk_lg, int(E), 1, 0.0, stream,
+            )
+            r2 = lib.opt_mxfp4_bf16tc_w2(
+                mid.data_ptr(), w2.data_ptr(), s2.data_ptr(), out.data_ptr(),
+                sorted_lg.data_ptr(), eids_lg.data_ptr(), ntpp_lg.data_ptr(),
+                tw.data_ptr(), int(M), int(H), int(INTER), int(topk), 1,
+                lg_bs, max_blk_lg, int(E), 1, stream,
+            )
+            return r1, r2
+
+        def run_full():
+            rc_a = run_align()
+            r1, r2 = run_hot()
+            return rc_a, r1, r2
+
+        assert run_hot() == (0, 0)
+        assert run_full() == (0, 0, 0)
+        hot_ms = median_ms(run_hot, args.warmup, args.iters)
+        full_ms = median_ms(run_full, args.warmup, args.iters)
+        print(f"{M:5d} {slots:6d} | {ns:6d} {nl:6d} | {align_ms * 1000:9.2f} "
+              f"{hot_ms * 1000:9.2f} {full_ms * 1000:9.2f} {chk:>6}")
+
+
+# ---------------------------------------------------------------------------
 # Optional dense SEL benchmark
 # ---------------------------------------------------------------------------
 def bench_dense_sel(overlays_dir: str, warmup: int, iters: int) -> None:
@@ -735,9 +1006,17 @@ def main():
                     help="run GPU accuracy + latency benchmark")
     ap.add_argument("--lib-ctas3", default=None, help="path to BM64 CTAS=3 .so")
     ap.add_argument("--lib-ctas4", default=None, help="path to BM64 CTAS=4 .so")
+    ap.add_argument("--hybrid-bench", action="store_true",
+                    help="run Track #7 sm80_align_hybrid_tp4 verification + bench")
+    ap.add_argument("--lib-bf16tc", default=None,
+                    help="path to libmxfp4_bf16tc.so for --hybrid-bench")
+    ap.add_argument("--hybrid-ms", default="128,192,256,384")
+    ap.add_argument("--hybrid-bm", type=int, default=16, choices=(16, 32))
+    ap.add_argument("--hybrid-thresh", type=int, default=8)
     ap.add_argument("--bench-dense-sel", action="store_true",
                     help="also A/B dense dsv41_dense_mxfp8.try_apply SEL 0 vs 1")
-    ap.add_argument("--overlays-dir", default=str((HERE.parent / "overlays").resolve()))
+    _def_ovr = HERE.parent / "overlays" if (HERE.parent / "overlays").is_dir() else HERE.parent / "overlays-1214"
+    ap.add_argument("--overlays-dir", default=str(_def_ovr.resolve()))
     ap.add_argument("--e", type=int, default=384)
     ap.add_argument("--topk", type=int, default=6)
     ap.add_argument("--hidden", type=int, default=5120)
@@ -746,16 +1025,18 @@ def main():
     ap.add_argument("--iters", type=int, default=40)
     args = ap.parse_args()
 
-    if args.gpu_test or args.bench_dense_sel:
+    if args.gpu_test or args.bench_dense_sel or args.hybrid_bench:
         if args.gpu_test and (not args.lib_ctas3 or not args.lib_ctas4):
             ap.error("--gpu-test requires --lib-ctas3 and --lib-ctas4")
-        if args.cpu_selftest or not args.gpu_test:
+        if args.cpu_selftest or not (args.gpu_test or args.hybrid_bench):
             run_cpu_selftest()
         if args.gpu_test:
             args.acc_ms = (1, 7, 17, 33, 65, 193, 512)
             args.bench_ms = (193, 256, 384, 512, 1024, 2048, 4096)
             args.bm_ms = (64, 128, 193, 256, 384, 512, 1024)
             run_gpu_test(args)
+        elif args.hybrid_bench:
+            run_hybrid_bench(args)
         elif args.bench_dense_sel:
             bench_dense_sel(args.overlays_dir, args.warmup, args.iters)
     else:

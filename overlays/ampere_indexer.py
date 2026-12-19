@@ -99,13 +99,53 @@ ROW_SHARD_MIN_REQUESTS = 2
 # The Lamport all-gather of the decode shares, built once by
 # init_ampere_all_gather.
 _ampere_all_gather: "AmpereAllGather | None" = None
+# >>> HIER_V9_EXT:ampere_helper BEGIN
+def _ensure_hier_ampere_all_gather(row_bytes: int, capacity: int) -> bool:
+    """Lazily bind `HierNv12AmpereAllGather` when the host-shm backend is up.
+
+    `model.py` skips `init_ampere_all_gather` when the HierNv12 v9 adapter is
+    active, so the first `_gather_topk_shares` call opportunistically binds
+    the zero-allocation adapter. Construction does no device allocation, so
+    this stays CUDA-graph safe. Returns True iff a usable adapter is bound.
+    """
+    global _ampere_all_gather
+    if _ampere_all_gather is not None:
+        return True
+    if os.environ.get("VLLM_HIER_AG_H1", "1").strip() == "0":
+        return False
+    try:
+        group = get_tp_group()
+        comm = getattr(group, "device_communicator", None)
+        hostshm = getattr(comm, "hostshm_comm", None)
+        if hostshm is None or getattr(hostshm, "disabled", True):
+            return False
+        if not getattr(hostshm, "_hier_mode", False):
+            return False
+        if not hasattr(hostshm, "as_ampere_all_gather"):
+            return False
+        adapter = hostshm.as_ampere_all_gather(
+            row_bytes=int(row_bytes),
+            capacity=int(capacity),
+            side_by_side=False,
+        )
+    except Exception:
+        return False
+    if adapter is None or not getattr(adapter, "enabled", False):
+        return False
+    _ampere_all_gather = adapter
+    return True
+# <<< HIER_V9_EXT:ampere_helper END
 
 
+# >>> HIER_V9_EXT:ampere_init BEGIN
 def init_ampere_all_gather(vllm_config: VllmConfig) -> None:
-    """Build the Lamport all-gather of the row-sharded decode top-k.
-    Collective over the TP group; the model calls it where it builds the SM80
-    boundaries' all-reduce, whose conditions (TP 2, 4 or 8 with full peer
-    access) it needs."""
+    """Build the row-sharded decode top-k all-gather.
+
+    Prefer the zero-allocation HierNv12 `hier_ag_h1_4` adapter when the
+    host-shm backend is available (the Dual-NV12 path where full-mesh
+    `AmpereAllGather` is unavailable); otherwise use the stock Lamport
+    `AmpereAllGather`.
+    """
     global _ampere_all_gather
     from .all_gather import AmpereAllGather
     from .all_reduce import (
@@ -116,29 +156,30 @@ def init_ampere_all_gather(vllm_config: VllmConfig) -> None:
     from .columns import _column_gather_max_row_bytes
 
     group = get_tp_group()
-    topo = ampere_peer_topology() or "pcie"
-    row_bytes = vllm_config.model_config.hf_config.index_topk * 4
-    # Follow the same per-row byte cap as columns.py (defaults to 64B on
-    # pcie_node + AMD Family 23 / EPYC Rome; uncapped on Milan/Genoa/Intel,
-    # overridable via VLLM_DSV41_AMPERE_COLUMN_GATHER_MAX_ROW_BYTES).
-    max_row_bytes = _column_gather_max_row_bytes(topo)
-    if max_row_bytes is not None and row_bytes > max_row_bytes:
-        return
+    row_bytes = int(vllm_config.model_config.hf_config.index_topk) * 4
     max_cg_rows = max(
         MAX_ROWS,
         int(vllm_config.compilation_config.max_cudagraph_capture_size or MAX_ROWS),
     )
+    if _ensure_hier_ampere_all_gather(
+        row_bytes,
+        max(max_cg_rows, 131072 // max(row_bytes, 1)),
+    ):
+        return
+    topo = ampere_peer_topology() or "pcie"
+    max_row_bytes = _column_gather_max_row_bytes(topo)
+    if max_row_bytes is not None and row_bytes > max_row_bytes:
+        return
     share_cap = default_ampere_ag_capacity(
         topo, row_bytes, max_cg_rows // group.world_size
     )
-    # int32 indices; a rank's share of at most MAX_ROWS rows.
     _ampere_all_gather = AmpereAllGather(
         group.device_group,
         row_bytes,
         share_cap,
         group.device,
     )
-
+# <<< HIER_V9_EXT:ampere_init END
 
 def _scale_bytes(scales: torch.Tensor) -> torch.Tensor:
     """Four UE8M0 bytes packed as one int32 per (token, head) back to uint8
@@ -219,6 +260,25 @@ def _select(
         )
 
 
+# >>> AMPERE_INDEXER_V060_PATCH:indexer_row_req_helper v1 BEGIN
+_INDEXER_ROW_REQ_IDS_SUPPORT: bool | None = None
+
+
+def _indexer_logits_supports_row_req_ids() -> bool:
+    """Whether the overlaid mqa_logits accepts `row_req_ids`."""
+    global _INDEXER_ROW_REQ_IDS_SUPPORT
+    if _INDEXER_ROW_REQ_IDS_SUPPORT is None:
+        import inspect
+
+        _INDEXER_ROW_REQ_IDS_SUPPORT = (
+            "row_req_ids"
+            in inspect.signature(logits_kernels.candidate_mqa_logits).parameters
+            and "row_req_ids"
+            in inspect.signature(logits_kernels.paged_mqa_logits).parameters
+        )
+    return _INDEXER_ROW_REQ_IDS_SUPPORT
+# <<< AMPERE_INDEXER_V060_PATCH:indexer_row_req_helper v1 END
+
 def _prefill_topk(
     metadata: DeepseekV32IndexerMetadata,
     kv_cache: torch.Tensor,
@@ -246,6 +306,12 @@ def _prefill_topk(
         writer_fast
         and os.environ.get("VLLM_DSV41_INDEXER_READER_COMPACT", "0") == "1"
     )
+# >>> AMPERE_INDEXER_V060_PATCH:indexer_compact_flags v1 BEGIN
+    multi_req_compact = (
+        os.environ.get("VLLM_DSV41_INDEXER_READER_COMPACT_MULTIREQ", "1") == "1"
+    )
+    supports_row_req_ids = _indexer_logits_supports_row_req_ids()
+# <<< AMPERE_INDEXER_V060_PATCH:indexer_compact_flags v1 END
     reader_min_k = max(
         2048, int(os.environ.get("VLLM_DSV41_INDEXER_READER_MIN_N", "32768"))
     )
@@ -281,14 +347,24 @@ def _prefill_topk(
         else PrefillRowShard.from_metadata(prefill, num_decode_tokens)
     )
     for chunk in prefill.chunks:
+# >>> AMPERE_INDEXER_V060_PATCH:indexer_compact_condition v1 BEGIN
         use_compact_reader = (
             reader_compact_env
             and candidate_blocks is not None
             and not candidate_write
             and chunk.max_seqlen_k >= reader_min_k
             and chunk.block_table is not None
-            and chunk.block_table.shape[0] == 1
+            and chunk.block_table.shape[0] >= 1
+            and (
+                chunk.block_table.shape[0] == 1
+                or (
+                    multi_req_compact
+                    and supports_row_req_ids
+                    and chunk.cu_seq_lens is not None
+                )
+            )
         )
+# <<< AMPERE_INDEXER_V060_PATCH:indexer_compact_condition v1 END
         k_values = k_values_all[: chunk.max_local_total_seq_lens]
         k_scales = k_scales_all[: chunk.max_local_total_seq_lens]
         if (
@@ -326,6 +402,18 @@ def _prefill_topk(
             assert candidate_blocks is not None and chunk.block_table is not None
             if k_quant_view is None:
                 k_quant_view = kv_cache_as_quant_view(kv_cache, head_dim, True)
+# >>> AMPERE_INDEXER_V060_PATCH:indexer_chunk_req_ids v1 BEGIN
+            chunk_row_req_ids = None
+            if chunk.block_table.shape[0] > 1:
+                chunk_row_req_ids = (
+                    torch.searchsorted(
+                        chunk.cu_seq_lens[1:], row_ks, right=True
+                    )
+                    .clamp_(0, chunk.block_table.shape[0] - 1)
+                    .to(torch.int32)
+                    .contiguous()
+                )
+# <<< AMPERE_INDEXER_V060_PATCH:indexer_chunk_req_ids v1 END
             compact_step = max(
                 1,
                 (envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024)
@@ -345,6 +433,12 @@ def _prefill_topk(
                 )
                 sub_rows = rows.stop - rows.start
                 row_ends = (row_ke[rows] - row_ks[rows]).contiguous()
+# >>> AMPERE_INDEXER_V060_PATCH:indexer_candidate_call v1 BEGIN
+                candidate_kwargs = {}
+                candidate_next_n = sub_rows
+                if chunk.block_table.shape[0] > 1:
+                    candidate_next_n = 1
+                    candidate_kwargs["row_req_ids"] = chunk_row_req_ids[rows]
                 logits, compact_lens = logits_kernels.candidate_mqa_logits(
                     q_values[q_tokens],
                     q_scales[q_tokens],
@@ -352,11 +446,13 @@ def _prefill_topk(
                     weights[q_tokens].contiguous(),
                     row_ends,
                     chunk.block_table,
-                    sub_rows,
+                    candidate_next_n,
                     candidate_blocks[tokens],
                     candidate_block_size,
                     out_workspace=logits_ws,
+                    **candidate_kwargs,
                 )
+# <<< AMPERE_INDEXER_V060_PATCH:indexer_candidate_call v1 END
                 decode_topk(
                     logits,
                     compact_lens,
@@ -546,6 +642,14 @@ def _gather_topk_shares(
     only -1 padding lands); otherwise into a private share, gathered with
     the TP group's custom all-gather and copied.
     """
+    # >>> HIER_V9_EXT:ampere_lazy BEGIN
+    if allow_inplace and _ampere_all_gather is None:
+        _rb = int(topk_indices_buffer.shape[-1]) * int(topk_indices_buffer.element_size())
+        _ensure_hier_ampere_all_gather(
+            _rb,
+            max(int(share_rows), 131072 // max(_rb, 1)),
+        )
+    # <<< HIER_V9_EXT:ampere_lazy END
     tp_group = get_tp_group()
     if allow_inplace and _ampere_all_gather is not None:
         shares = topk_indices_buffer[: tp_group.world_size * share_rows, :topk_tokens]
@@ -576,6 +680,7 @@ def _gather_topk_shares(
     topk_indices_buffer[:rows, :topk_tokens] = gathered[:rows]
 
 
+# >>> AMPERE_INDEXER_V060_PATCH:indexer_row_shard v1 BEGIN
 def _decode_row_shard(
     rows: int,
     num_requests: int,
@@ -592,7 +697,20 @@ def _decode_row_shard(
     varlen mixed-spec-k steps (`not decode_is_uniform`, where per-row
     metadata is already expanded and `group == 1`).
     """
-    if world_size < 2 or num_requests < ROW_SHARD_MIN_REQUESTS:
+    if world_size < 2:
+        return None
+    if num_requests == 1:
+        if (
+            rows >= world_size
+            and os.environ.get("VLLM_DSV41_INDEXER_C1_SHARD", "1") == "1"
+        ):
+            share_rows = -(-rows // world_size)
+            if max_buffer_rows <= 0 or world_size * share_rows <= max_buffer_rows:
+                first = min(rank * share_rows, rows)
+                last = min(first + share_rows, rows)
+                return first, last, share_rows
+        return None
+    if num_requests < ROW_SHARD_MIN_REQUESTS:
         return None
     if rows % num_requests == 0:
         per_request = rows // num_requests
@@ -607,6 +725,7 @@ def _decode_row_shard(
             last = min(first + share_rows, rows)
             return first, last, share_rows
     return None
+# <<< AMPERE_INDEXER_V060_PATCH:indexer_row_shard v1 END
 
 
 def _decode_rows_topk(
@@ -669,6 +788,8 @@ def _decode_rows_topk(
         return
     # A uniform step's tokens of one request share their keys: score them in
     # one CTA (their rows are consecutive and their block tables equal).
+# >>> AMPERE_INDEXER_V060_PATCH:indexer_group_select v1 BEGIN
+    varlen_group = False
     group = decode.write_max_decode_len
     if not (
         decode.decode_is_uniform
@@ -677,6 +798,23 @@ def _decode_rows_topk(
         and group * q_values.shape[1] <= logits_kernels.THREADS
     ):
         group = 1
+    if (
+        group == 1
+        and rows >= 2
+        and decode.indices is not None
+        and os.environ.get("VLLM_DSV41_INDEXER_VARLEN_GROUP", "1") == "1"
+        and _indexer_logits_supports_row_req_ids()
+    ):
+        max_g = min(
+            max(1, int(decode.write_max_decode_len)),
+            logits_kernels.THREADS // q_values.shape[1],
+        )
+        for candidate_g in range(max_g, 1, -1):
+            if rows % candidate_g == 0:
+                group = candidate_g
+                varlen_group = True
+                break
+# <<< AMPERE_INDEXER_V060_PATCH:indexer_group_select v1 END
     eff_max_len = max_model_len
     if (
         not torch.cuda.is_current_stream_capturing()
@@ -687,6 +825,7 @@ def _decode_rows_topk(
             max_model_len,
             ((max(int(max_seq_len) + 1024, 65536) + 65535) // 65536) * 65536,
         )
+# >>> AMPERE_INDEXER_V060_PATCH:indexer_chunk_align v1 BEGIN
     max_chunk_rows = rows
     if os.environ.get("VLLM_DSV41_DECODE_LOGITS_CHUNK", "1") == "1" and rows > 1:
         cap_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
@@ -697,9 +836,22 @@ def _decode_rows_topk(
                 max_chunk_rows = (max_chunk_rows // group) * group
             else:
                 group = 1
+                varlen_group = False
+# <<< AMPERE_INDEXER_V060_PATCH:indexer_chunk_align v1 END
     for r0 in range(0, rows, max_chunk_rows):
         r1 = min(r0 + max_chunk_rows, rows)
         sub_cands = candidates[r0:r1] if candidates is not None else None
+# >>> AMPERE_INDEXER_V060_PATCH:indexer_paged_call v1 BEGIN
+        sub_group = group
+        row_req_ids = None
+        if varlen_group:
+            if (r1 - r0) % group == 0:
+                row_req_ids = decode.indices[start + r0 : start + r1]
+            else:
+                sub_group = 1
+        paged_kwargs = {}
+        if row_req_ids is not None:
+            paged_kwargs["row_req_ids"] = row_req_ids
         logits = logits_kernels.paged_mqa_logits(
             q_values[r0:r1],
             q_scales[r0:r1],
@@ -709,9 +861,11 @@ def _decode_rows_topk(
             block_table[r0:r1],
             1,
             eff_max_len,
-            group=group,
+            group=sub_group,
             out_workspace=logits_ws,
+            **paged_kwargs,
         )
+# <<< AMPERE_INDEXER_V060_PATCH:indexer_paged_call v1 END
         if not own:
             _select(
                 logits,

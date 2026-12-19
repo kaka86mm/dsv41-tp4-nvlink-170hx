@@ -123,6 +123,12 @@ HOSTKV_SM80_ARG_TYPES: dict[str, tuple[Any, ...]] = {
         ctypes.c_uint64,
         ctypes.c_void_p,
     ),
+    "sm80_nv12_island_barrier": (
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+    ),
 }
 
 
@@ -142,6 +148,7 @@ KERNEL_ANCHOR = """    ok = m & (s >= 0) & (((p + 1) % compress_ratio) == 0)
     tl.store(out_slot_ptr + offs, tl.where(ok, offs, -1), mask=m)"""
 
 KERNEL_BODY = r'''import ctypes
+import math
 import time
 from contextlib import contextmanager
 
@@ -225,6 +232,12 @@ HOSTKV_SM80_ARG_TYPES = {
         ctypes.c_void_p,
         ctypes.c_void_p,
         ctypes.c_int,
+        ctypes.c_uint64,
+        ctypes.c_void_p,
+    ),
+    "sm80_nv12_island_barrier": (
+        ctypes.c_void_p,
+        ctypes.c_void_p,
         ctypes.c_uint64,
         ctypes.c_void_p,
     ),
@@ -727,6 +740,7 @@ INIT_BODY = r'''        self._barrier_16b = torch.zeros((16,), dtype=torch.uint8
         self._nv12_spin_cycles = int(
             os.environ.get("VLLM_HOSTKV_NV12_SPIN_CYCLES", str(5 * 1500000000))
         )
+        self._nv12_err_check_counter = 0
         self._dedup_row_to_slot: torch.Tensor | None = None
         self._dedup_unique_buf: torch.Tensor | None = None
         self._dedup_counters: torch.Tensor | None = None
@@ -753,6 +767,59 @@ INIT_BODY = r'''        self._barrier_16b = torch.zeros((16,), dtype=torch.uint8
         if not callable(getattr(comm, "host_all_gather", None)):
             return None
         return comm
+
+    def _check_nv12_sync_errors(self) -> None:
+        if not (
+            getattr(self, "_nv12_decode_ready", False)
+            or getattr(self, "_nv12_prefill_ready", False)
+        ):
+            return
+        try:
+            capturing = bool(torch.cuda.is_current_stream_capturing())
+        except Exception:
+            return
+        if capturing:
+            return
+        try:
+            _every = int(
+                os.environ.get("VLLM_DSV41_HOST_KV_ERR_CHECK_EVERY", "256")
+            )
+        except ValueError:
+            _every = 256
+        if _every <= 0:
+            return
+        _count = int(getattr(self, "_nv12_err_check_counter", 0)) + 1
+        self._nv12_err_check_counter = _count
+        if (_count % _every) != 0:
+            return
+        _errs: list[str] = []
+        _sync_dec = getattr(self, "_nv12_sync_dec", None)
+        if _sync_dec is not None:
+            try:
+                _v = int(_sync_dec[5])
+            except Exception:
+                _v = 0
+            if _v != 0:
+                _errs.append(f"decode_err={_v}")
+        _sync_pre = getattr(self, "_nv12_sync_pre", None)
+        if _sync_pre is not None:
+            try:
+                _v = int(_sync_pre[5])
+            except Exception:
+                _v = 0
+            if _v != 0:
+                _errs.append(f"prefill_err={_v}")
+        if _errs:
+            _err_msg = ", ".join(_errs)
+            logger.error(
+                "HostKV NV12 sync error flag sticky (%s); fail closed",
+                _err_msg,
+            )
+            self._nv12_decode_ready = False
+            self._nv12_prefill_ready = False
+            raise RuntimeError(
+                f"HostKV NV12 sync error flag sticky ({_err_msg}); fail closed"
+            )
 
     def _setup_nv12_ipc(self) -> None:
         lib = getattr(self, "_hostkv_lib", None)
@@ -794,8 +861,7 @@ INIT_BODY = r'''        self._barrier_16b = torch.zeros((16,), dtype=torch.uint8
                     _spec = getattr(_layers[_lid], "spec", None)
                     _cand = int(getattr(_spec, "states_per_block", 1) or 1)
                     if _cand > 0:
-                        _blk_sz = _cand
-                        break
+                        _blk_sz = math.lcm(_blk_sz, _cand)
                 _alloc_rows = (
                     (_max_rows + _blk_sz - 1) // _blk_sz
                 ) * _blk_sz
@@ -1149,12 +1215,57 @@ PUBLISH_BODY = r'''        _hk_pool = getattr(self, "host_pool", None)
             _hk_t0 = time.perf_counter() if _hk_prof else 0.0
             if self.tp_size > 1 and self.tp_group is not None:
                 if _gpu_barrier_enabled():
-                    comm = self._get_hostshm_comm()
-                    if comm is not None and comm.should_host_ag(self._barrier_16b):
-                        _ = comm.host_all_gather(self._barrier_16b)
+                    _hk_pool_b = getattr(self, "host_pool", None)
+                    _hk_lib_b = getattr(self, "_hostkv_lib", None)
+                    _hk_sync_pre_b = getattr(self, "_nv12_sync_pre", None)
+                    _hk_peer_sync_pre_b = int(
+                        getattr(self, "_nv12_peer_sync_pre", 0)
+                    )
+                    _hk_island_barrier_ok = False
+                    if (
+                        getattr(_hk_pool_b, "numa_mirror_active", False)
+                        and getattr(self, "_nv12_prefill_ready", False)
+                        and _hk_lib_b is not None
+                        and getattr(
+                            _hk_lib_b, "sm80_nv12_island_barrier", None
+                        ) is not None
+                        and os.environ.get(
+                            "VLLM_DSV41_HOST_KV_NV12_PUBLISH_BARRIER", "1"
+                        ).strip() == "1"
+                        and _hk_sync_pre_b is not None
+                        and _hk_peer_sync_pre_b != 0
+                    ):
+                        try:
+                            _rc_b = int(
+                                _hk_lib_b.sm80_nv12_island_barrier(
+                                    int(_hk_sync_pre_b.data_ptr()),
+                                    _hk_peer_sync_pre_b,
+                                    int(
+                                        getattr(
+                                            self,
+                                            "_nv12_spin_cycles",
+                                            5 * 1500000000,
+                                        )
+                                    ),
+                                    int(
+                                        torch.cuda.current_stream(
+                                            self.device
+                                        ).cuda_stream
+                                    ),
+                                )
+                            )
+                            _hk_island_barrier_ok = _rc_b == 0
+                        except Exception:
+                            _hk_island_barrier_ok = False
+                    if _hk_island_barrier_ok:
+                        pass
                     else:
-                        torch.cuda.current_stream(self.device).synchronize()
-                        dist.barrier(group=self.tp_cpu_group or self.tp_group)
+                        comm = self._get_hostshm_comm()
+                        if comm is not None and comm.should_host_ag(self._barrier_16b):
+                            _ = comm.host_all_gather(self._barrier_16b)
+                        else:
+                            torch.cuda.current_stream(self.device).synchronize()
+                            dist.barrier(group=self.tp_cpu_group or self.tp_group)
                 else:
                     torch.cuda.current_stream(self.device).synchronize()
                     dist.barrier(group=self.tp_cpu_group or self.tp_group)
@@ -1415,21 +1526,28 @@ PREFILL_AG_ANCHOR = r'''        flat = global_host_indices.reshape(-1)
         remapped[valid_mask] = inverse.to(dtype=torch.int32)
         return staging_slab, remapped.view(T, topk), compressed_lens'''
 
-PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
+PREFILL_AG_BODY = r'''        self._check_nv12_sync_errors()
+        _hk_mode, _hk_valid = _prefill_ag_mode()
         flat = global_host_indices.reshape(-1)
         _hk_lib = getattr(self, "_hostkv_lib", None)
         _sync_pre_t = getattr(self, "_nv12_sync_pre", None)
         _sync_pre_ptr_d = int(_sync_pre_t.data_ptr()) if _sync_pre_t is not None else 0
         _peer_sync_pre_d = int(getattr(self, "_nv12_peer_sync_pre", 0))
         _peer_stg_ptr_d = int(getattr(self, "_nv12_peer_prefill_staging", 0))
+        _blk_sz_local = int(blk_sz)
+        _view_rows = (
+            (int(getattr(self, "_prefill_staging_rows", 0)) // _blk_sz_local)
+            * _blk_sz_local
+        ) if _blk_sz_local > 0 else 0
         _fast_nv12_ok = (
-            _fast_unique_enabled()
+            (not force_oneshot)
+            and _fast_unique_enabled()
             and distributed
             and _hk_mode == "nv12_split"
             and getattr(self, "_nv12_prefill_ready", False)
             and getattr(getattr(self, "host_pool", None), "numa_mirror_active", False)
             and self._prefill_staging is not None
-            and getattr(self, "_prefill_staging_rows", 0) > 0
+            and _view_rows >= _blk_sz_local
             and _peer_stg_ptr_d != 0
             and _sync_pre_ptr_d != 0
             and _peer_sync_pre_d != 0
@@ -1448,12 +1566,12 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
             and global_host_indices.dtype == torch.int32
         )
         _can_dev_gather = (
-            _fast_nv12_ok
+            (not force_oneshot)
+            and _fast_nv12_ok
             and _zero_sync_prefill_enabled()
             and not _hostkv_profile_enabled()
             and hasattr(_hk_lib, "sm80_prefill_gather_nv12_split_dev")
-            and (int(self._prefill_staging_rows) % blk_sz) == 0
-            and int(self._prefill_staging_rows) >= blk_sz
+            and _view_rows >= _blk_sz_local
         )
         _num_unique_fast = None
         _u_i32_fast = None
@@ -1462,9 +1580,12 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
         if _fast_nv12_ok or _fast_local_ok:
             try:
                 _host_num_rows = int(st.host_cache.shape[0])
-                _max_persist_rows = (48 * 1024 * 1024) // NVFP4_RECORD_BYTES
+                _max_persist_rows = max(
+                    (48 * 1024 * 1024) // NVFP4_RECORD_BYTES,
+                    int(getattr(self, "_prefill_staging_rows", 0)),
+                )
                 _dedup_cap = (
-                    min(int(self._prefill_staging_rows), _max_persist_rows)
+                    min(_view_rows, _max_persist_rows)
                     if _fast_nv12_ok
                     else _max_persist_rows
                 )
@@ -1493,6 +1614,16 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
                     )
                 _flat_c = flat.contiguous()
                 if int(_flat_c.numel()) == 0:
+                    if force_oneshot or (
+                        getattr(self, "_nv12_prefill_ready", False)
+                        and int(getattr(self, "_prefill_staging_rows", 0)) < blk_sz
+                    ):
+                        _slab0 = torch.empty(
+                            (1, blk_sz, NVFP4_RECORD_BYTES),
+                            dtype=torch.uint8,
+                            device=self.device,
+                        )
+                        return _slab0, global_host_indices, compressed_lens
                     if (
                         self._prefill_staging is None
                         or self._prefill_staging_rows < blk_sz
@@ -1513,7 +1644,7 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
                     _spin_d = int(
                         getattr(self, "_nv12_spin_cycles", 5 * 1500000000)
                     )
-                    _stg_bytes = int(self._prefill_staging_rows) * NVFP4_RECORD_BYTES
+                    _stg_bytes = int(_view_rows) * NVFP4_RECORD_BYTES
                     _rc = int(
                         _hk_lib.sm80_prefill_dedup_nv12_split(
                             int(_flat_c.data_ptr()),
@@ -1557,7 +1688,7 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
                             int(st.host_cache.shape[0]),
                             int(self._prefill_staging.data_ptr()),
                             _peer_stg_ptr_d,
-                            int(self._prefill_staging_rows),
+                            int(_view_rows),
                             int(self._dedup_unique_buf.data_ptr()),
                             int(self._dedup_counters.data_ptr()),
                             int(self._dedup_counters.data_ptr()) + 4,
@@ -1571,7 +1702,7 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
                     )
                     if _rc_g == 0:
                         if int(_flat_c.numel()) <= int(_dedup_cap):
-                            _slab_fast = self._prefill_staging.view(
+                            _slab_fast = self._prefill_staging[:_view_rows].view(
                                 -1, blk_sz, NVFP4_RECORD_BYTES
                             )
                             return (
@@ -1581,7 +1712,7 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
                             )
                         _ov_g = int(self._dedup_counters[1])
                         if _ov_g == 0:
-                            _slab_fast = self._prefill_staging.view(
+                            _slab_fast = self._prefill_staging[:_view_rows].view(
                                 -1, blk_sz, NVFP4_RECORD_BYTES
                             )
                             return (
@@ -1596,6 +1727,16 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
                     _ov = int(_cnt[1])
                     if _ov == 0:
                         if _nu == 0:
+                            if force_oneshot or (
+                                getattr(self, "_nv12_prefill_ready", False)
+                                and int(getattr(self, "_prefill_staging_rows", 0)) < blk_sz
+                            ):
+                                slab = torch.empty(
+                                    (1, blk_sz, NVFP4_RECORD_BYTES),
+                                    dtype=torch.uint8,
+                                    device=self.device,
+                                )
+                                return slab, global_host_indices, compressed_lens
                             if (
                                 self._prefill_staging is None
                                 or self._prefill_staging_rows < blk_sz
@@ -1621,17 +1762,22 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
                 _remapped_fast = None
                 _used_nv12_dedup = False
 
-        _had_static_staging = self._prefill_staging is not None
+        _had_static_staging = (
+            self._prefill_staging is not None and not force_oneshot
+        )
         if _remapped_fast is not None:
             num_unique = int(_num_unique_fast)
             num_stg_blks = (num_unique + blk_sz - 1) // blk_sz
             cap_rows = num_stg_blks * blk_sz
-            max_persist_rows = (48 * 1024 * 1024) // NVFP4_RECORD_BYTES
-            _need_oneshot = cap_rows > max_persist_rows
+            max_persist_rows = max(
+                (48 * 1024 * 1024) // NVFP4_RECORD_BYTES,
+                int(getattr(self, "_prefill_staging_rows", 0)),
+            )
+            _need_oneshot = force_oneshot or cap_rows > max_persist_rows
             if (
                 not _need_oneshot
                 and self._prefill_staging is not None
-                and cap_rows > self._prefill_staging_rows
+                and cap_rows > _view_rows
                 and _hk_mode == "nv12_split"
                 and getattr(self, "_nv12_prefill_ready", False)
             ):
@@ -1666,6 +1812,14 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
             valid_rows = flat[valid_mask]
             if valid_rows.numel() == 0:
                 # Return minimal 1-block dummy slab
+                if force_oneshot or (
+                    getattr(self, "_nv12_prefill_ready", False)
+                    and int(getattr(self, "_prefill_staging_rows", 0)) < blk_sz
+                ):
+                    slab = torch.empty(
+                        (1, blk_sz, NVFP4_RECORD_BYTES), dtype=torch.uint8, device=self.device
+                    )
+                    return slab, global_host_indices, compressed_lens
                 if self._prefill_staging is None or self._prefill_staging_rows < blk_sz:
                     self._prefill_staging = torch.empty(
                         (blk_sz, NVFP4_RECORD_BYTES), dtype=torch.uint8, device=self.device
@@ -1681,12 +1835,15 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
             # Keep persistent staging slab capped at <= 48 MiB (~174K rows); any
             # transient ultra-high-entropy 1M spike uses a one-shot buffer that
             # releases immediately after this chunk (zero permanent VRAM creep).
-            max_persist_rows = (48 * 1024 * 1024) // NVFP4_RECORD_BYTES
-            _need_oneshot = cap_rows > max_persist_rows
+            max_persist_rows = max(
+                (48 * 1024 * 1024) // NVFP4_RECORD_BYTES,
+                int(getattr(self, "_prefill_staging_rows", 0)),
+            )
+            _need_oneshot = force_oneshot or cap_rows > max_persist_rows
             if (
                 not _need_oneshot
                 and self._prefill_staging is not None
-                and cap_rows > self._prefill_staging_rows
+                and cap_rows > _view_rows
                 and _hk_mode == "nv12_split"
                 and getattr(self, "_nv12_prefill_ready", False)
             ):
@@ -1737,7 +1894,7 @@ PREFILL_AG_BODY = r'''        _hk_mode, _hk_valid = _prefill_ag_mode()
                 and getattr(self, "_nv12_peer_prefill_staging", 0) != 0
                 and _had_static_staging
                 and self._prefill_staging is not None
-                and cap_rows <= self._prefill_staging_rows
+                and cap_rows <= _view_rows
                 and staging_buf.data_ptr() == self._prefill_staging.data_ptr()
                 and (st.host_cache.data_ptr() % 16) == 0
                 and (staging_buf.data_ptr() % 16) == 0
@@ -1882,15 +2039,75 @@ CLOSE_MGR_BODY = r'''    def close(self) -> None:
         self._nv12_peer_sync_pre = 0
         self.host_pool.close()'''
 
+NUMA_LOG_ANCHOR = '''        if tp_rank == 0:
+            logger.info(
+                "Allocated 1x shared DSV41 Host KV pool: %.2f GiB (%d blocks, shm=%s)",
+                self.total_bytes / 1024**3,
+                host_num_blocks,
+                shm_path,
+            )'''
+NUMA_LOG_BODY = r'''        if tp_rank == 0:
+            if getattr(self, "numa_mirror_active", False):
+                logger.info(
+                    "Allocated 2x NUMA-mirrored DSV41 Host KV pools: %.2f GiB/island "
+                    "(%.2f GiB total, %d blocks, shm=%s)",
+                    self.total_bytes / 1024**3,
+                    2.0 * self.total_bytes / 1024**3,
+                    host_num_blocks,
+                    shm_path,
+                )
+            else:
+                logger.info(
+                    "Allocated 1x shared DSV41 Host KV pool: %.2f GiB (%d blocks, shm=%s)",
+                    self.total_bytes / 1024**3,
+                    host_num_blocks,
+                    shm_path,
+                )'''
+
+PREFILL_SIG_ANCHOR = '''    def resolve_and_fetch_prefill(
+        self,
+        layer_id: int,
+        global_host_indices: torch.Tensor,
+        compressed_lens: torch.Tensor,
+        distributed: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:'''
+PREFILL_SIG_BODY = '''    def resolve_and_fetch_prefill(
+        self,
+        layer_id: int,
+        global_host_indices: torch.Tensor,
+        compressed_lens: torch.Tensor,
+        distributed: bool = True,
+        force_oneshot: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:'''
+
+TIER_B_ONESHOT_ANCHOR = '''                return self.resolve_and_fetch_prefill(
+                    layer_id, g_idx, g_lens, distributed=True
+                )'''
+TIER_B_ONESHOT_BODY = '''                return self.resolve_and_fetch_prefill(
+                    layer_id, g_idx, g_lens, distributed=True, force_oneshot=True
+                )'''
+
+PREPARE_ERR_CHECK_ANCHOR = '''        if torch.cuda.is_current_stream_capturing():
+            return
+        n = min(max(num_reqs, 0), self.max_num_reqs)'''
+PREPARE_ERR_CHECK_BODY = '''        if torch.cuda.is_current_stream_capturing():
+            return
+        self._check_nv12_sync_errors()
+        n = min(max(num_reqs, 0), self.max_num_reqs)'''
+
 # name, anchor, body, insert_after anchor (True) or replace anchor (False), prefix
 REGIONS: list[tuple[str, str, str, bool, str]] = [
     ("kernel", KERNEL_ANCHOR, KERNEL_BODY, True, "\n\n\n"),
     ("numa_pool", NUMA_POOL_ANCHOR, NUMA_POOL_BODY, False, ""),
+    ("numa_log", NUMA_LOG_ANCHOR, NUMA_LOG_BODY, False, ""),
     ("close_pool", CLOSE_POOL_ANCHOR, CLOSE_POOL_BODY, False, ""),
     ("init", INIT_ANCHOR, INIT_BODY, True, "\n\n"),
     ("publish", PUBLISH_ANCHOR, PUBLISH_BODY, False, ""),
     ("flush", FLUSH_ANCHOR, FLUSH_BODY, False, ""),
     ("decode_gather", DECODE_ANCHOR, DECODE_BODY, False, ""),
+    ("prepare_err_check", PREPARE_ERR_CHECK_ANCHOR, PREPARE_ERR_CHECK_BODY, False, ""),
+    ("decode_tier_b_oneshot", TIER_B_ONESHOT_ANCHOR, TIER_B_ONESHOT_BODY, False, ""),
+    ("prefill_sig", PREFILL_SIG_ANCHOR, PREFILL_SIG_BODY, False, ""),
     ("prefill_ag", PREFILL_AG_ANCHOR, PREFILL_AG_BODY, False, ""),
     ("close_mgr", CLOSE_MGR_ANCHOR, CLOSE_MGR_BODY, False, ""),
 ]

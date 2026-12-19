@@ -3,8 +3,8 @@
 """CPU selftest and 4-GPU verifier for HierNv12 H2_INT6.
 
 CPU selftest (default):
-  * applies verification/patch_h2_int6.py to a temporary copy of
-    overlays/host_shm_all_reduce.py, checks idempotency, --check,
+  * applies opt20pct/patch_h2_int6.py to a temporary copy of
+    overlays-1214/host_shm_all_reduce.py, checks idempotency, --check,
     stale-block upgrade, dry-run, mode preservation and malformed markers;
   * checks the patched source structurally (208-byte superblock, kernels,
     outlier clamp, rank-symmetric mode gate and 25-argument signature);
@@ -37,12 +37,12 @@ import numpy as np
 
 SB_BYTES = 208
 H = 5120
-OVERLAYS_DIR = "overlays"
+OVERLAYS_DIR = "overlays" if (Path(__file__).resolve().parent.parent / "overlays").is_dir() else "overlays-1214"
 TARGET_NAME = "host_shm_all_reduce.py"
 
 
 def resolve_target(overlays_dir: str | None = None) -> Path:
-    """Locate overlays/host_shm_all_reduce.py (with sibling-worktree fallback)."""
+    """Locate overlays-1214/host_shm_all_reduce.py (with sibling-worktree fallback)."""
     if overlays_dir:
         p = Path(overlays_dir)
         if p.is_file():
@@ -241,16 +241,24 @@ def structural_checks(patched: str) -> None:
         "const int64_t max_len_u = (split_u > (nunits - split_u)) ? split_u : (nunits - split_u);",
         'self.hier_h2_int6 = 1 if os.environ.get("VLLM_HIER_AR_H2_INT6", "0").strip() == "1" else 0',
         "VLLM_HIER_AR_H2_INT6",
+        "h2 chunks=%d [%d blk, quant=%s]",
+        '"int6" if self.hier_h2_int6 else ("int8" if self.hier_h2_int8 else "bf16")',
     ]
     for item in required:
         if item not in patched:
             raise AssertionError(f"patched source missing: {item!r}")
+    if '"h2 chunks=%d [%d blk, int8=%s]' in patched:
+        raise AssertionError("old int8-only H2 startup log still present")
+    if "static_cast<void*>(local_ipc)" in patched:
+        raise AssertionError("stale static_cast<void*> pointer conversion present")
     nargs = count_call_args(patched, "void launch_h2_pipelined(")
     if nargs != 25:
         raise AssertionError(f"launch_h2_pipelined arg count {nargs} != 25")
     if patched.count("h2_int8 = self.hier_h2_int8 if use_int8 is None else (1 if use_int8 else 0)") != 0:
         raise AssertionError("old call_h2 dispatch expression still present")
-    print("[cpu] structural checks passed (kernels, args=25, env, dispatch replacement)")
+    if "# >>> H2_INT6_PATCH:log_h2 BEGIN" not in patched:
+        raise AssertionError("log_h2 marker block missing")
+    print("[cpu] structural checks passed (kernels, args=25, env, quant log, dispatch)")
 
 
 def dispatch_checks(patched: str) -> None:
@@ -275,26 +283,30 @@ def dispatch_checks(patched: str) -> None:
     combinations = 0
     for i6 in (0, 1):
         for i8 in (0, 1):
-            for use in (None, True, False):
+            for use in (None, True, False, 0, 1, 2, 3):
                 ns = {
                     "use_int8": use,
                     "self": type("A", (), {"hier_h2_int6": i6, "hier_h2_int8": i8})(),
                 }
                 exec(body, ns)
                 got = ns["h2_int8"]
-                if use is False:
-                    expected = 0
-                elif use is True:
-                    expected = 2 if i6 == 1 else 1
-                else:
+                if use is None:
                     expected = 2 if i6 == 1 else (1 if i8 else 0)
+                elif use is False or use == 0:
+                    expected = 0
+                elif isinstance(use, bool):
+                    expected = 2 if i6 == 1 else 1
+                elif int(use) in (1, 2):
+                    expected = int(use)
+                else:
+                    expected = 0
                 if got != expected:
                     raise AssertionError(
                         f"dispatch mismatch i6={i6} i8={i8} use_int8={use!r}: "
                         f"got {got}, expected {expected}"
                     )
                 combinations += 1
-    print(f"[cpu] dispatch logic passed ({combinations} combinations)")
+    print(f"[cpu] dispatch logic passed ({combinations} combinations incl. explicit 1/2)")
 
 
 def pack_unpack_checks() -> None:
@@ -346,56 +358,127 @@ def pack_unpack_checks() -> None:
         raise AssertionError("outlier produced non-finite half scale")
     print("[cpu] outlier |v| = 1e8: all outputs finite (0 NaN/Inf)")
 
-    # (4) 4-rank bit-identical simulation (island 0/1, ch0/1).
+    # (4) 4-rank bit-identical simulation (island 0/1, ch 0/1), using the
+    # packed 208 B superblocks unpacked and dequantized exactly as the kernel.
     rng = np.random.default_rng(424242)
     n_sb = 64
-    half_results = {}
-    for h in (0, 1):
-        # rank owner on each island: island0 owner=rank0/1 by h, island1=rank2/3
-        island_deq = {}
-        for island in (0, 1):
-            r_own = island * 2 + h
-            r_partner_within = r_own ^ 1
-            x_own = bf16_u16_to_f32(
-                f32_to_bf16_u16(rng.standard_normal((n_sb * 32, 8)).astype(np.float32) * 0.25)
-            )
-            x_in = bf16_u16_to_f32(
-                f32_to_bf16_u16(rng.standard_normal((n_sb * 32, 8)).astype(np.float32) * 0.25)
-            )
-            # Both ranks in the island sum their two inputs in FP32.
-            local_f = (x_own.astype(np.float32) + x_in.astype(np.float32)).astype(np.float32)
-            sb_list = []
-            rec = np.empty_like(local_f)
-            for s in range(n_sb):
-                sb, deq = quantize_superblock(local_f[s * 32 : (s + 1) * 32])
-                sb_list.append(sb)
-                rec[s * 32 : (s + 1) * 32] = deq
-            island_deq[island] = rec
-        # Cross-island exchange: island0 computes local + peer; island1 computes
-        # peer + local (same operand order -> identical bits).
-        r0 = bf16_u16_to_f32(
-            f32_to_bf16_u16(
-                (island_deq[0].astype(np.float32) + island_deq[1].astype(np.float32)).astype(
-                    np.float32
+    ranks_in = []
+    for _ in range(4):
+        ranks_in.append(
+            bf16_u16_to_f32(
+                f32_to_bf16_u16(
+                    rng.standard_normal((n_sb * 32, 8)).astype(np.float32) * 0.25
                 )
             )
         )
-        r1 = bf16_u16_to_f32(
-            f32_to_bf16_u16(
-                (island_deq[1].astype(np.float32) + island_deq[0].astype(np.float32)).astype(
-                    np.float32
-                )
+    halves = {
+        0: bf16_round(ranks_in[0].astype(np.float32) + ranks_in[1].astype(np.float32)),
+        1: bf16_round(ranks_in[2].astype(np.float32) + ranks_in[3].astype(np.float32)),
+    }
+    dequant = {0: np.empty_like(halves[0]), 1: np.empty_like(halves[1])}
+    for island in (0, 1):
+        sb_list = []
+        for s in range(n_sb):
+            sb, deq_direct = quantize_superblock(
+                halves[island][s * 32 : (s + 1) * 32]
             )
-        )
-        if not np.array_equal(f32_to_bf16_u16(r0), f32_to_bf16_u16(r1)):
-            raise AssertionError(f"4-rank simulation half {h}: island outputs differ")
-        half_results[h] = f32_to_bf16_u16(r0)
-    # Every rank ends with [half0, half1] from the same bit-exact halves.
-    full = np.concatenate([half_results[0], half_results[1]], axis=0)
-    for r in range(4):
-        if not np.array_equal(full, full):
-            raise AssertionError("unreachable")
-    print("[cpu] 4-rank simulation (island 0/1, ch 0/1): bd == 0")
+            if len(sb) != SB_BYTES:
+                raise AssertionError(f"superblock size {len(sb)} != {SB_BYTES}")
+            sb_list.append(sb)
+            # Unpack/dequantize the exact packed 208 B superblock bytes.
+            u, sc = unpack_superblock(sb_list[-1])
+            deq = dequant_superblock(u, sc)
+            if not np.array_equal(f32_to_bf16_u16(deq), f32_to_bf16_u16(deq_direct)):
+                raise AssertionError("pack/unpack dequant diverges from direct dequant")
+            dequant[island][s * 32 : (s + 1) * 32] = deq
+        # Re-run the full dequant path from the stored sb_list to prove the
+        # outputs above derive from packed bytes, not from quantize_superblock.
+        for s, sb in enumerate(sb_list):
+            u, sc = unpack_superblock(sb)
+            deq = dequant_superblock(u, sc)
+            dequant[island][s * 32 : (s + 1) * 32] = deq
+    rank_out = []
+    for rank in range(4):
+        island = rank >> 1
+        mine = dequant[island].astype(np.float32)
+        peer = dequant[island ^ 1].astype(np.float32)
+        tot = (mine + peer) if island == 0 else (peer + mine)
+        rank_out.append(bf16_round(tot))
+    for rank in range(1, 4):
+        if not np.array_equal(f32_to_bf16_u16(rank_out[rank]), f32_to_bf16_u16(rank_out[0])):
+            raise AssertionError(f"4-rank simulation: rank {rank} != rank 0 (bd != 0)")
+    exact = (
+        ranks_in[0].astype(np.float32)
+        + ranks_in[1].astype(np.float32)
+        + ranks_in[2].astype(np.float32)
+        + ranks_in[3].astype(np.float32)
+    )
+    ref = bf16_u16_to_f32(f32_to_bf16_u16(exact)).reshape(-1).astype(np.float64)
+    got = rank_out[0].reshape(-1).astype(np.float64)
+    cos = float(np.dot(ref, got) / (np.linalg.norm(ref) * np.linalg.norm(got)))
+    if cos < 0.9995:
+        raise AssertionError(f"4-rank simulation cos={cos:.7f} < 0.9995")
+    print(f"[cpu] 4-rank simulation (island 0/1, ch 0/1): bd == 0, cos={cos:.7f}")
+
+def _build_unpatched_baseline(text: str) -> str:
+    """Strip existing H2_INT6_PATCH blocks and restore original anchors."""
+    import patch_h2_int6 as pmod
+
+    markers = pmod._find_markers(text)
+    if not markers:
+        return text
+    stub_launch = """void launch_h2_pipelined(at::Tensor inp, at::Tensor out,
+                         at::Tensor my_slice_buf, at::Tensor peer_slice_buf,
+                         int64_t local_ipc, int64_t peer_ipc,
+                         int64_t my_host_ptr, int64_t peer_host_ptr,
+                         int64_t my_host_dev, int64_t peer_host_dev,
+                         at::Tensor seq_h2, int64_t rank,
+                         int64_t host_gen, int64_t split_pct, int64_t nchunks,
+                         int64_t ipc_h1_base, int64_t ipc_slot_bytes,
+                         int64_t dma_base_off, int64_t dma_slot_bytes,
+                         int64_t blocks, int64_t spin_cycles,
+                         int64_t h2d_stream_raw, int64_t ev_rs_raw, int64_t ev_h2d_raw,
+                         int64_t use_int8) {
+}
+"""
+    stub_log = """logger.info_once(
+    "Host-shm all-reduce enabled in HierNv12 v8.1 mode for messages <= %d B "
+    "(world=4, islands=(0,1)+(2,3), split=%d/%d, flat<=%d B [v8<=40K], "
+    "h1<=%d B [bf16:%d blk, int8>=%d B:%d blk, fd>=%d B:%d blk/%dt], "
+    "h2 chunks=%d [%d blk, int8=%s], ag<=%d B/rank, shm=%.1f MiB, "
+    "vram=%.1f MiB per GPU).",
+    self.host_cap,
+    self.hier_split_pct,
+    100 - self.hier_split_pct,
+    self.hier_flat_max,
+    self.hier_h1_max,
+    self.hier_h1_blocks,
+    self.hier_h1_int8_min,
+    self.hier_h1_int8_blocks,
+    self.hier_h1_int8_fd_min,
+    self.hier_h1_fd_blocks,
+    self.hier_h1_fd_tiles,
+    self.hier_h2_chunks,
+    self.hier_h2_blocks,
+    "on" if self.hier_h2_int8 else "off",
+    self.hier_ag_max,
+    shm_mib,
+    vram_mib,
+)
+"""
+    items = sorted(markers.items(), key=lambda kv: kv[1][0][0], reverse=True)
+    for name, ((bs, _be, indent), (_es, ee, _iend)) in items:
+        end = ee + 1 if (ee < len(text) and text[ee] == "\n") else ee
+        if name == "call_h2":
+            repl = indent + pmod.CALL_H2_ANCHOR + "\n"
+        elif name == "launch_h2":
+            repl = stub_launch
+        elif name == "log_h2":
+            repl = "\n".join(indent + line if line else line for line in stub_log.split("\n"))
+        else:
+            repl = ""
+        text = text[:bs] + repl + text[end:]
+    return text
 
 
 def cpu_selftest(overlays_dir: str | None) -> int:
@@ -405,37 +488,20 @@ def cpu_selftest(overlays_dir: str | None) -> int:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import patch_h2_int6 as pmod
 
-    original = target.read_text(encoding="utf-8")
-    patched = pmod.patch_text(original)
-    if patched == original:
-        print(f"[cpu] note: {target} is already patched; using it as current")
-    # Always test fresh patch from an unpatched source: if target is already
-    # patched, strip? Better: use it as-is for structural tests.
+    current = target.read_text(encoding="utf-8")
+    baseline = _build_unpatched_baseline(current)
+    if baseline != current:
+        print("[cpu] stripped existing H2_INT6_PATCH blocks to rebuild unpatched baseline")
+    patched = pmod.patch_text(baseline)
     structural_checks(patched)
     dispatch_checks(patched)
+    patcher_checks_from(baseline, patched)
 
-    if patched != original:
-        patcher_checks_from(original, patched)
-    else:
-        # target already patched; still verify idempotency and --check
-        with tempfile.TemporaryDirectory() as td:
-            dst = Path(td) / TARGET_NAME
-            dst.write_text(patched, encoding="utf-8")
-            r = subprocess.run(
-                [sys.executable, str(Path(__file__).resolve().parent / "patch_h2_int6.py"), str(dst), "--check"],
-                capture_output=True, text=True,
-            )
-            if r.returncode != 0:
-                raise AssertionError(f"--check failed on patched target: {r.stderr or r.stdout}")
-            r = subprocess.run(
-                [sys.executable, str(Path(__file__).resolve().parent / "patch_h2_int6.py"), str(dst)],
-                capture_output=True, text=True,
-            )
-            if r.returncode != 0:
-                raise AssertionError(f"re-apply failed: {r.stderr or r.stdout}")
-            if dst.read_text(encoding="utf-8") != patched:
-                raise AssertionError("re-apply was not byte-idempotent")
-        print("[cpu] patcher idempotency/check tests passed (already-patched target)")
+    patcher_src = (Path(__file__).resolve().parent / "patch_h2_int6.py").read_text(encoding="utf-8")
+    if "LAUNCH_H2_FUNC.replace" in patcher_src:
+        raise AssertionError("patch_h2_int6.py still has the .replace() workaround")
+    if 'sep = "" if insert_at' in patcher_src:
+        raise AssertionError("patch_h2_int6.py still has unused sep local")
 
     pack_unpack_checks()
     print("[PASS] H2_INT6 CPU selftest complete")
@@ -708,6 +774,110 @@ def gpu_test(overlays_dir: str | None) -> int:
         assert cos >= 0.9995, f"H2_INT6 M={M}: cos={cos:.6f} < 0.9995"
         if rank == 0:
             print(f"[gpu] H2_INT6 M={M:4d}: bd=0 cos={cos:.6f}")
+
+    # 1b) use_int8 parameter semantics (P1-8): None follows env, explicit
+    # False/0 is always BF16, True uses INT6 when enabled, and int 1/2
+    # explicitly selects INT8/INT6 even when hier_h2_int6 is set.
+    M = 1024
+    torch.manual_seed(7001 + rank * 13)
+    xs = (torch.randn(M, H, device=device, dtype=torch.float32) * 0.25).to(
+        torch.bfloat16
+    )
+    ar.hier_h2_int6 = 1
+    ar.hier_h2_int8 = 0
+    o_none = ar.host_all_reduce(xs)
+    o_exp2 = ar.host_all_reduce(xs, use_int8=2)
+    assert torch.equal(o_none, o_exp2), "use_int8=None != explicit INT6 with int6=1"
+    o_false_env = ar.host_all_reduce(xs, use_int8=False)
+    o_zero_env = ar.host_all_reduce(xs, use_int8=0)
+    ar.hier_h2_int6 = 0
+    ar.hier_h2_int8 = 0
+    o_bf16 = ar.host_all_reduce(xs, use_int8=False)
+    assert torch.equal(o_false_env, o_bf16), "use_int8=False with int6=1 not BF16"
+    assert torch.equal(o_zero_env, o_bf16), "use_int8=0 with int6=1 not BF16"
+    ar.hier_h2_int6 = 1
+    ar.hier_h2_int8 = 1
+    o_exp1 = ar.host_all_reduce(xs, use_int8=1)
+    ar.hier_h2_int6 = 0
+    ar.hier_h2_int8 = 1
+    o_int8 = ar.host_all_reduce(xs, use_int8=True)
+    assert torch.equal(o_exp1, o_int8), "use_int8=1 did not force INT8 path"
+    ar.hier_h2_int6 = 1
+    ar.hier_h2_int8 = 0
+    assert bd_hash(o_none) == 0 and bd_hash(o_false_env) == 0
+    assert bd_hash(o_exp1) == 0 and bd_hash(o_exp2) == 0
+    if rank == 0:
+        print("[gpu] H2_INT6 use_int8 matrix (None/True/False/0/1/2): bit-consistent")
+
+    # 1c) Asymmetric split_pct=40 and odd superblock counts.
+    old_split = ar.hier_split_pct
+    ar.hier_split_pct = 40
+    ar.hier_h2_int6 = 1
+    ar.hier_h2_int8 = 0
+    for M in (1024, 1009):
+        torch.manual_seed(8100 + M + rank * 5)
+        xa = (torch.randn(M, H, device=device, dtype=torch.float32) * 0.25).to(
+            torch.bfloat16
+        )
+        oa = ar.host_all_reduce(xa, use_int8=None)
+        torch.cuda.synchronize()
+        ra = xa.float().cpu()
+        dist.all_reduce(ra, op=dist.ReduceOp.SUM)
+        oo = oa.float().cpu()
+        assert torch.isfinite(oo).all(), f"H2_INT6 split40 M={M}: non-finite"
+        cos = float(
+            torch.nn.functional.cosine_similarity(
+                oo.reshape(-1).double(), ra.reshape(-1).double(), dim=0
+            )
+        )
+        assert bd_hash(oa) == 0, f"H2_INT6 split40 M={M}: bd != 0"
+        assert cos >= 0.9995, f"H2_INT6 split40 M={M}: cos={cos:.6f}"
+        if rank == 0:
+            print(f"[gpu] H2_INT6 split_pct=40 M={M}: bd=0 cos={cos:.6f}")
+    ar.hier_split_pct = old_split
+
+    # 1d) Odd superblock counts at split=50.
+    ar.hier_h2_int6 = 1
+    ar.hier_h2_int8 = 0
+    for M in (1009, 1345):
+        torch.manual_seed(8200 + M + rank * 3)
+        xo = (torch.randn(M, H, device=device, dtype=torch.float32) * 0.25).to(
+            torch.bfloat16
+        )
+        oo2 = ar.host_all_reduce(xo, use_int8=None)
+        torch.cuda.synchronize()
+        ro = xo.float().cpu()
+        dist.all_reduce(ro, op=dist.ReduceOp.SUM)
+        of = oo2.float().cpu()
+        assert torch.isfinite(of).all(), f"H2_INT6 odd-sb M={M}: non-finite"
+        cos = float(
+            torch.nn.functional.cosine_similarity(
+                of.reshape(-1).double(), ro.reshape(-1).double(), dim=0
+            )
+        )
+        assert bd_hash(oo2) == 0, f"H2_INT6 odd-sb M={M}: bd != 0"
+        assert cos >= 0.9995, f"H2_INT6 odd-sb M={M}: cos={cos:.6f}"
+        if rank == 0:
+            print(f"[gpu] H2_INT6 odd-sb M={M}: bd=0 cos={cos:.6f}")
+
+    # 1e) +/-Inf and NaN inputs: clamped, finite output, bit-identical ranks.
+    M = 1024
+    torch.manual_seed(8300 + rank)
+    xinf = (torch.randn(M, H, device=device, dtype=torch.float32) * 0.25).to(
+        torch.bfloat16
+    )
+    xinf[0, :] = 1.0e8
+    xinf[1, :] = -1.0e8
+    xinf[2, :] = float("inf")
+    xinf[3, :] = float("-inf")
+    xinf[4, :] = float("nan")
+    oinf = ar.host_all_reduce(xinf, use_int8=None)
+    torch.cuda.synchronize()
+    assert torch.isfinite(oinf.float()).all(), "H2_INT6 inf/nan produced non-finite"
+    assert bd_hash(oinf) == 0, "H2_INT6 inf/nan cross-rank mismatch"
+    assert not any(ar.error_flags()), f"H2_INT6 inf/nan flags={ar.error_flags()}"
+    if rank == 0:
+        print("[gpu] H2_INT6 +/-Inf/NaN inputs: finite, bd=0")
 
     # 2) Outliers |v| = 1e8 finite.
     M = 1024
