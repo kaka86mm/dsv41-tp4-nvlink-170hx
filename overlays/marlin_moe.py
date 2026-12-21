@@ -468,6 +468,17 @@ def fused_marlin_moe(
                                 _ct.c_void_p,
                             ]
                             _blib.opt_mxfp4_bf16tc_w2.restype = _ct.c_int
+                            if hasattr(_blib, "opt_mxfp4_bf16tc_w2_reduce"):
+                                _blib.opt_mxfp4_bf16tc_w2_reduce.argtypes = [
+                                    _ct.c_void_p, _ct.c_void_p, _ct.c_void_p,
+                                    _ct.c_void_p, _ct.c_void_p,
+                                    _ct.c_void_p, _ct.c_void_p, _ct.c_void_p, _ct.c_void_p,
+                                    _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int,
+                                    _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int,
+                                    _ct.c_int, _ct.c_int,
+                                    _ct.c_void_p,
+                                ]
+                                _blib.opt_mxfp4_bf16tc_w2_reduce.restype = _ct.c_int
                 fused_marlin_moe._opt_bf16tc_lib = _blib
             if _blib:
                 _ob_log = getattr(fused_marlin_moe, "_opt_bf16tc_log", None)
@@ -529,13 +540,47 @@ def fused_marlin_moe(
                     _ic2 = _resize_cache(intermediate_cache2, (_rows, _N_inter))
                 else:
                     _ic2 = torch.empty((_rows, _N_inter), device=_hs.device, dtype=_hs.dtype)
-                if intermediate_cache13 is not None and intermediate_cache13.numel() >= _rows * K:
-                    _ic3 = _resize_cache(intermediate_cache13, (_rows, K))
-                else:
-                    _ic3 = torch.empty((_rows, K), device=_hs.device, dtype=_hs.dtype)
+                _w2_fenv = os.environ.get("VLLM_OPT_BF16TC_W2_FUSED_SUM", "0").strip().lower()
+                _w2_rmode = 0
+                if _w2_fenv in ("bf16", "1"):
+                    _w2_rmode = 1
+                elif _w2_fenv in ("fp32", "2"):
+                    _w2_rmode = 2
+                _ob_w2_fused = False
+                if (
+                    _w2_rmode in (1, 2)
+                    and hasattr(_blib, "opt_mxfp4_bf16tc_w2_reduce")
+                    and _bm_b in (32, 64)
+                    and (
+                        moe_sum is None
+                        or moe_sum is ops.moe_sum
+                        or getattr(getattr(moe_sum, "__func__", None), "__qualname__", "") == "MarlinExperts.moe_sum"
+                    )
+                    and (
+                        output is None
+                        or (
+                            output.is_contiguous()
+                            and output.dtype == torch.bfloat16
+                            and tuple(output.shape) == (_orig_M, K)
+                            and (output.data_ptr() & 15) == 0
+                        )
+                    )
+                    and (
+                        output is None
+                        or output.data_ptr() != _hs.data_ptr()
+                    )
+                    and (output is not None or not _ob_inplace)
+                ):
+                    _ob_w2_fused = True
+                if not _ob_w2_fused:
+                    if intermediate_cache13 is not None and intermediate_cache13.numel() >= _rows * K:
+                        _ic3 = _resize_cache(intermediate_cache13, (_rows, K))
+                    else:
+                        _ic3 = torch.empty((_rows, K), device=_hs.device, dtype=_hs.dtype)
                 _clamp = float(activation_config.clamp_limit) if (activation_config is not None and getattr(activation_config, "clamp_limit", None) is not None) else 0.0
                 _st = torch.cuda.current_stream(_hs.device).cuda_stream
                 _max_blks = min(int(_e_ids.shape[0]), (_rows + _E_local * (_bm_b - 1)) // _bm_b)
+                _ob_output_orig = output
                 with torch.cuda.device(_hs.device):
                     _rc1 = _blib.opt_mxfp4_bf16tc_w13_swiglu(
                         _hs.data_ptr(), w1.data_ptr(), w1_scale.data_ptr(), _ic2.data_ptr(),
@@ -543,7 +588,40 @@ def fused_marlin_moe(
                         int(_orig_M), int(2 * _N_inter), int(K), int(topk),
                         _bm_b, _max_blks, _E_local, _p1, _clamp, _st,
                     )
-                if _rc1 == 0:
+                if _rc1 == 0 and _ob_w2_fused:
+                    if output is None:
+                        output = torch.empty((_orig_M, K), device=_hs.device, dtype=_hs.dtype)
+                    _ob_scratch_ptr = 0
+                    if _w2_rmode == 2:
+                        _ob_fbytes = _orig_M * K * 4
+                        _c13 = intermediate_cache13
+                        if (
+                            _c13 is not None
+                            and _c13.is_contiguous()
+                            and (_c13.data_ptr() & 15) == 0
+                            and _c13.numel() * _c13.element_size() >= _ob_fbytes
+                        ):
+                            _ob_scratch = _c13.view(torch.uint8).reshape(-1)[:_ob_fbytes].view(torch.float32)
+                        else:
+                            _ob_f32_cache = getattr(fused_marlin_moe, "_opt_bf16tc_f32_scratch", None)
+                            if _ob_f32_cache is None:
+                                _ob_f32_cache = {}
+                                fused_marlin_moe._opt_bf16tc_f32_scratch = _ob_f32_cache
+                            _ob_f32_buf = _ob_f32_cache.get(_ob_dev)
+                            if _ob_f32_buf is None or _ob_f32_buf.numel() < _orig_M * K:
+                                _ob_f32_buf = torch.empty((_orig_M * K,), dtype=torch.float32, device=_hs.device)
+                                _ob_f32_cache[_ob_dev] = _ob_f32_buf
+                            _ob_scratch = _ob_f32_buf[:_orig_M * K]
+                        _ob_scratch_ptr = _ob_scratch.data_ptr()
+                    with torch.cuda.device(_hs.device):
+                        _rc2 = _blib.opt_mxfp4_bf16tc_w2_reduce(
+                            _ic2.data_ptr(), w2.data_ptr(), w2_scale.data_ptr(),
+                            output.data_ptr(), _ob_scratch_ptr,
+                            _s_ids.data_ptr(), _e_ids.data_ptr(), _npad.data_ptr(), _tw.data_ptr(),
+                            int(_orig_M), int(K), int(_N_inter), int(topk),
+                            1, _bm_b, _max_blks, _E_local, _p2, _w2_rmode, _st,
+                        )
+                elif _rc1 == 0:
                     with torch.cuda.device(_hs.device):
                         _rc2 = _blib.opt_mxfp4_bf16tc_w2(
                             _ic2.data_ptr(), w2.data_ptr(), w2_scale.data_ptr(), _ic3.data_ptr(),
@@ -554,6 +632,8 @@ def fused_marlin_moe(
                 else:
                     _rc2 = _rc1
                 if _rc1 != 0 or _rc2 != 0:
+                    if _ob_w2_fused and _ob_output_orig is None:
+                        output = None
                     if _ob_log is not None and not getattr(fused_marlin_moe, "_opt_bf16tc_warned_rc", False):
                         fused_marlin_moe._opt_bf16tc_warned_rc = True
                         _ob_log.warning(
@@ -569,6 +649,8 @@ def fused_marlin_moe(
                             "VLLM_OPT_BF16TC_MOE ACTIVE: M=%d E=%d NI=%d K=%d BM=%d prescaled=(%d,%d)",
                             _orig_M, _E_local, _N_inter, K, _bm_b, _p1, _p2,
                         )
+                    if _ob_w2_fused:
+                        return output
                     _moe_out = _ic3.view(_orig_M, topk, K)
                     if output is None:
                         output = hidden_states if _ob_inplace else torch.empty_like(hidden_states)

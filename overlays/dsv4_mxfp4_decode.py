@@ -150,7 +150,9 @@ def _tp4_w13_cfg(M: int, dq: int, fused_act: bool) -> tuple[int, int]:
         # dynks3 (c11): GPU-side nblk-aware KS=5 (<28) / KS=4 (28..44) / KS=2 (>=45)
         # with zero-atomic static warp scheduling; beats c10 across M=2..48 on 126 SMs.
         return (11, 5) if fused_act else (0, 4)
-    if M <= 127:
+    # <<< OPT_TP4_W13_C13_MIN_M_BEGIN
+    if M < int(os.environ.get("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M", "128")):
+    # >>> OPT_TP4_W13_C13_MIN_M_END
         # c1 (KS=2, CR=4, TW=1, occ=5): beats c10 across M=49..127 (nblk=60..295)
         # by halving partial traffic & sync atomics in the nblk=60..129 regime.
         return (1, 2) if fused_act else (2, 4)
@@ -1126,7 +1128,10 @@ def _try_run_v2(
         and limit is not None
         and mul_topk_weights_in_gemm2
         and dq in (0, 3)
-        and M >= int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128"))
+        and M >= min(
+            int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128")),
+            int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128")),
+        )
         and M <= _max_tokens()
         and slots <= 4096
         and 1 <= int(w1.size(0)) <= 512
@@ -1198,8 +1203,14 @@ def _try_run_v2(
             and _scales_ok(w2_scale, 128) is True
         ):
             _h_e = int(w1.size(0))
-            _h_thresh = int(os.environ.get("VLLM_OPT_TP4_HYBRID_THRESH", "8"))
-            _h_bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_BM", "16"))
+            _h_mid_min = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128"))
+            _h_min_m = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128"))
+            if _h_mid_min <= M < _h_min_m:
+                _h_thresh = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_THRESH", "8"))
+                _h_bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_BM", "16"))
+            else:
+                _h_thresh = int(os.environ.get("VLLM_OPT_TP4_HYBRID_THRESH", "8"))
+                _h_bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_BM", "16"))
             if _h_bm not in (16, 32):
                 _h_bm = 16
             _h_tid = (

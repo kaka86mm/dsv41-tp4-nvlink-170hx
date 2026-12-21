@@ -134,6 +134,27 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&v);
 }
 
+// SM80-legal BF16x2 global reduction-add. Hardware red.global.add.noftz.bf16x2
+// needs sm_90+, so on sm_80 fall back to an atomicCAS loop over __hadd2.
+__device__ __forceinline__ void bf16x2_atomic_add(uint32_t* addr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile(
+        "red.global.add.noftz.bf16x2 [%0], %1;\n"
+        :: "l"(addr), "r"(val) : "memory");
+#else
+    uint32_t old = *addr;
+    for (;;) {
+        const __nv_bfloat162 a = *reinterpret_cast<const __nv_bfloat162*>(&old);
+        const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&val);
+        const __nv_bfloat162 sum = __hadd2(a, b);
+        const uint32_t sum_bits = *reinterpret_cast<const uint32_t*>(&sum);
+        const uint32_t prev = atomicCAS(addr, old, sum_bits);
+        if (prev == old) break;
+        old = prev;
+    }
+#endif
+}
+
 __device__ __forceinline__ float silu_mul_clamp(float g, float u, float limit) {
     if (limit > 0.0f) {
         g = fminf(g, limit);
@@ -161,8 +182,10 @@ struct Bf16Tile {
     static constexpr int shared_bytes = meta_bytes + stages * stage_bytes;
 };
 
-template <int BM, bool FUSE_SWIGLU, bool Prescaled = true>
-__global__ __launch_bounds__(Bf16Tile<BM, FUSE_SWIGLU>::threads, Bf16Tile<BM, FUSE_SWIGLU>::min_ctas)
+template <int BM, bool FUSE_SWIGLU, bool Prescaled = true, int REDUCE_MODE = 0>
+__global__ __launch_bounds__(
+    Bf16Tile<BM, FUSE_SWIGLU>::threads,
+    (BM == 64 && REDUCE_MODE == 1) ? 3 : Bf16Tile<BM, FUSE_SWIGLU>::min_ctas)
 void mxfp4_bf16tc_moe_kernel(
     const __nv_bfloat16* __restrict__ A,
     const uint4* __restrict__ B_marlin,
@@ -181,6 +204,10 @@ void mxfp4_bf16tc_moe_kernel(
     float swiglu_limit,
     int max_m_blocks,
     int num_experts) {
+    static_assert(REDUCE_MODE >= 0 && REDUCE_MODE <= 2,
+                  "REDUCE_MODE must be 0, 1 (bf16 red.add), or 2 (fp32 atomicAdd)");
+    static_assert(REDUCE_MODE == 0 || !FUSE_SWIGLU,
+                  "REDUCE_MODE is only supported for FUSE_SWIGLU=false (w2)");
     using Tile = Bf16Tile<BM, FUSE_SWIGLU>;
     constexpr bool kSqueezeAPtrs = (BM == 64) && (!FUSE_SWIGLU) && (OPT_BF16TC_BM64_CTAS == 4);
     constexpr int BK = 64;
@@ -477,9 +504,56 @@ void mxfp4_bf16tc_moe_kernel(
     const int tid_in_g = lane & 3;
     constexpr int COLS = FUSE_SWIGLU ? 64 : 128;
     constexpr int STRIDE = COLS + 8;
-    uint16_t* out = reinterpret_cast<uint16_t*>(pipe_base);
     const int warp_col = warp_id * 16;
 
+    if constexpr (REDUCE_MODE == 2) {
+        // Fused direct FP32 reduction into zeroed scratch C_f32[M, K]: stage
+        // FP32 outputs through pipe_base (s_c_row/s_tw live in meta_bytes before
+        // it), then emit 100% coalesced warp-per-row RED.E.ADD.F32 atomics.
+        float* __restrict__ out_f32 = reinterpret_cast<float*>(pipe_base);
+        constexpr int STRIDE_F32 = 132;
+        static_assert(BM * STRIDE_F32 * 4 <= Tile::stages * Tile::stage_bytes,
+                      "FP32 staging buffer exceeds pipeline SMEM");
+        #pragma unroll
+        for (int m = 0; m < M_TILES; ++m) {
+            if (m >= active_mt) continue;
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int row = (m << 4) + gid + (h << 3);
+                const float tw = mul_topk_weights ? s_tw[row] : 1.0f;
+                #pragma unroll
+                for (int n = 0; n < N_FRAGMENTS; ++n) {
+                    const int col_o = warp_col + (n & 1) * 8 + (n >> 1) * 64 + tid_in_g * 2;
+                    float v0 = acc[m][n][2 * h];
+                    float v1 = acc[m][n][2 * h + 1];
+                    if (mul_topk_weights) {
+                        v0 *= tw;
+                        v1 *= tw;
+                    }
+                    *reinterpret_cast<float2*>(out_f32 + row * STRIDE_F32 + col_o) =
+                        float2{v0, v1};
+                }
+            }
+        }
+        __syncthreads();
+        float* __restrict__ C_f32 = reinterpret_cast<float*>(C);
+        for (int r = warp_id; r < active_rows; r += 4) {
+            const int tok_slot = s_c_row[r];
+            if (tok_slot < 0) continue;
+            const int tok_id = tok_slot / top_k;
+            if (tok_id >= size_m) continue;
+            float* dst = C_f32 + static_cast<size_t>(tok_id) * static_cast<size_t>(size_n) +
+                         n_tile * COLS;
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int col = c * 32 + lane;
+                atomicAdd(dst + col, out_f32[r * STRIDE_F32 + col]);
+            }
+        }
+        return;
+    }
+
+    uint16_t* out = reinterpret_cast<uint16_t*>(pipe_base);
     #pragma unroll
     for (int m = 0; m < M_TILES; ++m) {
         if (m >= active_mt) continue;
@@ -505,14 +579,39 @@ void mxfp4_bf16tc_moe_kernel(
     }
     __syncthreads();
 
-    constexpr int THREADS_PER_ROW = COLS / 8;
-    const int out_col = (tid % THREADS_PER_ROW) * 8;
-    const int out_cols = FUSE_SWIGLU ? (size_n >> 1) : size_n;
-    for (int r = tid / THREADS_PER_ROW; r < active_rows; r += Tile::threads / THREADS_PER_ROW) {
-        const int row = s_c_row[r];
-        if (row >= 0) {
-            *reinterpret_cast<uint4*>(C + static_cast<size_t>(row) * out_cols + n_tile * COLS + out_col) =
-                *reinterpret_cast<const uint4*>(out + r * STRIDE + out_col);
+    if constexpr (REDUCE_MODE == 1) {
+        // Fused direct BF16x2 reduction into zeroed C[M, K], 1 warp per row:
+        // 64 uint32 = 128 BF16 elements, 100% coalesced per warp.
+        const size_t row_stride_u32 = static_cast<size_t>(size_n) >> 1;
+        const int n_col_u32 = (n_tile * COLS) >> 1;
+        #pragma unroll 1
+        for (int r = warp_id; r < active_rows; r += 4) {
+            const int row = s_c_row[r];
+            if (row >= 0) {
+                const int tok_id = row / top_k;
+                if (tok_id >= size_m) continue;
+                const uint32_t* src =
+                    reinterpret_cast<const uint32_t*>(out + r * STRIDE);
+                uint32_t* dst =
+                    reinterpret_cast<uint32_t*>(C) + static_cast<size_t>(tok_id) * row_stride_u32 +
+                    n_col_u32;
+                #pragma unroll 1
+                for (int c = 0; c < 2; ++c) {
+                    const int col_u32 = c * 32 + lane;
+                    bf16x2_atomic_add(dst + col_u32, src[col_u32]);
+                }
+            }
+        }
+    } else {
+        constexpr int THREADS_PER_ROW = COLS / 8;
+        const int out_col = (tid % THREADS_PER_ROW) * 8;
+        const int out_cols = FUSE_SWIGLU ? (size_n >> 1) : size_n;
+        for (int r = tid / THREADS_PER_ROW; r < active_rows; r += Tile::threads / THREADS_PER_ROW) {
+            const int row = s_c_row[r];
+            if (row >= 0) {
+                *reinterpret_cast<uint4*>(C + static_cast<size_t>(row) * out_cols + n_tile * COLS + out_col) =
+                    *reinterpret_cast<const uint4*>(out + r * STRIDE + out_col);
+            }
         }
     }
 }
@@ -521,7 +620,7 @@ void mxfp4_bf16tc_moe_kernel(
 // instantiation. Per-instantiation because every instantiation needs its own
 // cudaFuncSetAttribute calls; per-device because a process may use many GPUs and
 // each device must be configured exactly once.
-template <int BM, bool FUSE_SWIGLU, bool Prescaled>
+template <int BM, bool FUSE_SWIGLU, bool Prescaled, int REDUCE_MODE = 0>
 struct Bf16KernelState {
     static inline std::atomic<uint64_t> configured_mask{0};
 };
@@ -531,9 +630,9 @@ struct Bf16KernelState {
 // path skips it under capture; opt_mxfp4_bf16tc_init() pre-configures every
 // instantiation outside capture instead.
 // Returns 0 when already configured or newly configured, -2 on attribute failure.
-template <int BM, bool FUSE_SWIGLU, bool Prescaled>
+template <int BM, bool FUSE_SWIGLU, bool Prescaled, int REDUCE_MODE = 0>
 static int ensure_bf16tc_attrs(int dev, bool stream_capturing) {
-    using State = Bf16KernelState<BM, FUSE_SWIGLU, Prescaled>;
+    using State = Bf16KernelState<BM, FUSE_SWIGLU, Prescaled, REDUCE_MODE>;
     const uint64_t dev_bit = 1ULL << static_cast<unsigned>(dev);
     if (State::configured_mask.load(std::memory_order_acquire) & dev_bit) {
         return 0;
@@ -541,12 +640,12 @@ static int ensure_bf16tc_attrs(int dev, bool stream_capturing) {
     if (stream_capturing) return 0;
     constexpr int smem = Bf16Tile<BM, FUSE_SWIGLU>::shared_bytes;
     if (cudaFuncSetAttribute(
-            mxfp4_bf16tc_moe_kernel<BM, FUSE_SWIGLU, Prescaled>,
+            mxfp4_bf16tc_moe_kernel<BM, FUSE_SWIGLU, Prescaled, REDUCE_MODE>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess) {
         return -2;
     }
     if (cudaFuncSetAttribute(
-            mxfp4_bf16tc_moe_kernel<BM, FUSE_SWIGLU, Prescaled>,
+            mxfp4_bf16tc_moe_kernel<BM, FUSE_SWIGLU, Prescaled, REDUCE_MODE>,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100) != cudaSuccess) {
         return -2;
     }
@@ -554,7 +653,7 @@ static int ensure_bf16tc_attrs(int dev, bool stream_capturing) {
     return 0;
 }
 
-template <int BM, bool FUSE_SWIGLU, bool Prescaled>
+template <int BM, bool FUSE_SWIGLU, bool Prescaled, int REDUCE_MODE = 0>
 static int launch_bf16tc_moe(
     const void* A, const void* B_marlin, const void* S_marlin, void* C,
     const void* sorted_token_ids, const void* expert_ids,
@@ -593,12 +692,12 @@ static int launch_bf16tc_moe(
     if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess) {
         cap_status = cudaStreamCaptureStatusNone;
     }
-    if (ensure_bf16tc_attrs<BM, FUSE_SWIGLU, Prescaled>(
+    if (ensure_bf16tc_attrs<BM, FUSE_SWIGLU, Prescaled, REDUCE_MODE>(
             dev, cap_status != cudaStreamCaptureStatusNone) != 0) {
         return -2;
     }
 
-    mxfp4_bf16tc_moe_kernel<BM, FUSE_SWIGLU, Prescaled>
+    mxfp4_bf16tc_moe_kernel<BM, FUSE_SWIGLU, Prescaled, REDUCE_MODE>
         <<<grid, Bf16Tile<BM, FUSE_SWIGLU>::threads, Bf16Tile<BM, FUSE_SWIGLU>::shared_bytes, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(A),
             reinterpret_cast<const uint4*>(B_marlin),
@@ -615,6 +714,25 @@ static int launch_bf16tc_moe(
     return (cudaPeekAtLastError() == cudaSuccess) ? 0 : -2;
 }
 
+template <int BM, bool Prescaled>
+static int launch_bf16tc_w2_reduce_impl(
+    int reduce_mode, const void* Mid, const void* B_marlin, const void* S_marlin,
+    void* C, const void* sorted_token_ids, const void* expert_ids,
+    const void* num_tokens_post_padded, const void* topk_weights,
+    int size_m, int size_n, int size_k, int top_k, int mul_topk_weights,
+    int max_m_blocks, int num_experts, cudaStream_t stream) {
+    if (reduce_mode == 1) {
+        return launch_bf16tc_moe<BM, false, Prescaled, 1>(
+            Mid, B_marlin, S_marlin, C, sorted_token_ids, expert_ids,
+            num_tokens_post_padded, topk_weights, size_m, size_n, size_k, top_k,
+            1, mul_topk_weights, 0.0f, max_m_blocks, num_experts, stream);
+    }
+    return launch_bf16tc_moe<BM, false, Prescaled, 2>(
+        Mid, B_marlin, S_marlin, C, sorted_token_ids, expert_ids,
+        num_tokens_post_padded, topk_weights, size_m, size_n, size_k, top_k,
+        1, mul_topk_weights, 0.0f, max_m_blocks, num_experts, stream);
+}
+
 __device__ __forceinline__ int warp_inclusive_scan(int v) {
     const int lane = threadIdx.x & 31;
     #pragma unroll
@@ -623,6 +741,25 @@ __device__ __forceinline__ int warp_inclusive_scan(int v) {
         if (lane >= off) v += n;
     }
     return v;
+}
+
+// Vectorized FP32 -> BF16 cast for REDUCE_MODE=2 (4 floats per thread, 256
+// threads/block). n is always a multiple of 4 for validated MoE shapes.
+__global__ __launch_bounds__(256)
+void f32_to_bf16_vec_kernel(
+    const float* __restrict__ in, __nv_bfloat16* __restrict__ out, int64_t n) {
+    const int64_t base = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
+    if (base + 3 < n) {
+        const float4 v = reinterpret_cast<const float4*>(in)[base >> 2];
+        const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+        uint2 p;
+        p.x = *reinterpret_cast<const uint32_t*>(&a);
+        p.y = *reinterpret_cast<const uint32_t*>(&b);
+        reinterpret_cast<uint2*>(out)[base >> 2] = p;
+    } else {
+        for (int64_t i = base; i < n; ++i) out[i] = __float2bfloat16(in[i]);
+    }
 }
 
 // Track #7: single-CTA deterministic CUDA-Graph-safe hybrid align for Pure TP=4.
@@ -766,6 +903,15 @@ int opt_mxfp4_bf16tc_init(void) {
     step(opt_bf16tc::ensure_bf16tc_attrs<16, false, false>(dev, false));
     step(opt_bf16tc::ensure_bf16tc_attrs<32, false, false>(dev, false));
     step(opt_bf16tc::ensure_bf16tc_attrs<64, false, false>(dev, false));
+    // Fused w2 direct-reduction instantiations (BM in {32, 64}, both scale modes).
+    step(opt_bf16tc::ensure_bf16tc_attrs<32, false, true, 1>(dev, false));
+    step(opt_bf16tc::ensure_bf16tc_attrs<64, false, true, 1>(dev, false));
+    step(opt_bf16tc::ensure_bf16tc_attrs<32, false, false, 1>(dev, false));
+    step(opt_bf16tc::ensure_bf16tc_attrs<64, false, false, 1>(dev, false));
+    step(opt_bf16tc::ensure_bf16tc_attrs<32, false, true, 2>(dev, false));
+    step(opt_bf16tc::ensure_bf16tc_attrs<64, false, true, 2>(dev, false));
+    step(opt_bf16tc::ensure_bf16tc_attrs<32, false, false, 2>(dev, false));
+    step(opt_bf16tc::ensure_bf16tc_attrs<64, false, false, 2>(dev, false));
     return rc;
 }
 
@@ -817,6 +963,115 @@ int opt_mxfp4_bf16tc_w2(
             default: return -3;
         }
     }
+}
+
+int opt_mxfp4_bf16tc_w2_reduce(
+    const void* Mid, const void* B_marlin, const void* S_marlin,
+    void* Out_bf16, void* Scratch_f32,
+    const void* sorted_token_ids, const void* expert_ids,
+    const void* num_tokens_post_padded, const void* topk_weights,
+    int size_m, int size_n, int size_k, int top_k,
+    int mul_topk_weights, int bm, int max_m_blocks, int num_experts,
+    int prescaled, int reduce_mode, void* stream_ptr) {
+    if (reduce_mode != 1 && reduce_mode != 2) return -1;
+    if (bm != 32 && bm != 64) return -3;
+    if (size_m <= 0 || size_n <= 0 || size_k <= 0 || top_k <= 0 ||
+        max_m_blocks <= 0 || num_experts <= 0) {
+        return -1;
+    }
+    if ((size_n & 127) != 0 || (size_k & 63) != 0) return -1;
+    const int64_t grid64 = static_cast<int64_t>(max_m_blocks) *
+                           static_cast<int64_t>(size_n >> 7);
+    if (grid64 <= 0 || grid64 > static_cast<int64_t>(INT_MAX)) return -1;
+    if (Mid == nullptr || B_marlin == nullptr || S_marlin == nullptr ||
+        sorted_token_ids == nullptr || expert_ids == nullptr ||
+        num_tokens_post_padded == nullptr) {
+        return -1;
+    }
+    if (mul_topk_weights != 0 && topk_weights == nullptr) return -1;
+    if (Out_bf16 == nullptr ||
+        ((reinterpret_cast<uintptr_t>(Out_bf16)) & 15u) != 0u) {
+        return -1;
+    }
+    if (reduce_mode == 2 &&
+        (Scratch_f32 == nullptr ||
+         ((reinterpret_cast<uintptr_t>(Scratch_f32)) & 15u) != 0u)) {
+        return -1;
+    }
+    if (((reinterpret_cast<uintptr_t>(Mid)) & 15u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(B_marlin)) & 15u) != 0u ||
+        ((reinterpret_cast<uintptr_t>(S_marlin)) & 15u) != 0u) {
+        return -1;
+    }
+    auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    auto run_kernel = [&]() -> int {
+        if (reduce_mode == 1) {
+            const size_t out_bytes = static_cast<size_t>(size_m) *
+                                     static_cast<size_t>(size_n) * 2u;
+            if (cudaMemsetAsync(Out_bf16, 0, out_bytes, stream) != cudaSuccess) return -2;
+            if (prescaled) {
+                if (bm == 32)
+                    return opt_bf16tc::launch_bf16tc_w2_reduce_impl<32, true>(
+                        reduce_mode, Mid, B_marlin, S_marlin, Out_bf16,
+                        sorted_token_ids, expert_ids, num_tokens_post_padded,
+                        topk_weights, size_m, size_n, size_k, top_k,
+                        mul_topk_weights, max_m_blocks, num_experts, stream);
+                return opt_bf16tc::launch_bf16tc_w2_reduce_impl<64, true>(
+                    reduce_mode, Mid, B_marlin, S_marlin, Out_bf16,
+                    sorted_token_ids, expert_ids, num_tokens_post_padded,
+                    topk_weights, size_m, size_n, size_k, top_k,
+                    mul_topk_weights, max_m_blocks, num_experts, stream);
+            }
+            if (bm == 32)
+                return opt_bf16tc::launch_bf16tc_w2_reduce_impl<32, false>(
+                    reduce_mode, Mid, B_marlin, S_marlin, Out_bf16,
+                    sorted_token_ids, expert_ids, num_tokens_post_padded,
+                    topk_weights, size_m, size_n, size_k, top_k,
+                    mul_topk_weights, max_m_blocks, num_experts, stream);
+            return opt_bf16tc::launch_bf16tc_w2_reduce_impl<64, false>(
+                reduce_mode, Mid, B_marlin, S_marlin, Out_bf16,
+                sorted_token_ids, expert_ids, num_tokens_post_padded,
+                topk_weights, size_m, size_n, size_k, top_k,
+                mul_topk_weights, max_m_blocks, num_experts, stream);
+        }
+        const size_t scratch_bytes = static_cast<size_t>(size_m) *
+                                     static_cast<size_t>(size_n) * 4u;
+        if (cudaMemsetAsync(Scratch_f32, 0, scratch_bytes, stream) != cudaSuccess) return -2;
+        if (prescaled) {
+            if (bm == 32)
+                return opt_bf16tc::launch_bf16tc_w2_reduce_impl<32, true>(
+                    reduce_mode, Mid, B_marlin, S_marlin, Scratch_f32,
+                    sorted_token_ids, expert_ids, num_tokens_post_padded,
+                    topk_weights, size_m, size_n, size_k, top_k,
+                    mul_topk_weights, max_m_blocks, num_experts, stream);
+            return opt_bf16tc::launch_bf16tc_w2_reduce_impl<64, true>(
+                reduce_mode, Mid, B_marlin, S_marlin, Scratch_f32,
+                sorted_token_ids, expert_ids, num_tokens_post_padded,
+                topk_weights, size_m, size_n, size_k, top_k,
+                mul_topk_weights, max_m_blocks, num_experts, stream);
+        }
+        if (bm == 32)
+            return opt_bf16tc::launch_bf16tc_w2_reduce_impl<32, false>(
+                reduce_mode, Mid, B_marlin, S_marlin, Scratch_f32,
+                sorted_token_ids, expert_ids, num_tokens_post_padded,
+                topk_weights, size_m, size_n, size_k, top_k,
+                mul_topk_weights, max_m_blocks, num_experts, stream);
+        return opt_bf16tc::launch_bf16tc_w2_reduce_impl<64, false>(
+            reduce_mode, Mid, B_marlin, S_marlin, Scratch_f32,
+            sorted_token_ids, expert_ids, num_tokens_post_padded,
+            topk_weights, size_m, size_n, size_k, top_k,
+            mul_topk_weights, max_m_blocks, num_experts, stream);
+    };
+    int rc = run_kernel();
+    if (rc != 0) return rc;
+    if (reduce_mode == 1) return 0;
+    const int64_t n = static_cast<int64_t>(size_m) * static_cast<int64_t>(size_n);
+    const int64_t cast_grid64 = (n + 1023) / 1024;
+    if (cast_grid64 <= 0 || cast_grid64 > static_cast<int64_t>(INT_MAX)) return -1;
+    opt_bf16tc::f32_to_bf16_vec_kernel<<<static_cast<int>(cast_grid64), 256, 0, stream>>>(
+        reinterpret_cast<const float*>(Scratch_f32),
+        reinterpret_cast<__nv_bfloat16*>(Out_bf16), n);
+    return (cudaPeekAtLastError() == cudaSuccess) ? 0 : -2;
 }
 
 int sm80_align_hybrid_tp4(

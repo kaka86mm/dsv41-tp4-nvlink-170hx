@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Build all four SM80 shared libraries from source and verify 0-byte register
 # spill across every compiled kernel via `ptxas -v`:
-#   1. overlays/libmxfp4_bf16tc.so      (Track B-v2 + Track #7 hybrid align, 13 kernels)
+#   1. overlays/libmxfp4_bf16tc.so      (Track B-v2 + Track #7 hybrid align + v0.7.0 w2 reduce, 22 kernels)
 #   2. overlays/libsm80_kernels.so      (Minimal 4-module HDLAB SM80 suite + _ext)
 #   3. overlays/libhostkv_sm80.so       (Dual-NV12 HostKV gather/dedup/barrier, 10 kernels)
 #   4. overlays/libtp_local_topp_sm80.so (Certified TP-local top_p/top_k, 5 kernels)
@@ -34,7 +34,7 @@ LOG_HK="${SCRIPT_DIR}/build_hostkv_sm80.log"
 LOG_TP="${SCRIPT_DIR}/build_tp_local_topp_sm80.log"
 trap 'rm -f "${LOG_B2}" "${LOG_HD}" "${LOG_HK}" "${LOG_TP}"' EXIT
 
-echo "=== [1/4] Building overlays/libmxfp4_bf16tc.so (Track B-v2 + Hybrid Align, 13 kernels) ==="
+echo "=== [1/4] Building overlays/libmxfp4_bf16tc.so (Track B-v2 + Hybrid Align + v0.7.0 w2 reduce, 22 kernels) ==="
 nvcc -O3 -std=c++17 ${GENCODE} -Xcompiler -fPIC -Xptxas=-v -shared \
   "${SCRIPT_DIR}/mxfp4_bf16tc_sm80.cu" \
   -o "${REPO_DIR}/overlays/libmxfp4_bf16tc.so" 2>&1 | tee "${LOG_B2}"

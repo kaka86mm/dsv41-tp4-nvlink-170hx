@@ -18,9 +18,12 @@ import argparse
 import ctypes
 import importlib.util
 import os
+import py_compile
 import re
+import shutil as _shutil
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 import torch
@@ -31,11 +34,7 @@ CU_PATH = (
     if (HERE / "mxfp4_bf16tc_sm80.cu").is_file()
     else HERE.parent / "kernels" / "mxfp4_bf16tc_sm80.cu"
 )
-PATCH_PATH = (
-    HERE / "patch_track_b_v2.py"
-    if (HERE / "patch_track_b_v2.py").is_file()
-    else HERE.parent / "overlays" / "marlin_moe.py"
-)
+PATCH_PATH = HERE / "patch_track_b_v2.py"
 
 DENSE_SHAPES = (
     (5120, 1792),
@@ -52,6 +51,19 @@ HYBRID_ARG_TYPES = [
     "c_void_p", "c_void_p", "c_void_p",
     "c_void_p", "c_void_p", "c_void_p", "c_int64",
 ]
+
+# opt_mxfp4_bf16tc_w2_reduce: 9 data/scale/indices pointers, 10 ints, 1 stream ptr.
+W2_REDUCE_ARG_TYPES = ["c_void_p"] * 9 + ["c_int"] * 10 + ["c_void_p"]
+
+
+def _w2_reduce_argtypes():
+    conv = {
+        "c_void_p": ctypes.c_void_p,
+        "c_int": ctypes.c_int,
+        "c_int64": ctypes.c_int64,
+        "c_float": ctypes.c_float,
+    }
+    return [conv[t] for t in W2_REDUCE_ARG_TYPES]
 
 
 def _hybrid_argtypes():
@@ -336,6 +348,7 @@ def tile_stats(bm: int, ctas64: int = 4, fuse_swiglu: bool = False) -> dict[str,
 def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PATH)) -> None:
     cu = open(cu_path, "r", encoding="utf-8").read()
     patch = open(patch_path, "r", encoding="utf-8").read()
+    patch_tp4_text = open(HERE / "patch_tp4_hybrid_moe.py", "r", encoding="utf-8").read()
     errors: list[str] = []
     n_checks = [0]
 
@@ -502,6 +515,288 @@ def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PA
     except AssertionError as exc:
         check(False, f"hybrid ABI/simulation error: {exc}")
 
+    # 8. Track 4A: opt_mxfp4_bf16tc_w2_reduce 20-arg ABI + source invariants.
+    try:
+        body = _extract_extern_c_body(cu)
+        c_red = _parse_c_args(body, "opt_mxfp4_bf16tc_w2_reduce")
+        p_red = _parse_patch_argtypes(patch, "w2_reduce")
+        check(len(W2_REDUCE_ARG_TYPES) == 20, "w2_reduce expected ABI must be 20 args")
+        check(len(c_red) == 20,
+              f"w2_reduce: C signature has {len(c_red)} args, expected 20")
+        check(len(p_red) == 20,
+              f"w2_reduce: patch argtypes has {len(p_red)} args, expected 20")
+        check(c_red == W2_REDUCE_ARG_TYPES,
+              f"w2_reduce: C ABI {c_red} != expected {W2_REDUCE_ARG_TYPES}")
+        check(p_red == W2_REDUCE_ARG_TYPES,
+              f"w2_reduce: patch ABI {p_red} != expected {W2_REDUCE_ARG_TYPES}")
+    except Exception as exc:
+        check(False, f"w2_reduce ABI parse failed: {exc}")
+
+    for tok in (
+        "int REDUCE_MODE = 0",
+        "bf16x2_atomic_add",
+        "atomicCAS",
+        "__hadd2",
+        "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900",
+        "red.global.add.noftz.bf16x2",
+        "STRIDE_F32",
+        "static_assert(BM * STRIDE_F32 * 4 <= Tile::stages * Tile::stage_bytes",
+        "for (int r = warp_id; r < active_rows; r += 4)",
+        "col_u32 = c * 32 + lane",
+        "for (int c = 0; c < 4; ++c)",
+        "const int col = c * 32 + lane",
+        "atomicAdd(dst + col, out_f32[r * STRIDE_F32 + col])",
+        "f32_to_bf16_vec_kernel",
+        "cudaMemsetAsync(Out_bf16, 0",
+        "cudaMemsetAsync(Scratch_f32, 0",
+        "opt_mxfp4_bf16tc_w2_reduce",
+    ):
+        check(tok in cu, f"w2_reduce CUDA source missing token: {tok}")
+    for bm in (32, 64):
+        for presc in ("true", "false"):
+            for rmode in (1, 2):
+                tok = f"ensure_bf16tc_attrs<{bm}, false, {presc}, {rmode}>"
+                check(tok in cu, f"init() missing dynamic-SMEM preconfig: {tok}")
+    for tok in (
+        'VLLM_OPT_BF16TC_W2_FUSED_SUM',
+        '"bf16", "1"',
+        '"fp32", "2"',
+        'hasattr(_blib, "opt_mxfp4_bf16tc_w2_reduce")',
+        '_w2_rmode in (1, 2)',
+        '_bm_b in (32, 64)',
+        '_ob_w2_fused',
+        'if not _ob_w2_fused:',
+        '_opt_bf16tc_f32_scratch',
+        'intermediate_cache13 is not None',
+        'not _ob_inplace',
+        'torch.empty((_orig_M, K)',
+        'opt_mxfp4_bf16tc_w2_reduce(',
+        'if _ob_w2_fused:',
+    ):
+        check(tok in patch, f"patch_track_b_v2 missing w2-reduce token: {tok}")
+
+    # 9. Patchers on temp copies of overlays-1214 (never touch overlays in place).
+    import subprocess
+    overlays_dir = (
+        HERE.parent / "overlays"
+        if (HERE.parent / "overlays").is_dir()
+        else HERE.parent / "overlays-1214"
+    )
+    marlin_src = overlays_dir / "marlin_moe.py"
+    dsv4_src = overlays_dir / "dsv4_mxfp4_decode.py"
+    patch_track_b = HERE / "patch_track_b_v2.py"
+    patch_hybrid = HERE / "patch_tp4_hybrid_moe.py"
+    hybrid_patched_text = None
+    with tempfile.TemporaryDirectory(prefix="bf16tc_patch_test_") as td:
+        tmp_marlin = os.path.join(td, "marlin_moe.py")
+        tmp_dsv4 = os.path.join(td, "dsv4_mxfp4_decode.py")
+        if marlin_src.is_file() and dsv4_src.is_file():
+            _shutil.copyfile(marlin_src, tmp_marlin)
+            _shutil.copyfile(dsv4_src, tmp_dsv4)
+            original_marlin_text = open(tmp_marlin, encoding="utf-8").read()
+
+            def _run(script, *extra):
+                return subprocess.run(
+                    [sys.executable, str(script), *extra],
+                    capture_output=True, text=True, timeout=30,
+                )
+
+            # -- track_b: revert clean, check, apply, check, idempotent, compile, revert.
+            r = _run(patch_track_b, "--overlays-dir", td, "--revert")
+            check(r.returncode == 0, f"track_b revert failed: {r.stderr}")
+            clean_b = open(tmp_marlin, encoding="utf-8").read()
+            r = _run(patch_track_b, "--overlays-dir", td, "--check")
+            check(r.returncode == 1, "track_b --check should fail before apply")
+            r = _run(patch_track_b, "--overlays-dir", td)
+            check(r.returncode == 0, f"track_b apply failed: {r.stderr}")
+            patched_b = open(tmp_marlin, encoding="utf-8").read()
+            check("# <<< OPT_BF16TC_MOE_BEGIN" in patched_b and
+                  "# >>> OPT_BF16TC_MOE_END" in patched_b,
+                  "track_b apply missing markers")
+            check("VLLM_OPT_BF16TC_W2_FUSED_SUM" in patched_b,
+                  "track_b apply missing fused-sum knob")
+            py_compile.compile(tmp_marlin, cfile=os.path.join(td, "mb.pyc"), doraise=True)
+            r = _run(patch_track_b, "--overlays-dir", td, "--check")
+            check(r.returncode == 0, "track_b --check should pass after apply")
+            r = _run(patch_track_b, "--overlays-dir", td)
+            check(r.returncode == 0 and "skip" in r.stdout,
+                  "track_b rerun should be idempotent")
+            r = _run(patch_track_b, "--overlays-dir", td, "--revert")
+            check(r.returncode == 0, f"track_b revert failed: {r.stderr}")
+            check(open(tmp_marlin, encoding="utf-8").read() == clean_b,
+                  "track_b revert not byte-identical")
+            # Upgrade path from existing overlay copy (older marker block).
+            with open(tmp_marlin, "w", encoding="utf-8") as f:
+                f.write(original_marlin_text)
+            r = _run(patch_track_b, "--src", tmp_marlin)
+            check(r.returncode == 0, f"track_b upgrade apply failed: {r.stderr}")
+            upgraded_b = open(tmp_marlin, encoding="utf-8").read()
+            check("VLLM_OPT_BF16TC_W2_FUSED_SUM" in upgraded_b,
+                  "track_b upgrade did not refresh block")
+            py_compile.compile(tmp_marlin, cfile=os.path.join(td, "mb2.pyc"), doraise=True)
+            r = _run(patch_track_b, "--src", tmp_marlin, "--check")
+            check(r.returncode == 0, "track_b upgrade --check failed")
+
+            # -- hybrid: clean, check, apply both regions, check, idempotent, compile, revert.
+            r = _run(patch_hybrid, "--src", tmp_dsv4, "--revert")
+            check(r.returncode == 0, f"hybrid revert failed: {r.stderr}")
+            clean_d = open(tmp_dsv4, encoding="utf-8").read()
+            r = _run(patch_hybrid, "--src", tmp_dsv4, "--check")
+            check(r.returncode == 1, "hybrid --check should fail before apply")
+            r = _run(patch_hybrid, "--src", tmp_dsv4)
+            check(r.returncode == 0, f"hybrid apply failed: {r.stderr}")
+            patched_d = open(tmp_dsv4, encoding="utf-8").read()
+            hybrid_patched_text = patched_d
+            for tok in (
+                "# <<< OPT_TP4_HYBRID_MOE_BEGIN",
+                "# >>> OPT_TP4_HYBRID_MOE_END",
+                "# <<< OPT_TP4_W13_C13_MIN_M_BEGIN",
+                "# >>> OPT_TP4_W13_C13_MIN_M_END",
+                'VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128"',
+                'VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M", "128"',
+            ):
+                check(tok in patched_d, f"hybrid apply missing token: {tok}")
+            py_compile.compile(tmp_dsv4, cfile=os.path.join(td, "db.pyc"), doraise=True)
+            r = _run(patch_hybrid, "--src", tmp_dsv4, "--check")
+            check(r.returncode == 0, "hybrid --check should pass after apply")
+            r = _run(patch_hybrid, "--src", tmp_dsv4)
+            check(r.returncode == 0 and "skip" in r.stdout,
+                  "hybrid rerun should be idempotent")
+            r = _run(patch_hybrid, "--src", tmp_dsv4, "--revert")
+            check(r.returncode == 0, f"hybrid revert failed: {r.stderr}")
+            check(open(tmp_dsv4, encoding="utf-8").read() == clean_d,
+                  "hybrid revert not byte-identical")
+            # Upgrade existing marker-less or older marker block.
+            _shutil.copyfile(dsv4_src, tmp_dsv4)
+            r = _run(patch_hybrid, "--src", tmp_dsv4)
+            check(r.returncode == 0, f"hybrid upgrade failed: {r.stderr}")
+            r = _run(patch_hybrid, "--src", tmp_dsv4, "--check")
+            check(r.returncode == 0, "hybrid upgrade --check failed")
+        else:
+            check(False, "overlays-1214 source files missing for patcher tests")
+
+    # 10. Mid-M bucket selection + c13 crossover env semantics.
+    _REGIME_KEYS = (
+        "VLLM_OPT_TP4_HYBRID_MIN_M", "VLLM_OPT_TP4_HYBRID_THRESH",
+        "VLLM_OPT_TP4_HYBRID_BM", "VLLM_OPT_TP4_HYBRID_MID_MIN_M",
+        "VLLM_OPT_TP4_HYBRID_MID_THRESH", "VLLM_OPT_TP4_HYBRID_MID_BM",
+    )
+
+    def _simulate_regime(M, env):
+        saved = {k: os.environ.get(k) for k in _REGIME_KEYS}
+        try:
+            for k in _REGIME_KEYS:
+                os.environ.pop(k, None)
+            for k, v in env.items():
+                os.environ[k] = str(v)
+            mid_min = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128"))
+            min_m = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128"))
+            if M < min(mid_min, min_m):
+                return None
+            if mid_min <= M < min_m:
+                th = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_THRESH", "8"))
+                bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_BM", "16"))
+            else:
+                th = int(os.environ.get("VLLM_OPT_TP4_HYBRID_THRESH", "8"))
+                bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_BM", "16"))
+            if bm not in (16, 32):
+                bm = 16
+            return (th, bm)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    try:
+        check(_simulate_regime(96, {}) is None,
+              "mid-M must be disabled by default (MID_MIN_M=128)")
+        check(_simulate_regime(128, {}) == (8, 16),
+              "high-M default regime mismatch")
+        check(_simulate_regime(48, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 64}) is None,
+              "M=48 must be below MID_MIN_M=64")
+        for M in (64, 80, 96, 112, 127):
+            check(_simulate_regime(M, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 64}) == (8, 16),
+                  f"mid-M default bucket mismatch at M={M}")
+            check(_simulate_regime(M, {
+                "VLLM_OPT_TP4_HYBRID_MID_MIN_M": 64,
+                "VLLM_OPT_TP4_HYBRID_MID_THRESH": 12,
+                "VLLM_OPT_TP4_HYBRID_MID_BM": 32,
+                "VLLM_OPT_TP4_HYBRID_THRESH": 16,
+                "VLLM_OPT_TP4_HYBRID_BM": 32,
+            }) == (12, 32), f"mid-M custom bucket mismatch at M={M}")
+        check(_simulate_regime(128, {
+            "VLLM_OPT_TP4_HYBRID_MID_MIN_M": 64,
+            "VLLM_OPT_TP4_HYBRID_THRESH": 16,
+            "VLLM_OPT_TP4_HYBRID_BM": 32,
+        }) == (16, 32), "high-M custom bucket mismatch")
+        check(_simulate_regime(96, {
+            "VLLM_OPT_TP4_HYBRID_MID_MIN_M": 80,
+            "VLLM_OPT_TP4_HYBRID_MID_BM": 64,
+        }) == (8, 16), "invalid mid-M BM must fall back to 16")
+        check(_simulate_regime(80, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 80}) == (8, 16),
+              "mid-M boundary M=80 should be active")
+        check(_simulate_regime(64, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 80}) is None,
+              "M=64 should be inactive when MID_MIN_M=80")
+    except Exception as exc:
+        check(False, f"mid-M regime simulation failed: {exc}")
+    for tok in (
+        'M >= min(',
+        'VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128"',
+        'VLLM_OPT_TP4_HYBRID_MID_THRESH", "8"',
+        'VLLM_OPT_TP4_HYBRID_MID_BM", "16"',
+        "_h_mid_min <= M < _h_min_m",
+    ):
+        check(tok in patch_tp4_text, f"hybrid patcher missing mid-M token: {tok}")
+
+    try:
+        check(hybrid_patched_text is not None, "missing patched hybrid source for c13 test")
+        if hybrid_patched_text is not None:
+            mf = re.search(
+                r"(?ms)^(def _tp4_w13_cfg\(.*?)(?=^def _tp4_w2_cfg\()",
+                hybrid_patched_text,
+            )
+            check(mf is not None, "could not extract _tp4_w13_cfg from patched source")
+            if mf is not None:
+                func_src = mf.group(1)
+                check("if M <= 127:" not in func_src,
+                      "c13 patch did not replace literal M <= 127")
+                ns = {"os": os}
+                exec(func_src, ns)
+                w13_cfg = ns["_tp4_w13_cfg"]
+                saved = {k: os.environ.get(k) for k in (
+                    "VLLM_DSV4_MXFP4_TP4_W13_CFG",
+                    "VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M",
+                )}
+                try:
+                    os.environ.pop("VLLM_DSV4_MXFP4_TP4_W13_CFG", None)
+                    os.environ.pop("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M", None)
+                    for M in (64, 80, 96, 112):
+                        check(w13_cfg(M, 0, True) == (1, 2),
+                              f"default c13 crossover should keep c1 at M={M}")
+                    check(w13_cfg(128, 0, True) == (13, 1),
+                          "default c13 crossover should select c13 at M=128")
+                    os.environ["VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M"] = "64"
+                    for M in (64, 80, 96, 112, 128):
+                        check(w13_cfg(M, 0, True) == (13, 1),
+                              f"C13_MIN_M=64 should select c13 at M={M}")
+                    os.environ["VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M"] = "96"
+                    for M in (64, 80):
+                        check(w13_cfg(M, 0, True) == (1, 2),
+                              f"C13_MIN_M=96 should keep c1 at M={M}")
+                    for M in (96, 112, 128):
+                        check(w13_cfg(M, 0, True) == (13, 1),
+                              f"C13_MIN_M=96 should select c13 at M={M}")
+                finally:
+                    for k, v in saved.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+    except Exception as exc:
+        check(False, f"c13 crossover exec test failed: {exc}")
+
     if errors:
         print("[cpu-selftest] FAIL")
         for e in errors:
@@ -547,6 +842,9 @@ def load_bf16tc_lib(path: str):
         ctypes.c_int, ctypes.c_void_p,
     ]
     lib.opt_mxfp4_bf16tc_w2.restype = ctypes.c_int
+    if hasattr(lib, "opt_mxfp4_bf16tc_w2_reduce"):
+        lib.opt_mxfp4_bf16tc_w2_reduce.argtypes = _w2_reduce_argtypes()
+        lib.opt_mxfp4_bf16tc_w2_reduce.restype = ctypes.c_int
     if hasattr(lib, "sm80_align_hybrid_tp4"):
         lib.sm80_align_hybrid_tp4.argtypes = _hybrid_argtypes()
         lib.sm80_align_hybrid_tp4.restype = ctypes.c_int
@@ -597,6 +895,24 @@ def median_ms(fn, warmup: int, iters: int) -> float:
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
     for i in range(iters):
+        starts[i].record()
+        fn()
+        ends[i].record()
+    torch.cuda.synchronize()
+    vals = sorted(s.elapsed_time(e) for s, e in zip(starts, ends))
+    return vals[len(vals) // 2]
+
+
+def median_ms_cold(fn, flush_buf, warmup: int, iters: int) -> float:
+    """Median event latency with an L2 flush before every timed call."""
+    for _ in range(warmup):
+        flush_buf.zero_()
+        fn()
+    torch.cuda.synchronize()
+    starts = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    ends = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
+    for i in range(iters):
+        flush_buf.zero_()
         starts[i].record()
         fn()
         ends[i].record()
@@ -918,6 +1234,450 @@ def run_hybrid_bench(args):
 
 
 # ---------------------------------------------------------------------------
+# Track 4A: fused w2 direct reduction GPU test
+# ---------------------------------------------------------------------------
+def run_w2_reduce_test(args):
+    if not torch.cuda.is_available():
+        raise SystemExit("[FAIL] --w2-reduce-test requires CUDA")
+    lib_path = args.lib_bf16tc or args.lib_ctas4
+    if not lib_path:
+        raise SystemExit("[FAIL] --w2-reduce-test requires --lib-bf16tc (or --lib-ctas4)")
+    lib = load_bf16tc_lib(lib_path)
+    for sym in (
+        "opt_mxfp4_bf16tc_init", "opt_mxfp4_bf16tc_w13_swiglu",
+        "opt_mxfp4_bf16tc_w2", "opt_mxfp4_bf16tc_w2_reduce",
+    ):
+        if not hasattr(lib, sym):
+            raise SystemExit(f"[FAIL] {lib_path} missing symbol {sym}")
+    rc = lib.opt_mxfp4_bf16tc_init()
+    assert rc == 0, f"opt_mxfp4_bf16tc_init rc={rc}"
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(0)
+    E, topk, H, INTER = args.e, args.topk, args.hidden, args.inter
+    g = torch.Generator(device=device).manual_seed(7600)
+    w13 = torch.randint(-2**31, 2**31 - 1, (E, H // 16, 4 * INTER),
+                        dtype=torch.int32, device=device, generator=g).contiguous()
+    w2 = torch.randint(-2**31, 2**31 - 1, (E, INTER // 16, 2 * H),
+                       dtype=torch.int32, device=device, generator=g).contiguous()
+    s13 = torch.randint(115, 128, (E, H // 32, 2 * INTER),
+                        dtype=torch.uint8, device=device, generator=g).contiguous()
+    s2 = torch.randint(115, 128, (E, INTER // 32, H),
+                       dtype=torch.uint8, device=device, generator=g).contiguous()
+    stream = torch.cuda.current_stream(device).cuda_stream
+
+    def call_reduce(mid, out, scratch, s_ids, e_ids, npad, tw, M, bm, max_blks, mode):
+        return lib.opt_mxfp4_bf16tc_w2_reduce(
+            mid.data_ptr(), w2.data_ptr(), s2.data_ptr(),
+            out.data_ptr(), scratch.data_ptr() if scratch is not None else 0,
+            s_ids.data_ptr(), e_ids.data_ptr(), npad.data_ptr(), tw.data_ptr(),
+            int(M), int(H), int(INTER), int(topk),
+            1, int(bm), int(max_blks), int(E), 1, int(mode), stream,
+        )
+
+    # API validation (fail-closed, no writes).
+    if args.w2_reduce_acc_ms:
+        Mv = int(args.w2_reduce_acc_ms.split(",")[0])
+        xv = torch.randn((Mv, H), device=device, dtype=torch.bfloat16)
+        tids_v, tw_v = make_routing(Mv, E, topk, device, seed=7601)
+        s_v, e_v, npad_v = moe_align_block_size(tids_v, 32, E, None, ignore_invalid_experts=True)
+        mv = min(int(e_v.shape[0]), (Mv * topk + E * 31) // 32)
+        mid_v = torch.empty((Mv * topk, INTER), dtype=torch.bfloat16, device=device)
+        out_v = torch.empty((Mv, H), dtype=torch.bfloat16, device=device)
+        scratch_v = torch.empty((Mv, H), dtype=torch.float32, device=device)
+        bad = [
+            (0, 32, scratch_v, "invalid reduce_mode"),
+            (1, 16, scratch_v, "unsupported BM=16"),
+            (2, 32, None, "missing fp32 scratch"),
+        ]
+        for mode, bm, scr, label in bad:
+            rcv = lib.opt_mxfp4_bf16tc_w2_reduce(
+                mid_v.data_ptr(), w2.data_ptr(), s2.data_ptr(),
+                out_v.data_ptr(), scr.data_ptr() if scr is not None else 0,
+                s_v.data_ptr(), e_v.data_ptr(), npad_v.data_ptr(), tw_v.data_ptr(),
+                int(Mv), int(H), int(INTER), int(topk),
+                1, int(bm), int(mv), int(E), 1, int(mode), stream,
+            )
+            assert rcv != 0, f"w2_reduce validation should reject: {label}"
+        print("[w2-reduce-test] validation fail-closed checks: PASS")
+        del xv, tids_v, tw_v, s_v, e_v, npad_v, mid_v, out_v, scratch_v
+
+    # ---- Accuracy vs exact w2 + moe_sum reference ----
+    print("\n=== w2_reduce accuracy vs w2 + ops.moe_sum (prescaled=1) ===")
+    print(f"{'M':>5} {'BM':>3} {'mode':>5} | {'cos':>10} {'max_abs':>10} {'finite':>6} {'rc':>3}")
+    acc_ms = [int(v) for v in args.w2_reduce_acc_ms.split(",") if v.strip()]
+    thresh = {1: 0.9999, 2: 0.999995}
+    for M in acc_ms:
+        gen = torch.Generator(device=device).manual_seed(17000 + M)
+        x = (torch.randn((M, H), device=device, generator=gen, dtype=torch.float32) * 0.25)
+        x = x.to(torch.bfloat16).contiguous()
+        topk_ids, tw = make_routing(M, E, topk, device, seed=17500 + M)
+        for bm in (32, 64):
+            s_ids, e_ids, npad = moe_align_block_size(
+                topk_ids, bm, E, None, ignore_invalid_experts=True,
+            )
+            max_blks = min(int(e_ids.shape[0]), (M * topk + E * (bm - 1)) // bm)
+            mid = torch.empty((M * topk, INTER), dtype=torch.bfloat16, device=device)
+            r1 = lib.opt_mxfp4_bf16tc_w13_swiglu(
+                x.data_ptr(), w13.data_ptr(), s13.data_ptr(), mid.data_ptr(),
+                s_ids.data_ptr(), e_ids.data_ptr(), npad.data_ptr(),
+                int(M), int(2 * INTER), int(H), int(topk),
+                int(bm), int(max_blks), int(E), 1, 0.0, stream,
+            )
+            assert r1 == 0, f"w13 rc={r1} M={M} BM={bm}"
+            ref_c = torch.empty((M * topk, H), dtype=torch.bfloat16, device=device)
+            ref_out = torch.empty((M, H), dtype=torch.bfloat16, device=device)
+            r2 = lib.opt_mxfp4_bf16tc_w2(
+                mid.data_ptr(), w2.data_ptr(), s2.data_ptr(), ref_c.data_ptr(),
+                s_ids.data_ptr(), e_ids.data_ptr(), npad.data_ptr(), tw.data_ptr(),
+                int(M), int(H), int(INTER), int(topk),
+                1, int(bm), int(max_blks), int(E), 1, stream,
+            )
+            assert r2 == 0, f"w2 ref rc={r2} M={M} BM={bm}"
+            ops.moe_sum(ref_c.view(M, topk, H), ref_out)
+            assert torch.isfinite(ref_out).all() and not torch.isnan(ref_out).any()
+            for mode, label in ((1, "bf16"), (2, "fp32")):
+                out = torch.empty((M, H), dtype=torch.bfloat16, device=device)
+                scratch = (
+                    torch.empty((M, H), dtype=torch.float32, device=device)
+                    if mode == 2 else None
+                )
+                rc = call_reduce(mid, out, scratch, s_ids, e_ids, npad, tw,
+                                 M, bm, max_blks, mode)
+                assert rc == 0, f"w2_reduce rc={rc} M={M} BM={bm} mode={mode}"
+                finite = bool(torch.isfinite(out).all().item())
+                nan = bool(torch.isnan(out).any().item())
+                assert finite and not nan, (
+                    f"w2_reduce non-finite output M={M} BM={bm} mode={label}"
+                )
+                c = cos_sim(out, ref_out)
+                max_abs = float((out.float() - ref_out.float()).abs().max().item())
+                assert c >= thresh[mode], (
+                    f"w2_reduce cos too low M={M} BM={bm} mode={label}: {c:.8f} < {thresh[mode]}"
+                )
+                print(f"{M:5d} {bm:3d} {label:>5} | {c:10.7f} {max_abs:10.5f} "
+                      f"{str(finite and not nan):>6} {rc:3d}")
+            del mid, ref_c, ref_out, s_ids, e_ids, npad
+
+    # ---- Cold-L2 latency A/B: full w13 + w2 + moe_sum vs w13 + w2_reduce ----
+    timing_ms = [int(v) for v in args.w2_reduce_ms.split(",") if v.strip()]
+    if timing_ms:
+        max_M = max(timing_ms)
+        max_slots = max_M * topk
+        mid_buf = torch.empty((max_slots, INTER), dtype=torch.bfloat16, device=device)
+        out_buf = torch.empty((max_slots, H), dtype=torch.bfloat16, device=device)
+        sum_buf = torch.empty((max_M, H), dtype=torch.bfloat16, device=device)
+        scratch_buf = torch.empty((max_M, H), dtype=torch.float32, device=device)
+        # 128 MiB flush > GA100 40-48 MiB L2 per partition.
+        flush = torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device=device)
+        print("\n=== Cold-L2 full-layer latency A/B (ms median; flush 128MiB before each call) ===")
+        print(f"{'M':>5} {'BM':>3} | {'base':>9} {'bf16':>9} {'spd1':>6} | "
+              f"{'fp32':>9} {'spd2':>6} | {'win':>4}")
+        for M in timing_ms:
+            gen = torch.Generator(device=device).manual_seed(21000 + M)
+            x = (torch.randn((M, H), device=device, generator=gen, dtype=torch.float32) * 0.25)
+            x = x.to(torch.bfloat16).contiguous()
+            topk_ids, tw = make_routing(M, E, topk, device, seed=21500 + M)
+            mid = mid_buf[: M * topk]
+            out = out_buf[: M * topk]
+            sum_out = sum_buf[:M]
+            scratch = scratch_buf[:M]
+            for bm in (32, 64):
+                s_ids, e_ids, npad = moe_align_block_size(
+                    topk_ids, bm, E, None, ignore_invalid_experts=True,
+                )
+                max_blks = min(int(e_ids.shape[0]), (M * topk + E * (bm - 1)) // bm)
+
+                def fn_base():
+                    r1 = lib.opt_mxfp4_bf16tc_w13_swiglu(
+                        x.data_ptr(), w13.data_ptr(), s13.data_ptr(), mid.data_ptr(),
+                        s_ids.data_ptr(), e_ids.data_ptr(), npad.data_ptr(),
+                        int(M), int(2 * INTER), int(H), int(topk),
+                        int(bm), int(max_blks), int(E), 1, 0.0, stream,
+                    )
+                    r2 = lib.opt_mxfp4_bf16tc_w2(
+                        mid.data_ptr(), w2.data_ptr(), s2.data_ptr(), out.data_ptr(),
+                        s_ids.data_ptr(), e_ids.data_ptr(), npad.data_ptr(), tw.data_ptr(),
+                        int(M), int(H), int(INTER), int(topk),
+                        1, int(bm), int(max_blks), int(E), 1, stream,
+                    )
+                    assert r1 == 0 and r2 == 0, (r1, r2)
+                    ops.moe_sum(out.view(M, topk, H), sum_out)
+
+                def fn_fused(mode):
+                    r1 = lib.opt_mxfp4_bf16tc_w13_swiglu(
+                        x.data_ptr(), w13.data_ptr(), s13.data_ptr(), mid.data_ptr(),
+                        s_ids.data_ptr(), e_ids.data_ptr(), npad.data_ptr(),
+                        int(M), int(2 * INTER), int(H), int(topk),
+                        int(bm), int(max_blks), int(E), 1, 0.0, stream,
+                    )
+                    r2 = call_reduce(
+                        mid, sum_out, scratch if mode == 2 else None,
+                        s_ids, e_ids, npad, tw, M, bm, max_blks, mode,
+                    )
+                    assert r1 == 0 and r2 == 0, (r1, r2)
+
+                for fn in (fn_base, lambda: fn_fused(1), lambda: fn_fused(2)):
+                    rc = fn()
+                    assert rc is None or rc == 0
+                torch.cuda.synchronize()
+                base_ms = median_ms_cold(fn_base, flush, args.warmup, args.iters)
+                bf16_ms = median_ms_cold(lambda: fn_fused(1), flush, args.warmup, args.iters)
+                fp32_ms = median_ms_cold(lambda: fn_fused(2), flush, args.warmup, args.iters)
+                spd1 = base_ms / max(bf16_ms, 1e-9)
+                spd2 = base_ms / max(fp32_ms, 1e-9)
+                win = "bf16" if bf16_ms <= fp32_ms else "fp32"
+                print(f"{M:5d} {bm:3d} | {base_ms:9.3f} {bf16_ms:9.3f} {spd1:6.3f} | "
+                      f"{fp32_ms:9.3f} {spd2:6.3f} | {win:>4}")
+        del flush
+
+
+# ---------------------------------------------------------------------------
+# Track 4C: Mid-M M=64..127 hybrid TP=4 MoE + c13 crossover GPU sweep
+# ---------------------------------------------------------------------------
+def make_zipf_routing(M: int, E: int, topk: int, device, seed: int, alpha: float = 1.1):
+    """Zipf-skewed top-k routing (realistic hot/cold expert imbalance)."""
+    g = torch.Generator(device=device).manual_seed(seed)
+    ranks = torch.arange(1, E + 1, device=device, dtype=torch.float32)
+    logp = -float(alpha) * torch.log(ranks)
+    logp = logp - torch.logsumexp(logp, dim=0)
+    u = torch.rand((M, E), device=device, generator=g).clamp_(1e-6, 1.0 - 1e-6)
+    gumbel = -torch.log(-torch.log(u))
+    scores = logp.unsqueeze(0) + gumbel
+    vals, ids = torch.topk(scores, topk, dim=1)
+    tw = torch.softmax(vals, dim=1).to(torch.float32).contiguous()
+    return ids.to(torch.int32).contiguous(), tw
+
+
+def run_mid_m_bench(args):
+    if not torch.cuda.is_available():
+        raise SystemExit("[FAIL] --mid-m-bench requires CUDA")
+    lib_path = args.lib_bf16tc or args.lib_ctas4
+    if not lib_path:
+        raise SystemExit("[FAIL] --mid-m-bench requires --lib-bf16tc (or --lib-ctas4)")
+    lib = load_bf16tc_lib(lib_path)
+    for sym in (
+        "opt_mxfp4_bf16tc_init", "opt_mxfp4_bf16tc_w13_swiglu",
+        "opt_mxfp4_bf16tc_w2", "sm80_align_hybrid_tp4",
+    ):
+        if not hasattr(lib, sym):
+            raise SystemExit(f"[FAIL] {lib_path} missing symbol {sym}")
+    rc = lib.opt_mxfp4_bf16tc_init()
+    assert rc == 0, f"opt_mxfp4_bf16tc_init rc={rc}"
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    from vllm import _custom_ops as ops
+    from vllm.model_executor.layers.fused_moe.moe_align_block_size import moe_align_block_size
+
+    overlay_path = os.path.join(args.overlays_dir, "dsv4_mxfp4_decode.py")
+    if not os.path.isfile(overlay_path):
+        raise SystemExit(f"[FAIL] --mid-m-bench requires {overlay_path}")
+    spec = importlib.util.spec_from_file_location(
+        "dsv4_mxfp4_decode_mid_m_bench", overlay_path,
+    )
+    ov = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ov)
+    try:
+        ops2 = ov._ops2()
+    except Exception as exc:
+        raise SystemExit(f"[FAIL] --mid-m-bench cannot load _dsv4_moe2: {exc}")
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(0)
+    E, topk, H, INTER = args.e, args.topk, args.hidden, args.inter
+    if INTER != 576:
+        raise SystemExit(f"[FAIL] --mid-m-bench expects --inter 576 (TP4 NI), got {INTER}")
+    ctr = ov._counters(device)
+    sync = ov._sync(device)
+    if ctr is None or sync is None:
+        raise SystemExit("[FAIL] --mid-m-bench could not allocate dec2 counters/sync")
+
+    g = torch.Generator(device=device).manual_seed(4742)
+    w1 = torch.randint(-2**31, 2**31 - 1, (E, H // 16, 4 * INTER),
+                       dtype=torch.int32, device=device, generator=g).contiguous()
+    w2 = torch.randint(-2**31, 2**31 - 1, (E, INTER // 16, 2 * H),
+                       dtype=torch.int32, device=device, generator=g).contiguous()
+    s1 = torch.randint(115, 128, (E, H // 32, 2 * INTER),
+                       dtype=torch.uint8, device=device, generator=g).contiguous()
+    s2 = torch.randint(115, 128, (E, INTER // 32, H),
+                       dtype=torch.uint8, device=device, generator=g).contiguous()
+    w1s = s1.view(torch.uint8)
+    w2s = s2.view(torch.uint8)
+    dummy = torch.empty(0, dtype=torch.bfloat16, device=device)
+    limit = float(args.mid_m_limit)
+
+    ms = [int(v) for v in args.mid_m_ms.split(",") if v.strip()]
+    bms = [int(v) for v in args.mid_m_bms.split(",") if v.strip()]
+    threshs = [int(v) for v in args.mid_m_threshs.split(",") if v.strip()]
+    concs = [int(v) for v in args.mid_m_concs.split(",") if v.strip()]
+    for bm in bms:
+        assert bm in (16, 32), bm
+
+    max_M = max(ms)
+    max_slots = max_M * topk
+    mid_buf = torch.empty((max_slots, INTER), dtype=torch.bfloat16, device=device)
+    out_buf = torch.empty((max_slots, H), dtype=torch.bfloat16, device=device)
+    sum_buf = torch.empty((max_M, H), dtype=torch.bfloat16, device=device)
+    part_buf = torch.empty((5 * max_slots * 2 * INTER,), dtype=torch.float32, device=device)
+    main_stream = torch.cuda.current_stream(device)
+
+    print(f"\n=== Mid-M M sweep: native dec2 (c1 vs c13) vs hybrid TP4 MoE "
+          f"(Zipf alpha=1.1, E={E} topk={topk} H={H} NI={INTER}) ===")
+    print(f"{'M':>4} {'slots':>5} | {'nat c1':>8} {'nat c13':>8} | "
+          f"{'BM':>2} {'th':>2} {'con':>3} {'hybrid':>8} | {'best':>28}")
+    summary = []
+    for M in ms:
+        slots = M * topk
+        topk_ids, tw = make_zipf_routing(M, E, topk, device, seed=47000 + M)
+        tw_flat = tw.view(-1)
+        tid_ptr = topk_ids.data_ptr()
+        gen = torch.Generator(device=device).manual_seed(48000 + M)
+        x = (torch.randn((M, H), device=device, generator=gen, dtype=torch.float32) * 0.25)
+        x = x.to(torch.bfloat16).contiguous()
+        mid = mid_buf[:slots]
+        out = out_buf[:slots]
+        sum_out = sum_buf[:M]
+        w2_cfg = ov._tp4_w2_cfg(M)
+
+        s_nat, e_nat, npad_nat = moe_align_block_size(
+            topk_ids, 8, E, None, ignore_invalid_experts=True,
+        )
+        native_times = {}
+        for name, (cfg, ks) in (("c1", (1, 2)), ("c13", (13, 1))):
+            part = part_buf[: max(int(ks), 1) * slots * 2 * INTER]
+
+            def fn_native(cfg=cfg, part=part):
+                ops2.gemm(
+                    x, w1, w1s, s_nat, e_nat, npad_nat, tw_flat,
+                    topk, slots, H, 2 * INTER, True, cfg, 0, True,
+                    limit, 0, ctr, sync, part, mid,
+                )
+                ops2.gemm(
+                    mid, w2, w2s, s_nat, e_nat, npad_nat, tw_flat,
+                    topk, slots, INTER, H, False, w2_cfg, 0, False,
+                    0.0, 0, ctr, sync, out, dummy,
+                )
+                ops.moe_sum(out.view(M, topk, H), sum_out)
+
+            fn_native()
+            torch.cuda.synchronize()
+            assert torch.isfinite(sum_out).all() and not torch.isnan(sum_out).any(), (
+                f"native {name} non-finite at M={M}"
+            )
+            native_times[name] = median_ms(fn_native, args.warmup, args.iters)
+
+        hyb_rows = []
+        for bm in bms:
+            for th in threshs:
+                for conc in concs:
+                    max_sm = (slots + E * 7) // 8 + 2
+                    max_lg_e = min(E, slots // max(th + 1, 1))
+                    max_lg = (slots + max_lg_e * (bm - 1)) // bm + 2
+                    s_sm = torch.empty(max_sm * 8, dtype=torch.int32, device=device)
+                    e_sm = torch.empty(max_sm, dtype=torch.int32, device=device)
+                    n_sm = torch.empty(1, dtype=torch.int32, device=device)
+                    s_lg = torch.empty(max_lg * bm, dtype=torch.int32, device=device)
+                    e_lg = torch.empty(max_lg, dtype=torch.int32, device=device)
+                    n_lg = torch.empty(1, dtype=torch.int32, device=device)
+                    w13_cfg, w13_ks = ov._tp4_w13_cfg(M, 0, True)
+                    part = part_buf[: max(int(w13_ks), 1) * slots * 2 * INTER]
+                    use_conc = bool(conc) and ov._hybrid_stream(device) is not None
+                    aux = ov._hybrid_stream(device) if use_conc else None
+                    ev_start = torch.cuda.Event() if use_conc else None
+                    ev_done = torch.cuda.Event() if use_conc else None
+
+                    def fn_hybrid(ss=s_sm, es=e_sm, ns=n_sm, sl=s_lg, el=e_lg,
+                                  nl=n_lg, part=part, w13_cfg=w13_cfg,
+                                  w2_cfg=w2_cfg, max_lg=max_lg, bm=bm, th=th,
+                                  use_conc=use_conc, aux=aux, ev_start=ev_start,
+                                  ev_done=ev_done):
+                        rc_a = lib.sm80_align_hybrid_tp4(
+                            tid_ptr, int(slots), int(E), int(th), 8, int(bm),
+                            ss.data_ptr(), es.data_ptr(), ns.data_ptr(),
+                            sl.data_ptr(), el.data_ptr(), nl.data_ptr(),
+                            main_stream.cuda_stream,
+                        )
+                        assert rc_a == 0, rc_a
+                        if use_conc:
+                            ev_start.record(main_stream)
+                        ops2.gemm(
+                            x, w1, w1s, ss, es, ns, tw_flat,
+                            topk, slots, H, 2 * INTER, True, w13_cfg, 0, True,
+                            limit, 0, ctr, sync, part, mid,
+                        )
+                        ops2.gemm(
+                            mid, w2, w2s, ss, es, ns, tw_flat,
+                            topk, slots, INTER, H, False, w2_cfg, 0, False,
+                            0.0, 0, ctr, sync, out, dummy,
+                        )
+                        if use_conc:
+                            with torch.cuda.stream(aux):
+                                aux.wait_event(ev_start)
+                                r1 = lib.opt_mxfp4_bf16tc_w13_swiglu(
+                                    x.data_ptr(), w1.data_ptr(), w1s.data_ptr(),
+                                    mid.data_ptr(), sl.data_ptr(), el.data_ptr(),
+                                    nl.data_ptr(), int(M), int(2 * INTER), int(H),
+                                    int(topk), int(bm), int(max_lg), int(E), 1,
+                                    limit, aux.cuda_stream,
+                                )
+                                r2 = lib.opt_mxfp4_bf16tc_w2(
+                                    mid.data_ptr(), w2.data_ptr(), w2s.data_ptr(),
+                                    out.data_ptr(), sl.data_ptr(), el.data_ptr(),
+                                    nl.data_ptr(), tw_flat.data_ptr(), int(M),
+                                    int(H), int(INTER), int(topk), 1, int(bm),
+                                    int(max_lg), int(E), 1, aux.cuda_stream,
+                                )
+                                ev_done.record(aux)
+                            main_stream.wait_event(ev_done)
+                            assert r1 == 0 and r2 == 0, (r1, r2)
+                        else:
+                            r1 = lib.opt_mxfp4_bf16tc_w13_swiglu(
+                                x.data_ptr(), w1.data_ptr(), w1s.data_ptr(),
+                                mid.data_ptr(), sl.data_ptr(), el.data_ptr(),
+                                nl.data_ptr(), int(M), int(2 * INTER), int(H),
+                                int(topk), int(bm), int(max_lg), int(E), 1,
+                                limit, main_stream.cuda_stream,
+                            )
+                            r2 = lib.opt_mxfp4_bf16tc_w2(
+                                mid.data_ptr(), w2.data_ptr(), w2s.data_ptr(),
+                                out.data_ptr(), sl.data_ptr(), el.data_ptr(),
+                                nl.data_ptr(), tw_flat.data_ptr(), int(M),
+                                int(H), int(INTER), int(topk), 1, int(bm),
+                                int(max_lg), int(E), 1, main_stream.cuda_stream,
+                            )
+                            assert r1 == 0 and r2 == 0, (r1, r2)
+                        ops.moe_sum(out.view(M, topk, H), sum_out)
+
+                    fn_hybrid()
+                    torch.cuda.synchronize()
+                    assert torch.isfinite(sum_out).all() and not torch.isnan(sum_out).any(), (
+                        f"hybrid non-finite at M={M} bm={bm} th={th} conc={conc}"
+                    )
+                    t_ms = median_ms(fn_hybrid, args.warmup, args.iters)
+                    hyb_rows.append((t_ms, bm, th, int(use_conc)))
+                    print(f"{M:4d} {slots:5d} | {native_times['c1']:8.3f} "
+                          f"{native_times['c13']:8.3f} | {bm:2d} {th:2d} "
+                          f"{int(use_conc):3d} {t_ms:8.3f} |")
+        best = min(hyb_rows, key=lambda r: r[0])
+        best_nat = min(native_times.values())
+        spd = best_nat / max(best[0], 1e-9)
+        summary.append((M, native_times["c1"], native_times["c13"], best, spd))
+        print(f"  -> M={M} best hybrid BM={best[1]} thresh={best[2]} conc={best[3]} "
+              f"{best[0]:.3f} ms ({spd:.2f}x vs best native)")
+
+    print("\n=== Mid-M summary (ms) ===")
+    print(f"{'M':>4} | {'nat c1':>8} {'nat c13':>8} | {'best hybrid':>8} "
+          f"{'BM':>2} {'th':>2} {'con':>3} | {'speedup':>7}")
+    for M, c1, c13, best, spd in summary:
+        print(f"{M:4d} | {c1:8.3f} {c13:8.3f} | {best[0]:8.3f} "
+              f"{best[1]:2d} {best[2]:2d} {best[3]:3d} | {spd:7.2f}x")
+
+
+# ---------------------------------------------------------------------------
 # Optional dense SEL benchmark
 # ---------------------------------------------------------------------------
 def bench_dense_sel(overlays_dir: str, warmup: int, iters: int) -> None:
@@ -1008,11 +1768,22 @@ def main():
     ap.add_argument("--lib-ctas4", default=None, help="path to BM64 CTAS=4 .so")
     ap.add_argument("--hybrid-bench", action="store_true",
                     help="run Track #7 sm80_align_hybrid_tp4 verification + bench")
+    ap.add_argument("--w2-reduce-test", action="store_true",
+                    help="verify fused w2 direct reduction + cold-L2 latency A/B")
+    ap.add_argument("--mid-m-bench", action="store_true",
+                    help="sweep mid-M M=48..112 native dec2 vs hybrid TP4 MoE")
     ap.add_argument("--lib-bf16tc", default=None,
-                    help="path to libmxfp4_bf16tc.so for --hybrid-bench")
+                    help="path to libmxfp4_bf16tc.so for GPU tests")
     ap.add_argument("--hybrid-ms", default="128,192,256,384")
     ap.add_argument("--hybrid-bm", type=int, default=16, choices=(16, 32))
     ap.add_argument("--hybrid-thresh", type=int, default=8)
+    ap.add_argument("--w2-reduce-acc-ms", default="193,512,1344")
+    ap.add_argument("--w2-reduce-ms", default="1344,2752,4096")
+    ap.add_argument("--mid-m-ms", default="48,64,80,96,112")
+    ap.add_argument("--mid-m-bms", default="16,32")
+    ap.add_argument("--mid-m-threshs", default="6,8,12,16")
+    ap.add_argument("--mid-m-concs", default="0,1")
+    ap.add_argument("--mid-m-limit", type=float, default=10.0)
     ap.add_argument("--bench-dense-sel", action="store_true",
                     help="also A/B dense dsv41_dense_mxfp8.try_apply SEL 0 vs 1")
     _def_ovr = HERE.parent / "overlays" if (HERE.parent / "overlays").is_dir() else HERE.parent / "overlays-1214"
@@ -1025,10 +1796,17 @@ def main():
     ap.add_argument("--iters", type=int, default=40)
     args = ap.parse_args()
 
-    if args.gpu_test or args.bench_dense_sel or args.hybrid_bench:
+    gpu_modes = (
+        args.gpu_test or args.bench_dense_sel or args.hybrid_bench
+        or args.w2_reduce_test or args.mid_m_bench
+    )
+    if gpu_modes:
         if args.gpu_test and (not args.lib_ctas3 or not args.lib_ctas4):
             ap.error("--gpu-test requires --lib-ctas3 and --lib-ctas4")
-        if args.cpu_selftest or not (args.gpu_test or args.hybrid_bench):
+        if args.cpu_selftest or not (
+            args.gpu_test or args.hybrid_bench or args.w2_reduce_test
+            or args.mid_m_bench
+        ):
             run_cpu_selftest()
         if args.gpu_test:
             args.acc_ms = (1, 7, 17, 33, 65, 193, 512)
@@ -1037,6 +1815,10 @@ def main():
             run_gpu_test(args)
         elif args.hybrid_bench:
             run_hybrid_bench(args)
+        elif args.w2_reduce_test:
+            run_w2_reduce_test(args)
+        elif args.mid_m_bench:
+            run_mid_m_bench(args)
         elif args.bench_dense_sel:
             bench_dense_sel(args.overlays_dir, args.warmup, args.iters)
     else:

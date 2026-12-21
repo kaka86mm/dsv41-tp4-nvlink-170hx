@@ -39,17 +39,26 @@ import tempfile
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-_REPO = Path(__file__).resolve().parent.parent
-_OVR = _REPO / "overlays" if (_REPO / "overlays").is_dir() else _REPO / "overlays-1214"
-DEFAULT_SRC = str(_OVR / "dsv4_mxfp4_decode.py")
+DEFAULT_SRC = str(
+    (
+        Path(__file__).resolve().parent.parent / "overlays-1214" / "dsv4_mxfp4_decode.py"
+        if (Path(__file__).resolve().parent.parent / "overlays-1214" / "dsv4_mxfp4_decode.py").is_file()
+        else Path(__file__).resolve().parent.parent / "overlays" / "dsv4_mxfp4_decode.py"
+    )
+)
 CU_PATH = (
     os.path.join(HERE, "mxfp4_bf16tc_sm80.cu")
     if os.path.isfile(os.path.join(HERE, "mxfp4_bf16tc_sm80.cu"))
-    else str(_REPO / "kernels" / "mxfp4_bf16tc_sm80.cu")
+    else os.path.join(os.path.dirname(HERE), "kernels", "mxfp4_bf16tc_sm80.cu")
 )
 
 BEGIN_MARK = "# <<< OPT_TP4_HYBRID_MOE_BEGIN"
 END_MARK = "# >>> OPT_TP4_HYBRID_MOE_END"
+
+BEGIN_C13 = "# <<< OPT_TP4_W13_C13_MIN_M_BEGIN"
+END_C13 = "# >>> OPT_TP4_W13_C13_MIN_M_END"
+C13_ANCHOR = "    if M <= 127:\n"
+C13_REPLACEMENT = '    if M < int(os.environ.get("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M", "128")):\n'
 
 ANCHOR = "    # Wave 35a Hybrid small/large MoE path for EP=6 NI=2304 (M >= 192):"
 
@@ -94,7 +103,10 @@ def render_block() -> str:
         and limit is not None
         and mul_topk_weights_in_gemm2
         and dq in (0, 3)
-        and M >= int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128"))
+        and M >= min(
+            int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128")),
+            int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128")),
+        )
         and M <= _max_tokens()
         and slots <= 4096
         and 1 <= int(w1.size(0)) <= 512
@@ -166,8 +178,14 @@ def render_block() -> str:
             and _scales_ok(w2_scale, 128) is True
         ):
             _h_e = int(w1.size(0))
-            _h_thresh = int(os.environ.get("VLLM_OPT_TP4_HYBRID_THRESH", "8"))
-            _h_bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_BM", "16"))
+            _h_mid_min = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128"))
+            _h_min_m = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128"))
+            if _h_mid_min <= M < _h_min_m:
+                _h_thresh = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_THRESH", "8"))
+                _h_bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_BM", "16"))
+            else:
+                _h_thresh = int(os.environ.get("VLLM_OPT_TP4_HYBRID_THRESH", "8"))
+                _h_bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_BM", "16"))
             if _h_bm not in (16, 32):
                 _h_bm = 16
             _h_tid = (
@@ -418,6 +436,39 @@ def revert_block(text: str) -> tuple[str | None, str]:
     return text[:line_start] + text[end_eol:], "reverted"
 
 
+def render_c13_block() -> str:
+    return f"    {BEGIN_C13}\n{C13_REPLACEMENT}    {END_C13}\n"
+
+
+def apply_c13_block(text: str, block: str) -> tuple[str | None, str]:
+    begin = text.find(BEGIN_C13)
+    if begin != -1:
+        end = text.find(END_C13, begin)
+        if end == -1:
+            raise SystemExit(f"[FAIL] {BEGIN_C13!r} without matching END marker")
+        end_eol = text.find("\n", end)
+        end_eol = len(text) if end_eol == -1 else end_eol + 1
+        line_start = text.rfind("\n", 0, begin) + 1
+        out = text[:line_start] + block + text[end_eol:]
+        return (None if out == text else out), "upgrade"
+    n = text.count(C13_ANCHOR)
+    if n != 1:
+        raise SystemExit(f"[FAIL] _tp4_w13_cfg anchor matched {n}x (expected 1)")
+    return text.replace(C13_ANCHOR, block, 1), "apply"
+
+
+def revert_c13_block(text: str) -> tuple[str | None, str]:
+    begin = text.find(BEGIN_C13)
+    if begin == -1:
+        return None, "absent"
+    end = text.find(END_C13, begin)
+    if end == -1:
+        raise SystemExit(f"[FAIL] {BEGIN_C13!r} without matching END marker")
+    end_eol = text.find("\n", end)
+    end_eol = len(text) if end_eol == -1 else end_eol + 1
+    line_start = text.rfind("\n", 0, begin) + 1
+    return text[:line_start] + C13_ANCHOR + text[end_eol:], "reverted"
+
 def _write_atomic(path: str, text: str) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     with tempfile.TemporaryDirectory(prefix=".tp4hyb_", dir=parent) as td:
@@ -500,8 +551,11 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
     with open(src, "r", encoding="utf-8") as f:
         orig_raw = f.read()
     rev_init, _ = revert_block(orig_raw)
-    orig = rev_init if rev_init is not None else orig_raw
+    base_raw = rev_init if rev_init is not None else orig_raw
+    rev_c13, _ = revert_c13_block(base_raw)
+    orig = rev_c13 if rev_c13 is not None else base_raw
     block = render_block()
+    c13_block = render_c13_block()
 
     # 1. Apply / idempotent rerun / check semantics on a temp copy.
     with tempfile.TemporaryDirectory(prefix="tp4hyb_test_") as td:
@@ -531,6 +585,22 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         # Dry-run path must not write.
         before = open(path, "r", encoding="utf-8").read()
         check(apply_block(before, block)[0] is None, "dry-run status mismatch")
+        # Second marker region: c13 crossover env patch apply/idempotent/revert.
+        c13_new, c13_status = apply_c13_block(patched, c13_block)
+        check(c13_status == "apply" and c13_new is not None,
+              "c13 block initial apply failed")
+        check(BEGIN_C13 in c13_new and END_C13 in c13_new,
+              "c13 markers missing")
+        check("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M" in c13_new,
+              "c13 env knob missing")
+        c13_new2, c13_status2 = apply_c13_block(c13_new, c13_block)
+        check(c13_new2 is None and c13_status2 == "upgrade",
+              "c13 second apply must be idempotent")
+        _write_atomic(path, c13_new)
+        py_compile.compile(path, cfile=os.path.join(td, "z.pyc"), doraise=True)
+        c13_rev, c13_rstatus = revert_c13_block(c13_new)
+        check(c13_rstatus == "reverted" and c13_rev == patched,
+              "c13 revert not byte-identical")
 
     # 2. Guard / env checks inside injected block.
     for tok in (
@@ -538,6 +608,10 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         'os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128")',
         'os.environ.get("VLLM_OPT_TP4_HYBRID_THRESH", "8")',
         'os.environ.get("VLLM_OPT_TP4_HYBRID_BM", "16")',
+        'os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128")',
+        'os.environ.get("VLLM_OPT_TP4_HYBRID_MID_THRESH", "8")',
+        'os.environ.get("VLLM_OPT_TP4_HYBRID_MID_BM", "16")',
+        "_h_mid_min <= M < _h_min_m",
         'os.environ.get("VLLM_OPT_TP4_HYBRID_CONCURRENT", "1")',
         "ni == 576",
         "expert_map is None",
@@ -614,6 +688,10 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         patched_cli = open(src_copy, encoding="utf-8").read()
         check(BEGIN_MARK in patched_cli and END_MARK in patched_cli,
               "cli apply did not insert markers")
+        check(BEGIN_C13 in patched_cli and END_C13 in patched_cli,
+              "cli apply did not insert c13 markers")
+        check("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M" in patched_cli,
+              "cli apply missing c13 env knob")
         r = run_cli("--check")
         check(r.returncode == 0, "cli --check should pass after apply")
         r = run_cli()
@@ -639,7 +717,8 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--revert", action="store_true")
-    ap.add_argument("--cpu-selftest", action="store_true")
+    ap.add_argument("--cpu-selftest", "--selftest", dest="cpu_selftest",
+                    action="store_true")
     args = ap.parse_args()
 
     if args.cpu_selftest:
@@ -649,7 +728,15 @@ def main() -> int:
     with open(args.src, "r", encoding="utf-8") as f:
         text = f.read()
     if args.revert:
-        new_text, status = revert_block(text)
+        new_h, s_h = revert_block(text)
+        base = text if new_h is None else new_h
+        new_c, s_c = revert_c13_block(base)
+        if new_c is not None:
+            new_text, status = new_c, f"{s_h}+{s_c}"
+        elif new_h is not None:
+            new_text, status = new_h, s_h
+        else:
+            new_text, status = None, "absent"
         if args.check:
             print(f"state={status}")
             return 0 if status == "absent" else 1
@@ -665,7 +752,17 @@ def main() -> int:
         return 0
 
     block = render_block()
-    new_text, status = apply_block(text, block)
+    new_h, s_h = apply_block(text, block)
+    base = text if new_h is None else new_h
+    new_c, s_c = apply_c13_block(base, render_c13_block())
+    if new_h is None and new_c is None:
+        new_text, status = None, s_c
+    elif new_h is not None and new_c is None:
+        new_text, status = new_h, s_h
+    elif new_h is None and new_c is not None:
+        new_text, status = new_c, s_c
+    else:
+        new_text, status = new_c, f"{s_h}+{s_c}"
     if args.check:
         ok = new_text is None
         print("OK" if ok else f"NEEDS-UPDATE ({status})")

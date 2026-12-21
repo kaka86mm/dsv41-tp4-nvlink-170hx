@@ -1,5 +1,5 @@
 {
-  "version": "v0.6.1",
+  "version": "v0.7.0",
   "hardware": {
     "gpus": "4x NVIDIA CMP 170HX 80GB (122/128/128/124 SMs, 79.30 GiB usable)",
     "topology": "Dual-NV12 islands (GPU 0<->1 NUMA 0, GPU 2<->3 NUMA 1) + cross-socket QPI (no cross-island P2P), 4x PCIe Gen3 x16",
@@ -161,6 +161,35 @@
         "total_tokens": 3817433,
         "wall_s": 274.1,
         "tok_s": 13928.0,
+        "preemptions": 0
+      }
+    },
+    "prod_v070_1214_mqa_midm": {
+      "source_json": "benchmarks/results/tp4-270w-1214-v070-prefill-exact.json",
+      "32K_44.4K": {
+        "prompt_tokens": 44420,
+        "ttft_s": 2.965,
+        "tok_s": 14980.2
+      },
+      "64K_86.3K": {
+        "prompt_tokens": 86280,
+        "ttft_s": 5.934,
+        "tok_s": 14540.0
+      },
+      "128K_172.5K": {
+        "prompt_tokens": 172518,
+        "ttft_s": 12.499,
+        "tok_s": 13802.1
+      },
+      "256K_332.5K": {
+        "prompt_tokens": 332540,
+        "ttft_s": 26.748,
+        "tok_s": 12432.3
+      },
+      "32x120K_wave4_prime": {
+        "total_tokens": 3842528,
+        "wall_s": 274.0,
+        "tok_s": 14023.1,
         "preemptions": 0
       }
     }
@@ -512,6 +541,87 @@
         "step_ms_code": 45.88,
         "step_ms_counting": 41.89
       }
+    },
+    "prod_v070_1214_short_t1_p095": {
+      "source_jsonl": "benchmarks/results/tp4-270w-1214-v070-track-e-steady.jsonl",
+      "1": {
+        "prose": 249.4,
+        "code": 402.9,
+        "counting": 596.2,
+        "step_ms_prose": 9.59,
+        "step_ms_code": 10.09,
+        "step_ms_counting": 9.85
+      },
+      "8": {
+        "prose": 914.8,
+        "code": 1393.9,
+        "counting": 2510.8,
+        "step_ms_prose": 21.49,
+        "step_ms_code": 23.04,
+        "step_ms_counting": 18.56
+      },
+      "32": {
+        "prose": 1809.6,
+        "code": 2532.5,
+        "counting": 4265.8,
+        "step_ms_prose": 40.03,
+        "step_ms_code": 53.29,
+        "step_ms_counting": 43.53
+      }
+    },
+    "prod_v070_1214_short_t1_p100": {
+      "source_jsonl": "benchmarks/results/tp4-270w-1214-v070-track-e-steady.jsonl",
+      "1": {
+        "prose": 251.5,
+        "code": 444.8,
+        "counting": 603.7,
+        "step_ms_prose": 9.42,
+        "step_ms_code": 10.13,
+        "step_ms_counting": 9.74
+      },
+      "8": {
+        "prose": 906.8,
+        "code": 1365.6,
+        "counting": 2570.2,
+        "step_ms_prose": 21.33,
+        "step_ms_code": 23.59,
+        "step_ms_counting": 18.12
+      },
+      "32": {
+        "prose": 1801.7,
+        "code": 2468.4,
+        "counting": 4328.6,
+        "step_ms_prose": 39.11,
+        "step_ms_code": 53.47,
+        "step_ms_counting": 42.84
+      }
+    },
+    "prod_v070_1214_short_t0_p100": {
+      "source_jsonl": "benchmarks/results/tp4-270w-1214-v070-track-e-steady.jsonl",
+      "1": {
+        "prose": 290.3,
+        "code": 464.2,
+        "counting": 612.7,
+        "step_ms_prose": 9.67,
+        "step_ms_code": 9.97,
+        "step_ms_counting": 9.59
+      },
+      "8": {
+        "prose": 1009.9,
+        "code": 1691.7,
+        "counting": 2549.4,
+        "step_ms_prose": 19.92,
+        "step_ms_code": 21.24,
+        "step_ms_counting": 18.27
+      },
+      "32": {
+        "prose": 1954.1,
+        "code": 2992.3,
+        "counting": 4282.3,
+        "step_ms_prose": 36.76,
+        "step_ms_code": 48.95,
+        "step_ms_counting": 43.02
+      }
     }
   },
   "v040_120k_pure_concurrent_decode": {
@@ -791,7 +901,7 @@
     }
   },
   "verification": {
-    "zero_spill_sm80_kernels": "55/55 compiled custom kernels (51 active: Track A 6 + B-v2/Track #7 13 + C 6 [flat/int8/int6] + H2_INT6 2 + Track #3 ag_h1 3 + E prob 6 + E top_p 5 + HostKV 10; plus 4 env-gated off: C fp4 2 + Track #5a flat_int6 2) at 0 B stack / 0 B spill",
+    "zero_spill_sm80_kernels": "64/64 compiled custom SM80 stack kernels (51 active + 13 env-gated off: C fp4 2 + Track #5a flat_int6 2 + v0.7.0 Track 4A w2_reduce 9) + 10 standalone verified negative-track kernels (Track 1 v9 FD 2 + Track 3 dense wide 8) = 74/74 at 0 B stack / 0 B spill",
     "hostkv_overlay_cpu_selftest": "59/59 PASS",
     "hostkv_sm80_cpu_and_gpu_selftest": "13/13 CPU PASS + 33/33 4-GPU PASS (incl. P0-1 overflow -1, OOB skip, 17.56 us nv12_island_barrier)",
     "h2_int6_cpu_and_gpu_selftest": "PASS CPU (16,128 6-bit shuffle cases) + PASS 4-GPU (bd==0, cos=0.999757, 1.16-1.18x vs H2_INT8)",
@@ -802,13 +912,17 @@
     "topp_cpu_selftest": "32/32 PASS",
     "yoco_skip_tail_unit_test": "6/6 PASS (real patched model_state.py)",
     "track_e_cpu_selftest": "119/119 PASS",
-    "live_quality_gates_1214": "8/8 PASS (Think+Math, Parallel 3-Tool Call & Synthesis, Structured JSON, Native Vision carrots.jpeg, 147K Cold Needle 13,804-14,182 tok/s, 147K Warm Reuse 0.64-0.66s / 99.6%, Seeded T=1.0 Determinism)",
-    "post_boot_free_vram_mib": "1,119-1,171 (473-523 post-short-decode; 33-83 unmapped NVML post-333K+32x120K, 0 OOM)",
+    "live_quality_gates_1214": "8/8 PASS (Think+Math, Parallel 3-Tool Call & Synthesis, Structured JSON, Native Vision carrots.jpeg, 147K Cold Needle 14,205 tok/s, 147K Warm Reuse 0.65s / 99.6%, Seeded T=1.0 exact_match=True)",
+    "post_boot_free_vram_mib": "1,117-1,189 idle (373-445 post-333K + 2x[32x120K] stress, 0 OOM, 0 sticky NV12)",
     "nvlink_active_lanes": "48/48 active",
     "lmcache_session_not_found_warnings": 0,
     "preemptions_total": 0,
     "oom_and_error_count": 0,
-    "xid_count": 0
+    "xid_count": 0,
+    "v070_indexer_mqa_selftest": "137/137 CPU PASS + GPU-0 100% bit-exact (max_abs=0.0): MQA_FAST_DECODE=1 -16.6% (1.20x) @ 120K decode, -21.0% (1.27x) @ 256K decode, -6.7 to -7.2% prefill; FUSED_BLKMAX honestly kept OFF",
+    "v070_mid_m_hybrid_and_w2_reduce": "184/184 bench + 69/69 patcher CPU PASS; GPU-0 mid-M wins at M=80 (1.04x), M=96 (1.02x), M=112 (1.17x / -2.08 ms/step); w2_reduce 12/12 accuracy PASS but 0.86-0.95x honestly kept OFF",
+    "v070_hier_v9_fd_selftest": "PASS CPU + PASS 4-GPU (M=48..192 bd=0, cos>=0.99986, 40x stagger & graph); 0.55-0.95x vs half-duplex honestly kept OFF",
+    "v070_dense_wide_m192_selftest": "4,976 CPU + 1,152/1,152 GPU accuracy PASS (worst cos=0.999998, 9/9 graph); 0/108 cold-L2 wins vs splitk_wide honestly kept OFF"
   },
   "v060_120k_pure_concurrent_decode": {
     "source_jsonl": "benchmarks/results/tp4-270w-1214-v060-longctx-120k.jsonl",
@@ -914,6 +1028,114 @@
         "est_acc": 2.26,
         "max_ttft_s": 4.65,
         "per_req_tok_s": 50.2
+      }
+    }
+  },
+  "v070_120k_pure_concurrent_decode": {
+    "source_jsonl": "benchmarks/results/tp4-270w-1214-v070-longctx-120k.jsonl",
+    "active_unique_kv_tokens": 3842528,
+    "cache_hit_pct": "99.7-99.8",
+    "preemptions": 0,
+    "host_kv_nvlink_decode": 0,
+    "c1_t1_p095": {
+      "counting": {
+        "full_batch_tok_s": 532.3,
+        "step_ms": 11.04,
+        "med_step_ms": 11.0,
+        "est_acc": 5.88,
+        "max_ttft_s": 0.631
+      },
+      "code": {
+        "full_batch_tok_s": 320.6,
+        "step_ms": 10.68,
+        "med_step_ms": 10.61,
+        "est_acc": 3.42,
+        "max_ttft_s": 0.607
+      },
+      "prose": {
+        "full_batch_tok_s": 265.0,
+        "step_ms": 10.91,
+        "med_step_ms": 10.91,
+        "est_acc": 2.89,
+        "max_ttft_s": 0.607
+      }
+    },
+    "c8_t1_p095": {
+      "counting": {
+        "full_batch_tok_s": 2138.1,
+        "step_ms": 21.77,
+        "med_step_ms": 21.79,
+        "est_acc": 5.88,
+        "max_ttft_s": 1.656,
+        "per_req_tok_s": 267.3
+      },
+      "code": {
+        "full_batch_tok_s": 1066.4,
+        "step_ms": 24.78,
+        "med_step_ms": 25.01,
+        "est_acc": 3.31,
+        "max_ttft_s": 1.704,
+        "per_req_tok_s": 133.3
+      },
+      "prose": {
+        "full_batch_tok_s": 846.4,
+        "step_ms": 24.02,
+        "med_step_ms": 23.74,
+        "est_acc": 2.54,
+        "max_ttft_s": 1.686,
+        "per_req_tok_s": 105.8
+      }
+    },
+    "c32_t0_p100": {
+      "counting": {
+        "full_batch_tok_s": 3536.6,
+        "step_ms": 52.53,
+        "med_step_ms": 52.58,
+        "est_acc": 5.88,
+        "max_ttft_s": 4.968,
+        "per_req_tok_s": 110.5
+      },
+      "code": {
+        "full_batch_tok_s": 2039.1,
+        "step_ms": 51.97,
+        "med_step_ms": 61.4,
+        "est_acc": 3.33,
+        "max_ttft_s": 4.979,
+        "per_req_tok_s": 63.7
+      },
+      "prose": {
+        "full_batch_tok_s": 1660.1,
+        "step_ms": 49.05,
+        "med_step_ms": 41.84,
+        "est_acc": 2.55,
+        "max_ttft_s": 4.82,
+        "per_req_tok_s": 51.9
+      }
+    },
+    "c32_t1_p095": {
+      "counting": {
+        "full_batch_tok_s": 3507.7,
+        "step_ms": 52.96,
+        "med_step_ms": 52.89,
+        "est_acc": 5.88,
+        "max_ttft_s": 5.042,
+        "per_req_tok_s": 109.6
+      },
+      "code": {
+        "full_batch_tok_s": 1951.4,
+        "step_ms": 50.87,
+        "med_step_ms": 41.73,
+        "est_acc": 3.11,
+        "max_ttft_s": 4.927,
+        "per_req_tok_s": 61.0
+      },
+      "prose": {
+        "full_batch_tok_s": 1611.9,
+        "step_ms": 43.05,
+        "med_step_ms": 41.28,
+        "est_acc": 2.18,
+        "max_ttft_s": 4.664,
+        "per_req_tok_s": 50.4
       }
     }
   }

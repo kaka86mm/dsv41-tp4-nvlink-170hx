@@ -2,6 +2,37 @@
 
 All notable changes to this project are documented in this file.
 
+## [v0.7.0] — 2026-12-21
+
+### Added (Strictly Positive Tracks Deployed Live)
+- **Track 2A — Bit-Exact Vectorized `BF16x2` Indexer `MqaLogits` (`VLLM_DSV41_MQA_FAST_DECODE=1`, [`overlays/mqa_logits.py`](overlays/mqa_logits.py), [`overlays/ampere_indexer.py`](overlays/ampere_indexer.py), [`verification/patch_indexer_v070.py`](verification/patch_indexer_v070.py), [`verification/verify_indexer_v070.py`](verification/verify_indexer_v070.py))**:
+  - Replaces scalar MXFP4 key decode and per-key page table lookup in `mqa_logits.py` with exact vectorized `BF16x2` conversion (`e2m1x2_bf16`, `ue8m0_bf16x2`), batched `issue_u32`/`issue_s32` prefetch, and hoisted single-page tile lookup for `block_size % 64 == 0`.
+  - Verified **`137/137` CPU selftest PASS** and **100% GPU-0 bit-exact (`max_abs = 0.0`)** across `bs=32/64/128`, `group=1/6`, `120K/256K`, ragged prefill, `candidate_mqa_logits`, and CUDA Graph capture/replay.
+  - GPU-0 2×2 ablation: Decode `120K` (`rows=48, group=6`) `0.682 → 0.569 ms/L` (**`-16.6%` / `1.20×`**), Decode `256K` `1.411 → 1.114 ms/L` (**`-21.0%` / `1.27×`**), Prefill `120K` (`rows=64`) `1.073 → 0.996 ms` (**`-7.2%` / `1.08×`**), Prefill `256K` `2.118 → 1.977 ms` (**`-6.7%` / `1.07×`**).
+- **Track 4B — Mid-M (`M=80..127`) Hybrid TP=4 Split-Hot/Cold MoE (`VLLM_OPT_TP4_HYBRID_MID_MIN_M=80`, `MID_BM=32`, `MID_THRESH=8`, `VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M=128`, [`overlays/dsv4_mxfp4_decode.py`](overlays/dsv4_mxfp4_decode.py), [`verification/patch_tp4_hybrid_moe.py`](verification/patch_tp4_hybrid_moe.py))**:
+  - Extends Hybrid TP=4 MoE (`dec2` cold + concurrent zero-spill `BF16-TC BM=32` hot) into `M=80..127` (`prose C=32` runs at `M=96`, mixed `code C=32` hits `M=80..112`).
+  - GPU-0 cold-L2 sweep (`bench_bf16tc_occ.py --mid-m-bench`): `M=48` (`0.97×`) / `M=64` (`0.96×`) stay native `c1`; **`M=80`** wins `0.516 → 0.498 ms` (`1.04×`, `-0.38 ms/step`), **`M=96`** wins `0.572 → 0.563 ms` (`1.02×`, `-0.19 ms/step`), **`M=112`** wins `0.692 → 0.593 ms` (**`1.17×`**, `-2.08 ms/step`). Confirmed native `c1` beats `c13` for all `M <= 112` (`W13_C13_MIN_M=128`).
+
+### Honest Negatives Tested, Verified Zero-Spill & Kept OFF (Env-Gated, 0 Live Overhead)
+- **Track 1 — `HierNv12 v9` Warp-Specialized Full-Duplex PCIe `INT6` (`VLLM_HIER_V9_INT6_FD=0`, [`verification/patch_hier_v9_fd.py`](verification/patch_hier_v9_fd.py), [`verification/verify_hier_v9_fd.py`](verification/verify_hier_v9_fd.py))**: 2 zero-spill SM80 kernels (`96/95` regs, `3` barriers, `100 B` smem, `0 B spill`); 4-GPU Tier-1/Tier-2/CUDA-Graph PASS (`bd=0`, `cos >= 0.99986`). Lost `0.548×–0.950×` (`M=48: 73.02 → 76.90 µs`, `M=192: 121.34 → 221.32 µs`) vs register-resident half-duplex because halving active warps (10 TX + 10 RX) + HBM `local_q_scratch` roundtrip outweighs overlapping `<= 33 µs` PCIe transfers. Left out of live `overlays/host_shm_all_reduce.py`.
+- **Track 2B — Fused Indexer `emit_block_max` (`VLLM_DSV41_INDEXER_FUSED_BLKMAX=0`)**: Bit-exact (`max_abs=0.0`), won `120K` prefill slightly (`1.198 → 1.112 ms`, `1.08×`), tied `256K` prefill, but regressed decode `120K` (`0.762 → 0.797 ms`, `0.96×`) and `256K` (`1.344 → 1.612 ms`, `0.83×`) due to inner-loop occupancy loss inside `mqa_logits`. Kept OFF by default.
+- **Track 3 — Lock-Free `S=1` Wide Dense MXFP8 `M=65..192` (`VLLM_OPT_DENSE_WIDE_M192=0`, [`verification/dense_mxfp8_wide_sm80.cu`](verification/dense_mxfp8_wide_sm80.cu), [`verification/verify_dense_wide_m192.py`](verification/verify_dense_wide_m192.py))**: 8 zero-spill SM80 kernels (`69–110` regs, `0 B spill`), `4,976` CPU + `1,152/1,152` GPU accuracy PASS (`worst cos=0.999998`), `9/9` CUDA Graph PASS. Cold-L2 sweep (`benchmarks/results/tp4-270w-1214-v070-dense-wide-sweep.json`) scored **`0/108` wins (`0.42×–0.98×`)** vs stock `splitk_wide (S=2..10)` due to 122-SM wave starvation (`27–84` CTAs). Left out of live `overlays/dsv41_dense_mxfp8.py`.
+- **Track 4A — Prefill `w2` Fused Direct Reduction (`VLLM_OPT_BF16TC_W2_FUSED_SUM=0`, [`kernels/mxfp4_bf16tc_sm80.cu`](kernels/mxfp4_bf16tc_sm80.cu), [`overlays/marlin_moe.py`](overlays/marlin_moe.py))**: 9 new zero-spill SM80 kernels (`REDUCE_MODE=1` SM80 `bf16x2` CAS + `REDUCE_MODE=2` SMEM-staged coalesced `RED.E.ADD.F32` + `f32_to_bf16_vec`, `27–133` regs, **22/22 `0 B spill`** in `libmxfp4_bf16tc.so`), `12/12` GPU accuracy PASS (`cos=0.999994–0.999997`). Cold-L2 A/B (`M=1344/2752/4096`): `bf16 CAS` `0.855–0.889×`, `fp32 RED` `0.923–0.951×` vs `STG.128` + `1.6 TB/s` `ops.moe_sum`. Kept OFF by default.
+
+### Benchmarks (`v0.7.0` — First Full Suite Combining Track 2A + Track 4B + `v0.6.1` Safe `HOST_KV_NVLINK_DECODE=0`, `270W`, `running=0->0`)
+- **Cold Prefill (`cached_tokens=0`, `running=0->0`) — All-Time Highs on `64K–256K`**:
+  - `32K` (`44.4K`): **`14,980.2 tok/s`** (`2.965 s`, **`+1.14%`** vs `v0.6.0 hyb1`)
+  - `64K` (`86.3K`): **`14,540.0 tok/s`** (`5.934 s`, **`+2.96%`** vs `hyb1`, **`+0.87%`** vs cool `hyb0`)
+  - `128K` (`172.5K`): **`13,802.1 tok/s`** (`12.499 s`, **`+2.26%`** vs `hyb1`, **`+1.29%`** vs cool `hyb0`)
+  - `256K` (`332.5K`): **`12,432.3 tok/s`** (`26.748 s`, **`+2.44%`** vs `hyb1`, **`+1.26%`** vs cool `hyb0`, **`+4.84%`** vs `v0.5.0`)
+  - `32 × 120K` prime (`3,842,528` unique tokens, `wave=4`): **`14,023.1 tok/s`** (`274.0 s`, `+0.68%` vs `hyb1`, `0` preemptions)
+- **120K Pure Concurrent Decode (`3.84M` unique KV, `99.7–99.8%` hit, `run0=0.0`, `0` preempts — `7/12` tok/s wins vs `v0.6.0` even with safer `NVLINK_DECODE=0`)**:
+  - `C=1` (`T=1.0, p=0.95`, **3/3 all-time highs**): `counting` **`532.3 (11.04 ms, +1.58% / -0.18 ms)`**, `code` **`320.6 (10.68 ms, +17.22% / -0.26 ms)`**, `prose` **`265.0 (10.91 ms, +18.62%)`**.
+  - `C=8` (`T=1.0, p=0.95`): `prose` **`846.4 (+4.55%)`**, `code` `1,066.4`, `counting` `2,138.1 (21.77 ms)`.
+  - `C=32`: `prose T=0.0` **`1,660.1 (49.05 ms / med 41.84 ms, +4.12% / -3.19 ms)`**, `prose T=1.0, p=0.95` **`1,611.9 (43.05 ms / med 41.28 ms, +0.34% / -1.86 ms)`**, `code T=1.0, p=0.95` **`1,951.4 (50.87 ms / med 41.73 ms, +1.95% / -0.53 ms)`**, `counting` `3,536.6 (52.53 ms, TTFT 4.97 s)` @ `T=0.0` / `3,507.7 (52.96 ms)` @ `T=1.0, p=0.95`.
+- **Short-Context Decode (post-333K warm, `NVLINK_DECODE=0`)**: New highs on `counting C=1 T=0.0` **`612.7 (9.59 ms, -0.20 ms)`**, `prose C=1 T=0.0` **`290.3 (+5.91%)`**, `prose C=8 T=0.0` **`1,009.9 (19.92 ms, -1.28 ms)`**, `prose C=32 T=0.0` **`1,954.1 (36.76 ms, -3.01 ms)`** (Track 4B `M=96`), `code C=32 T=0.0` **`2,992.3`**, `code C=32 T=1.0 p=0.95` **`2,532.5 (+0.80%)`**.
+- **Quality & Hardware Health**: **`8/8` live gates PASS** (147K cold needle **`14,205 tok/s`**, 147K warm reuse `0.65 s / 99.6%`, seeded `T=1.0` `exact_match=True`), **`64/64` stack kernels (`51` active + `13` env-gated off) + `10` standalone verification kernels = `74/74` verified `0 B stack / 0 B spill`**, idle free VRAM `1,117–1,189 MiB/GPU`, post-`333K + 2×(32×120K)` stress free VRAM **`373–445 MiB/GPU`**, `0` OOM, `0` sticky NV12 flags, `0` LMCache warnings, `0` Xids, `48/48` NVLink active (`+0` recovery errors).
+
 ## [v0.6.1] — 2026-12-19
 
 ### Fixed (Critical Production Hotfix — HostKV Cross-Rank Decode Non-Determinism)

@@ -278,6 +278,24 @@ def _indexer_logits_supports_row_req_ids() -> bool:
         )
     return _INDEXER_ROW_REQ_IDS_SUPPORT
 # <<< AMPERE_INDEXER_V060_PATCH:indexer_row_req_helper v1 END
+# >>> AMPERE_INDEXER_V070_PATCH:indexer_block_max_helper v1 BEGIN
+_INDEXER_BLOCK_MAX_SUPPORT: bool | None = None
+
+
+def _indexer_logits_supports_block_max() -> bool:
+    """Whether the overlaid mqa_logits accepts `block_max_out`."""
+    global _INDEXER_BLOCK_MAX_SUPPORT
+    if _INDEXER_BLOCK_MAX_SUPPORT is None:
+        import inspect
+
+        _INDEXER_BLOCK_MAX_SUPPORT = (
+            "block_max_out"
+            in inspect.signature(logits_kernels.mqa_logits).parameters
+            and "block_max_out"
+            in inspect.signature(logits_kernels.paged_mqa_logits).parameters
+        )
+    return _INDEXER_BLOCK_MAX_SUPPORT
+# <<< AMPERE_INDEXER_V070_PATCH:indexer_block_max_helper v1 END
 
 def _prefill_topk(
     metadata: DeepseekV32IndexerMetadata,
@@ -312,6 +330,12 @@ def _prefill_topk(
     )
     supports_row_req_ids = _indexer_logits_supports_row_req_ids()
 # <<< AMPERE_INDEXER_V060_PATCH:indexer_compact_flags v1 END
+# >>> AMPERE_INDEXER_V070_PATCH:indexer_prefill_fused_flags v1 BEGIN
+    fused_blkmax = (
+        os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "1") == "1"
+        and _indexer_logits_supports_block_max()
+    )
+# <<< AMPERE_INDEXER_V070_PATCH:indexer_prefill_fused_flags v1 END
     reader_min_k = max(
         2048, int(os.environ.get("VLLM_DSV41_INDEXER_READER_MIN_N", "32768"))
     )
@@ -472,7 +496,26 @@ def _prefill_topk(
                 row_start - q_offset + rows.start,
                 row_start - q_offset + rows.stop,
             )
+# >>> AMPERE_INDEXER_V070_PATCH:indexer_prefill_mqa_call v1 BEGIN
             # Row m's scores start at column zero.
+            use_fused_blkmax = (
+                writer_fast
+                and candidate_blocks is not None
+                and candidate_write
+                and candidate_block_size == 8
+                and fused_blkmax
+            )
+            block_max = None
+            mqa_kwargs = {}
+            if use_fused_blkmax:
+                max_blks = (chunk.max_seqlen_k + 7) // 8
+                padded_blks = ((max_blks + 3) // 4) * 4
+                block_max = torch.empty(
+                    (rows.stop - rows.start, padded_blks),
+                    dtype=torch.float32,
+                    device=q_values.device,
+                )[:, :max_blks]
+                mqa_kwargs["block_max_out"] = block_max
             logits = logits_kernels.mqa_logits(
                 q_values[q_tokens],
                 q_scales[q_tokens],
@@ -483,7 +526,9 @@ def _prefill_topk(
                 row_ke[rows],
                 chunk.max_seqlen_k,
                 out_workspace=logits_ws,
+                **mqa_kwargs,
             )
+# <<< AMPERE_INDEXER_V070_PATCH:indexer_prefill_mqa_call v1 END
             row_ends = row_ke[rows] - row_ks[rows]
             if writer_fast and (
                 candidate_blocks is None
@@ -492,13 +537,20 @@ def _prefill_topk(
                 <= candidate_blocks.shape[1] * candidate_block_size
             ):
                 row_ends_c = row_ends.contiguous()
+# >>> AMPERE_INDEXER_V070_PATCH:indexer_prefill_writer_decode v1 BEGIN
                 if candidate_blocks is not None and candidate_write:
-                    decode_topk(
-                        logits,
-                        row_ends_c,
-                        candidate_blocks[tokens],
-                        candidate_block_size,
-                    )
+                    if use_fused_blkmax:
+                        blk_lens = ((row_ends_c + 7) // 8).contiguous()
+                        decode_topk(block_max, blk_lens, candidate_blocks[tokens], 1)
+                        del block_max
+                    else:
+                        decode_topk(
+                            logits,
+                            row_ends_c,
+                            candidate_blocks[tokens],
+                            candidate_block_size,
+                        )
+# <<< AMPERE_INDEXER_V070_PATCH:indexer_prefill_writer_decode v1 END
                 decode_topk(logits, row_ends_c, topk[rows])
                 del logits
                 continue
@@ -838,10 +890,16 @@ def _decode_rows_topk(
                 group = 1
                 varlen_group = False
 # <<< AMPERE_INDEXER_V060_PATCH:indexer_chunk_align v1 END
+# >>> AMPERE_INDEXER_V070_PATCH:indexer_decode_fused_flags v1 BEGIN
+    fused_blkmax = (
+        os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "1") == "1"
+        and _indexer_logits_supports_block_max()
+    )
+# <<< AMPERE_INDEXER_V070_PATCH:indexer_decode_fused_flags v1 END
     for r0 in range(0, rows, max_chunk_rows):
         r1 = min(r0 + max_chunk_rows, rows)
         sub_cands = candidates[r0:r1] if candidates is not None else None
-# >>> AMPERE_INDEXER_V060_PATCH:indexer_paged_call v1 BEGIN
+# >>> AMPERE_INDEXER_V070_PATCH:indexer_decode_paged_call v1 BEGIN
         sub_group = group
         row_req_ids = None
         if varlen_group:
@@ -849,9 +907,29 @@ def _decode_rows_topk(
                 row_req_ids = decode.indices[start + r0 : start + r1]
             else:
                 sub_group = 1
+        use_fused_blkmax = (
+            own
+            and candidate_write
+            and sub_cands is not None
+            and candidate_block_size == 8
+            and fused_blkmax
+        )
+        block_max = None
+        blk_lens = None
+        if use_fused_blkmax:
+            max_blks = (eff_max_len + 7) // 8
+            padded_blks = ((max_blks + 3) // 4) * 4
+            block_max = torch.empty(
+                (r1 - r0, padded_blks),
+                dtype=torch.float32,
+                device=q_values.device,
+            )[:, :max_blks]
+            blk_lens = ((row_lens[r0:r1] + 7) // 8).to(torch.int32).contiguous()
         paged_kwargs = {}
         if row_req_ids is not None:
             paged_kwargs["row_req_ids"] = row_req_ids
+        if use_fused_blkmax:
+            paged_kwargs["block_max_out"] = block_max
         logits = logits_kernels.paged_mqa_logits(
             q_values[r0:r1],
             q_scales[r0:r1],
@@ -865,6 +943,7 @@ def _decode_rows_topk(
             out_workspace=logits_ws,
             **paged_kwargs,
         )
+# <<< AMPERE_INDEXER_V070_PATCH:indexer_decode_paged_call v1 END
 # <<< AMPERE_INDEXER_V060_PATCH:indexer_paged_call v1 END
         if not own:
             _select(
@@ -880,8 +959,16 @@ def _decode_rows_topk(
             )
             del logits
             continue
+# >>> AMPERE_INDEXER_V070_PATCH:indexer_decode_candidate_topk v1 BEGIN
         if sub_cands is not None and candidate_write:
-            decode_topk(logits, row_lens[r0:r1], sub_cands, candidate_block_size)
+            if use_fused_blkmax:
+                decode_topk(block_max, blk_lens, sub_cands, 1)
+                del block_max
+            else:
+                decode_topk(
+                    logits, row_lens[r0:r1], sub_cands, candidate_block_size
+                )
+# <<< AMPERE_INDEXER_V070_PATCH:indexer_decode_candidate_topk v1 END
         decode_topk(logits, row_lens[r0:r1], topk_out[r0:r1])
         del logits
 

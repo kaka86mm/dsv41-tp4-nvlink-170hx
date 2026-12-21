@@ -56,7 +56,10 @@ scales) and FP8 queries whose scales the head weights carry: a key then
 scores `scale * sum_h weights[m, h] * relu(q[m, h] . k)`.
 """
 
+# >>> MQA_LOGITS_V070_PATCH:mqa_imports v1 BEGIN
+import os
 from functools import cache
+# <<< MQA_LOGITS_V070_PATCH:mqa_imports v1 END
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -68,15 +71,21 @@ from cutlass.cute.runtime import make_fake_stream, make_ptr
 
 from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 
+# >>> MQA_LOGITS_V070_PATCH:mqa_codecs_import v1 BEGIN
 from .codecs import (
     e2m1,
+    e2m1x2_bf16,
     e4m3,
     f32_from_bits,
+    issue_s32,
+    issue_u32,
     load_s32,
     load_u32,
     store_u32,
     ue8m0,
+    ue8m0_bf16x2,
 )
+# <<< MQA_LOGITS_V070_PATCH:mqa_codecs_import v1 END
 
 DIM = 128
 KEYS = 64
@@ -114,10 +123,38 @@ def _decode_mxfp4_chunk(
         out[i] = (e2m1(codes >> (4 * i)) * scale).to(BFloat16)
 
 
+# >>> MQA_LOGITS_V070_PATCH:mqa_decode_helpers v1 BEGIN
+def _fast_decode_enabled() -> bool:
+    """Whether MXFP4 keys and queries decode with the exact BF16x2 path."""
+    return os.environ.get("VLLM_DSV41_MQA_FAST_DECODE", "1") != "0"
+
+
+@cute.jit
+def _decode_mxfp4_words(
+    codes: Uint32, scale_word: Uint32, chunk: Int32, out: cute.Tensor
+) -> None:
+    """Dims `8 chunk .. 8 chunk + 7` from preloaded MXFP4 words into
+    `out[0:8]` as BF16 using the exact BF16x2 decoder of codecs.py."""
+    scale = ue8m0_bf16x2((scale_word >> ((chunk // 4) * 8)) & 0xFF)
+    values = cute.recast_tensor(out, Uint32)
+    for i in cutlass.range_constexpr(4):
+        values[i] = e2m1x2_bf16(codes, i, scale)
+
+
+@cute.jit
+def _decode_mxfp4_chunk_fast(
+    values: Int64, scales: Int64, chunk: Int32, out: cute.Tensor
+) -> None:
+    """`_decode_mxfp4_chunk` with one codes word and one scale word."""
+    codes = load_u32(values + chunk * 4)
+    scale_word = load_u32(scales)
+    _decode_mxfp4_words(codes, scale_word, chunk, out)
+# <<< MQA_LOGITS_V070_PATCH:mqa_decode_helpers v1 END
+
 class MqaLogits:
     """MXFP4 (or, compact, FP8) indexer logits; see the module docstring."""
 
-# >>> MQA_LOGITS_V060_PATCH:mqa_init v1 BEGIN
+# >>> MQA_LOGITS_V070_PATCH:mqa_init v1 BEGIN
     def __init__(
         self,
         paged: bool,
@@ -126,6 +163,8 @@ class MqaLogits:
         group: int = 1,
         fp8: bool = False,
         has_row_req_ids: bool = False,
+        fast_decode: bool = True,
+        emit_block_max: bool = False,
     ):
         assert heads % 16 == 0 and heads <= MAX_HEADS
         assert group == 1 or (paged and group * heads <= THREADS)
@@ -133,6 +172,7 @@ class MqaLogits:
             paged and group == 1 and KEYS % candidate_block == 0
         )
         assert not fp8 or candidate_block > 0
+        assert not emit_block_max or candidate_block == 0
         self.paged = paged
         self.heads = heads
         # Rows of one request a CTA scores together (they share its keys).
@@ -143,7 +183,12 @@ class MqaLogits:
         self.fp8 = fp8
         # `row_starts` carries int32 per-row request ids when true.
         self.has_row_req_ids = has_row_req_ids
-# <<< MQA_LOGITS_V060_PATCH:mqa_init v1 END
+        # Exact BF16x2 decode with batched loads for MXFP4 keys and queries.
+        self.fast_decode = fast_decode
+        # Write one FP32 maximum per 8-key block from the write-out loop.
+        self.emit_block_max = emit_block_max
+# <<< MQA_LOGITS_V070_PATCH:mqa_init v1 END
+# >>> MQA_LOGITS_V070_PATCH:mqa_call v1 BEGIN
     @cute.jit
     def __call__(
         self,
@@ -167,6 +212,8 @@ class MqaLogits:
         next_n: Int32,
         candidate_stride: Int32,
         candidate_count: Int32,
+        block_max_out: cute.Pointer,
+        block_max_stride: Int32,
         stream: cuda.CUstream,
     ):
         atom = cute.make_composed_layout(
@@ -216,14 +263,16 @@ class MqaLogits:
             next_n,
             candidate_stride,
             candidate_count,
+            block_max_out,
+            block_max_stride,
             q_layout,
             k_layout,
             store,
             tiled_mma,
             Storage,
         ).launch(grid=(splits, rows, 1), block=[THREADS, 1, 1], stream=stream)
-
-# >>> MQA_LOGITS_V060_PATCH:mqa_kernel v1 BEGIN
+# <<< MQA_LOGITS_V070_PATCH:mqa_call v1 END
+# >>> MQA_LOGITS_V070_PATCH:mqa_kernel v1 BEGIN
     @cute.kernel
     def kernel(
         self,
@@ -245,6 +294,8 @@ class MqaLogits:
         next_n: Int32,
         candidate_stride: Int32,
         candidate_count: Int32,
+        block_max_out: cute.Pointer,
+        block_max_stride: Int32,
         q_layout: cute.ComposedLayout,
         k_layout: cute.ComposedLayout,
         store: cute.TiledCopy,
@@ -323,17 +374,35 @@ class MqaLogits:
                 # ---- the rows' queries, row r's heads at r * heads ----
                 tQsQ = thr_store.partition_D(sQ)
                 rQ = cute.make_rmem_tensor_like(tQsQ, BFloat16)
-                for m in cutlass.range_constexpr(group * heads // 16):
-                    item = Int64(row) * heads + tid // 16 + 16 * m
-                    if cutlass.const_expr(self.fp8):
-                        _decode_e4m3_chunk(q_values + item * DIM, chunk, rQ[None, m, None])
-                    else:
-                        _decode_mxfp4_chunk(
-                            q_values + item * 64,
-                            q_scales + item * 4,
+                q_items = group * heads // 16
+                q_codes_buf = cute.make_rmem_tensor(cute.make_layout(q_items), Uint32)
+                q_scales_buf = cute.make_rmem_tensor(cute.make_layout(q_items), Uint32)
+                if cutlass.const_expr(self.fast_decode and not self.fp8):
+                    for m in cutlass.range_constexpr(group * heads // 16):
+                        item = Int64(row) * heads + tid // 16 + 16 * m
+                        q_codes_buf[m] = issue_u32(q_values + item * 64 + chunk * 4)
+                        q_scales_buf[m] = issue_u32(q_scales + item * 4)
+                    for m in cutlass.range_constexpr(group * heads // 16):
+                        _decode_mxfp4_words(
+                            q_codes_buf[m],
+                            q_scales_buf[m],
                             chunk,
                             rQ[None, m, None],
                         )
+                else:
+                    for m in cutlass.range_constexpr(group * heads // 16):
+                        item = Int64(row) * heads + tid // 16 + 16 * m
+                        if cutlass.const_expr(self.fp8):
+                            _decode_e4m3_chunk(
+                                q_values + item * DIM, chunk, rQ[None, m, None]
+                            )
+                        else:
+                            _decode_mxfp4_chunk(
+                                q_values + item * 64,
+                                q_scales + item * 4,
+                                chunk,
+                                rQ[None, m, None],
+                            )
                 cute.copy(store, rQ, tQsQ)
                 if tid < group * heads:
                     gW = cute.make_tensor(
@@ -366,10 +435,32 @@ class MqaLogits:
 
                 tKsK = thr_store.partition_D(sK)
                 rK = cute.make_rmem_tensor_like(tKsK, BFloat16)
+                codes_buf = cute.make_rmem_tensor(
+                    cute.make_layout(KEYS // 16), Uint32
+                )
+                scales_buf = cute.make_rmem_tensor(
+                    cute.make_layout(KEYS // 16), Uint32
+                )
+                present_buf = cute.make_rmem_tensor(
+                    cute.make_layout(KEYS // 16), Int32
+                )
+                listed_buf = cute.make_rmem_tensor(
+                    cute.make_layout(KEYS // 16), Int32
+                )
+                pos_buf = cute.make_rmem_tensor(cute.make_layout(KEYS // 16), Int32)
+                page_buf = cute.make_rmem_tensor(cute.make_layout(KEYS // 16), Int32)
                 gOut = cute.make_tensor(
                     out + Int64(row) * Int64(out_stride),
                     cute.make_layout((group, length), stride=(out_stride, 1)),
                 )
+                if cutlass.const_expr(self.emit_block_max):
+                    gBlockMax = cute.make_tensor(
+                        block_max_out + Int64(row) * Int64(block_max_stride),
+                        cute.make_layout(
+                            (group, block_max_stride),
+                            stride=(block_max_stride, 1),
+                        ),
+                    )
                 lane = tid % 32
                 if same_req == 1:
                     tiles = (length + KEYS - 1) // KEYS
@@ -380,66 +471,174 @@ class MqaLogits:
                         request = base_row // next_n
                         for tile in cutlass.range(tile_begin, tile_end, unroll=1):
                             # ---- decode 64 keys ----
-                            for m in cutlass.range_constexpr(KEYS // 16):
-                                key = tile * KEYS + tid // 16 + 16 * m
-                                keys = rK[None, m, None]
-                                position = key
-                                present = Int32(0)
-                                if key < length:
-                                    present = Int32(1)
-                                if cutlass.const_expr(block > 0):
-                                    listed = Int32(-1)
-                                    if present == 1:
-                                        listed = load_s32(
-                                            candidates
-                                            + (
-                                                Int64(row) * Int64(candidate_stride)
-                                                + Int64(key // block)
-                                            )
-                                            * 4
-                                        )
-                                    position = listed * block + key % block
-                                    if listed < 0 or position >= positions:
-                                        present = Int32(0)
-                                if present == 1:
-                                    values = Int64(0)
-                                    scales = Int64(0)
-                                    if cutlass.const_expr(self.paged):
-                                        page = load_s32(
+                            if cutlass.const_expr(self.fast_decode and not self.fp8):
+                                tile_page_ok = Int32(0)
+                                tile_page = Int32(0)
+                                tile_page_offset = Int64(0)
+                                if cutlass.const_expr(self.paged and block == 0):
+                                    if block_size % KEYS == 0:
+                                        tile_page_ok = Int32(1)
+                                        tile_page = issue_s32(
                                             block_table
                                             + (
                                                 Int64(request) * Int64(block_table_stride)
-                                                + Int64(position // block_size)
+                                                + Int64((tile * KEYS) // block_size)
                                             )
                                             * 4
                                         )
-                                        base = k_values + Int64(page) * block_bytes
-                                        offset = Int64(position % block_size)
-                                        if cutlass.const_expr(self.fp8):
-                                            values = base + offset * DIM
-                                            scales = base + Int64(block_size) * DIM + offset * 4
-                                        else:
+                                        tile_page_offset = Int64((tile * KEYS) % block_size)
+                                for m in cutlass.range_constexpr(KEYS // 16):
+                                    key = tile * KEYS + tid // 16 + 16 * m
+                                    present_buf[m] = Int32(0)
+                                    listed_buf[m] = Int32(-1)
+                                    pos_buf[m] = key
+                                    if key < length:
+                                        present_buf[m] = Int32(1)
+                                    if cutlass.const_expr(block > 0):
+                                        if present_buf[m] == 1:
+                                            listed_buf[m] = issue_s32(
+                                                candidates
+                                                + (
+                                                    Int64(row) * Int64(candidate_stride)
+                                                    + Int64(key // block)
+                                                )
+                                                * 4
+                                            )
+                                for m in cutlass.range_constexpr(KEYS // 16):
+                                    key = tile * KEYS + tid // 16 + 16 * m
+                                    if cutlass.const_expr(block > 0):
+                                        if present_buf[m] == 1:
+                                            position = listed_buf[m] * block + key % block
+                                            pos_buf[m] = position
+                                            if listed_buf[m] < 0 or position >= positions:
+                                                present_buf[m] = Int32(0)
+                                    if cutlass.const_expr(self.paged):
+                                        if present_buf[m] == 1:
+                                            if cutlass.const_expr(block == 0):
+                                                if tile_page_ok == 0:
+                                                    page_buf[m] = issue_s32(
+                                                        block_table
+                                                        + (
+                                                            Int64(request)
+                                                            * Int64(block_table_stride)
+                                                            + Int64(pos_buf[m] // block_size)
+                                                        )
+                                                        * 4
+                                                    )
+                                            else:
+                                                page_buf[m] = issue_s32(
+                                                    block_table
+                                                    + (
+                                                        Int64(request)
+                                                        * Int64(block_table_stride)
+                                                        + Int64(pos_buf[m] // block_size)
+                                                    )
+                                                    * 4
+                                                )
+                                for m in cutlass.range_constexpr(KEYS // 16):
+                                    key = tile * KEYS + tid // 16 + 16 * m
+                                    if present_buf[m] == 1:
+                                        values = Int64(0)
+                                        scales = Int64(0)
+                                        if cutlass.const_expr(self.paged):
+                                            base = Int64(0)
+                                            offset = Int64(0)
+                                            if cutlass.const_expr(block == 0):
+                                                if tile_page_ok == 1:
+                                                    base = k_values + Int64(tile_page) * block_bytes
+                                                    offset = tile_page_offset + Int64(key % KEYS)
+                                                else:
+                                                    base = k_values + Int64(page_buf[m]) * block_bytes
+                                                    offset = Int64(pos_buf[m] % block_size)
+                                            else:
+                                                base = k_values + Int64(page_buf[m]) * block_bytes
+                                                offset = Int64(pos_buf[m] % block_size)
                                             values = base + offset * 64
                                             scales = base + Int64(block_size) * 64 + offset * 4
+                                        else:
+                                            index = Int64(start + key)
+                                            values = k_values + index * 64
+                                            scales = k_scales + index * 4
+                                        codes_buf[m] = issue_u32(values + chunk * 4)
+                                        scales_buf[m] = issue_u32(scales)
                                     else:
-                                        index = Int64(start + key)
-                                        values = k_values + index * 64
-                                        scales = k_scales + index * 4
-                                    if cutlass.const_expr(self.fp8):
-                                        _decode_e4m3_chunk(values, chunk, keys)
-                                    else:
-                                        _decode_mxfp4_chunk(values, scales, chunk, keys)
-                                    if cutlass.const_expr(block > 0):  # noqa: SIM102
+                                        codes_buf[m] = Uint32(0)
+                                        scales_buf[m] = Uint32(0)
+                                    if cutlass.const_expr(block > 0):
                                         if chunk == 0:
-                                            scale = Float32(1.0)
+                                            if present_buf[m] == 1:
+                                                sScale[tid // 16 + 16 * m] = Float32(1.0)
+                                            else:
+                                                sScale[tid // 16 + 16 * m] = Float32(0.0)
+                                for m in cutlass.range_constexpr(KEYS // 16):
+                                    keys = rK[None, m, None]
+                                    if present_buf[m] == 1:
+                                        _decode_mxfp4_words(
+                                            codes_buf[m], scales_buf[m], chunk, keys
+                                        )
+                                    else:
+                                        keys.fill(0)
+                            else:
+                                for m in cutlass.range_constexpr(KEYS // 16):
+                                    key = tile * KEYS + tid // 16 + 16 * m
+                                    keys = rK[None, m, None]
+                                    position = key
+                                    present = Int32(0)
+                                    if key < length:
+                                        present = Int32(1)
+                                    if cutlass.const_expr(block > 0):
+                                        listed = Int32(-1)
+                                        if present == 1:
+                                            listed = load_s32(
+                                                candidates
+                                                + (
+                                                    Int64(row) * Int64(candidate_stride)
+                                                    + Int64(key // block)
+                                                )
+                                                * 4
+                                            )
+                                        position = listed * block + key % block
+                                        if listed < 0 or position >= positions:
+                                            present = Int32(0)
+                                    if present == 1:
+                                        values = Int64(0)
+                                        scales = Int64(0)
+                                        if cutlass.const_expr(self.paged):
+                                            page = load_s32(
+                                                block_table
+                                                + (
+                                                    Int64(request) * Int64(block_table_stride)
+                                                    + Int64(position // block_size)
+                                                )
+                                                * 4
+                                            )
+                                            base = k_values + Int64(page) * block_bytes
+                                            offset = Int64(position % block_size)
                                             if cutlass.const_expr(self.fp8):
-                                                scale = f32_from_bits(load_u32(scales))
-                                            sScale[tid // 16 + 16 * m] = scale
-                                else:
-                                    keys.fill(0)
-                                    if cutlass.const_expr(block > 0):  # noqa: SIM102
-                                        if chunk == 0:
-                                            sScale[tid // 16 + 16 * m] = Float32(0.0)
+                                                values = base + offset * DIM
+                                                scales = base + Int64(block_size) * DIM + offset * 4
+                                            else:
+                                                values = base + offset * 64
+                                                scales = base + Int64(block_size) * 64 + offset * 4
+                                        else:
+                                            index = Int64(start + key)
+                                            values = k_values + index * 64
+                                            scales = k_scales + index * 4
+                                        if cutlass.const_expr(self.fp8):
+                                            _decode_e4m3_chunk(values, chunk, keys)
+                                        else:
+                                            _decode_mxfp4_chunk(values, scales, chunk, keys)
+                                        if cutlass.const_expr(block > 0):  # noqa: SIM102
+                                            if chunk == 0:
+                                                scale = Float32(1.0)
+                                                if cutlass.const_expr(self.fp8):
+                                                    scale = f32_from_bits(load_u32(scales))
+                                                sScale[tid // 16 + 16 * m] = scale
+                                    else:
+                                        keys.fill(0)
+                                        if cutlass.const_expr(block > 0):  # noqa: SIM102
+                                            if chunk == 0:
+                                                sScale[tid // 16 + 16 * m] = Float32(0.0)
                             cute.copy(store, rK, tKsK)
                             cute.arch.barrier()
 
@@ -470,6 +669,7 @@ class MqaLogits:
                                 score = cute.arch.fmax(acc[i], Float32(0.0)) * sW[head]
                                 sums[2 * r + column % 2] = sums[2 * r + column % 2] + score
                             for r in cutlass.range_constexpr(group):
+                                mval = Float32(float("-inf"))
                                 for j in cutlass.range_constexpr(2):
                                     total = sums[2 * r + j]
                                     for offset in cutlass.range_constexpr(3):
@@ -484,6 +684,21 @@ class MqaLogits:
                                             if scale == Float32(0.0):
                                                 total = Float32(float("-inf"))
                                         gOut[r, key] = total
+                                        if cutlass.const_expr(self.emit_block_max):
+                                            mval = cute.arch.fmax(mval, total)
+                                if cutlass.const_expr(self.emit_block_max):
+                                    mval = cute.arch.fmax(
+                                        mval, cute.arch.shuffle_sync_bfly(mval, offset=1)
+                                    )
+                                    mval = cute.arch.fmax(
+                                        mval, cute.arch.shuffle_sync_bfly(mval, offset=2)
+                                    )
+                                    blk = tile * 8 + tid // 32
+                                    num_blks = (row_lengths[r] + 7) // 8
+                                    if lane == 0 and blk < num_blks:
+                                        if blk == num_blks - 1:
+                                            mval = Float32(float("inf"))
+                                        gBlockMax[r, blk] = mval
                             cute.arch.barrier()
                 else:
                     row_mask = cute.make_rmem_tensor(
@@ -523,77 +738,227 @@ class MqaLogits:
                                 request = pass_row // next_n
                                 for tile in cutlass.range(tile_begin, tile_end, unroll=1):
                                     # ---- decode 64 keys ----
-                                    for m in cutlass.range_constexpr(KEYS // 16):
-                                        key = tile * KEYS + tid // 16 + 16 * m
-                                        keys = rK[None, m, None]
-                                        position = key
-                                        present = Int32(0)
-                                        if key < pass_len:
-                                            present = Int32(1)
-                                        if cutlass.const_expr(block > 0):
-                                            listed = Int32(-1)
-                                            if present == 1:
-                                                listed = load_s32(
-                                                    candidates
-                                                    + (
-                                                        Int64(row) * Int64(candidate_stride)
-                                                        + Int64(key // block)
-                                                    )
-                                                    * 4
-                                                )
-                                            position = listed * block + key % block
-                                            if listed < 0 or position >= positions:
-                                                present = Int32(0)
-                                        if present == 1:
-                                            values = Int64(0)
-                                            scales = Int64(0)
-                                            if cutlass.const_expr(self.paged):
-                                                page = load_s32(
+                                    if cutlass.const_expr(self.fast_decode and not self.fp8):
+                                        tile_page_ok = Int32(0)
+                                        tile_page = Int32(0)
+                                        tile_page_offset = Int64(0)
+                                        if cutlass.const_expr(self.paged and block == 0):
+                                            if block_size % KEYS == 0:
+                                                tile_page_ok = Int32(1)
+                                                tile_page = issue_s32(
                                                     block_table
                                                     + (
-                                                        Int64(request) * Int64(block_table_stride)
-                                                        + Int64(position // block_size)
+                                                        Int64(request)
+                                                        * Int64(block_table_stride)
+                                                        + Int64((tile * KEYS) // block_size)
                                                     )
                                                     * 4
                                                 )
-                                                base = k_values + Int64(page) * block_bytes
-                                                offset = Int64(position % block_size)
-                                                if cutlass.const_expr(self.fp8):
-                                                    values = base + offset * DIM
-                                                    scales = base + Int64(block_size) * DIM + offset * 4
-                                                else:
+                                                tile_page_offset = Int64(
+                                                    (tile * KEYS) % block_size
+                                                )
+                                        for m in cutlass.range_constexpr(KEYS // 16):
+                                            key = tile * KEYS + tid // 16 + 16 * m
+                                            present_buf[m] = Int32(0)
+                                            listed_buf[m] = Int32(-1)
+                                            pos_buf[m] = key
+                                            if key < pass_len:
+                                                present_buf[m] = Int32(1)
+                                            if cutlass.const_expr(block > 0):
+                                                if present_buf[m] == 1:
+                                                    listed_buf[m] = issue_s32(
+                                                        candidates
+                                                        + (
+                                                            Int64(row) * Int64(candidate_stride)
+                                                            + Int64(key // block)
+                                                        )
+                                                        * 4
+                                                    )
+                                        for m in cutlass.range_constexpr(KEYS // 16):
+                                            key = tile * KEYS + tid // 16 + 16 * m
+                                            if cutlass.const_expr(block > 0):
+                                                if present_buf[m] == 1:
+                                                    position = listed_buf[m] * block + key % block
+                                                    pos_buf[m] = position
+                                                    if listed_buf[m] < 0 or position >= positions:
+                                                        present_buf[m] = Int32(0)
+                                            if cutlass.const_expr(self.paged):
+                                                if present_buf[m] == 1:
+                                                    if cutlass.const_expr(block == 0):
+                                                        if tile_page_ok == 0:
+                                                            page_buf[m] = issue_s32(
+                                                                block_table
+                                                                + (
+                                                                    Int64(request)
+                                                                    * Int64(block_table_stride)
+                                                                    + Int64(
+                                                                        pos_buf[m] // block_size
+                                                                    )
+                                                                )
+                                                                * 4
+                                                            )
+                                                    else:
+                                                        page_buf[m] = issue_s32(
+                                                            block_table
+                                                            + (
+                                                                Int64(request)
+                                                                * Int64(block_table_stride)
+                                                                + Int64(pos_buf[m] // block_size)
+                                                            )
+                                                            * 4
+                                                        )
+                                        for m in cutlass.range_constexpr(KEYS // 16):
+                                            key = tile * KEYS + tid // 16 + 16 * m
+                                            if present_buf[m] == 1:
+                                                values = Int64(0)
+                                                scales = Int64(0)
+                                                if cutlass.const_expr(self.paged):
+                                                    base = Int64(0)
+                                                    offset = Int64(0)
+                                                    if cutlass.const_expr(block == 0):
+                                                        if tile_page_ok == 1:
+                                                            base = k_values + Int64(
+                                                                tile_page
+                                                            ) * block_bytes
+                                                            offset = tile_page_offset + Int64(
+                                                                key % KEYS
+                                                            )
+                                                        else:
+                                                            base = k_values + Int64(
+                                                                page_buf[m]
+                                                            ) * block_bytes
+                                                            offset = Int64(
+                                                                pos_buf[m] % block_size
+                                                            )
+                                                    else:
+                                                        base = k_values + Int64(
+                                                            page_buf[m]
+                                                        ) * block_bytes
+                                                        offset = Int64(pos_buf[m] % block_size)
                                                     values = base + offset * 64
-                                                    scales = base + Int64(block_size) * 64 + offset * 4
+                                                    scales = base + Int64(
+                                                        block_size
+                                                    ) * 64 + offset * 4
+                                                else:
+                                                    index = Int64(start + key)
+                                                    values = k_values + index * 64
+                                                    scales = k_scales + index * 4
+                                                codes_buf[m] = issue_u32(values + chunk * 4)
+                                                scales_buf[m] = issue_u32(scales)
                                             else:
-                                                index = Int64(start + key)
-                                                values = k_values + index * 64
-                                                scales = k_scales + index * 4
-                                            if cutlass.const_expr(self.fp8):
-                                                _decode_e4m3_chunk(values, chunk, keys)
-                                            else:
-                                                _decode_mxfp4_chunk(values, scales, chunk, keys)
-                                            if cutlass.const_expr(block > 0):  # noqa: SIM102
+                                                codes_buf[m] = Uint32(0)
+                                                scales_buf[m] = Uint32(0)
+                                            if cutlass.const_expr(block > 0):
                                                 if chunk == 0:
-                                                    scale = Float32(1.0)
+                                                    if present_buf[m] == 1:
+                                                        sScale[tid // 16 + 16 * m] = Float32(1.0)
+                                                    else:
+                                                        sScale[tid // 16 + 16 * m] = Float32(0.0)
+                                        for m in cutlass.range_constexpr(KEYS // 16):
+                                            keys = rK[None, m, None]
+                                            if present_buf[m] == 1:
+                                                _decode_mxfp4_words(
+                                                    codes_buf[m], scales_buf[m], chunk, keys
+                                                )
+                                            else:
+                                                keys.fill(0)
+                                    else:
+                                        for m in cutlass.range_constexpr(KEYS // 16):
+                                            key = tile * KEYS + tid // 16 + 16 * m
+                                            keys = rK[None, m, None]
+                                            position = key
+                                            present = Int32(0)
+                                            if key < pass_len:
+                                                present = Int32(1)
+                                            if cutlass.const_expr(block > 0):
+                                                listed = Int32(-1)
+                                                if present == 1:
+                                                    listed = load_s32(
+                                                        candidates
+                                                        + (
+                                                            Int64(row)
+                                                            * Int64(candidate_stride)
+                                                            + Int64(key // block)
+                                                        )
+                                                        * 4
+                                                    )
+                                                position = listed * block + key % block
+                                                if listed < 0 or position >= positions:
+                                                    present = Int32(0)
+                                            if present == 1:
+                                                values = Int64(0)
+                                                scales = Int64(0)
+                                                if cutlass.const_expr(self.paged):
+                                                    page = load_s32(
+                                                        block_table
+                                                        + (
+                                                            Int64(request)
+                                                            * Int64(block_table_stride)
+                                                            + Int64(position // block_size)
+                                                        )
+                                                        * 4
+                                                    )
+                                                    base = k_values + Int64(page) * block_bytes
+                                                    offset = Int64(position % block_size)
                                                     if cutlass.const_expr(self.fp8):
-                                                        scale = f32_from_bits(load_u32(scales))
-                                                    sScale[tid // 16 + 16 * m] = scale
-                                        else:
-                                            keys.fill(0)
-                                            if cutlass.const_expr(block > 0):  # noqa: SIM102
-                                                if chunk == 0:
-                                                    sScale[tid // 16 + 16 * m] = Float32(0.0)
+                                                        values = base + offset * DIM
+                                                        scales = (
+                                                            base
+                                                            + Int64(block_size) * DIM
+                                                            + offset * 4
+                                                        )
+                                                    else:
+                                                        values = base + offset * 64
+                                                        scales = (
+                                                            base
+                                                            + Int64(block_size) * 64
+                                                            + offset * 4
+                                                        )
+                                                else:
+                                                    index = Int64(start + key)
+                                                    values = k_values + index * 64
+                                                    scales = k_scales + index * 4
+                                                if cutlass.const_expr(self.fp8):
+                                                    _decode_e4m3_chunk(values, chunk, keys)
+                                                else:
+                                                    _decode_mxfp4_chunk(
+                                                        values, scales, chunk, keys
+                                                    )
+                                                if cutlass.const_expr(block > 0):  # noqa: SIM102
+                                                    if chunk == 0:
+                                                        scale = Float32(1.0)
+                                                        if cutlass.const_expr(self.fp8):
+                                                            scale = f32_from_bits(
+                                                                load_u32(scales)
+                                                            )
+                                                        sScale[tid // 16 + 16 * m] = scale
+                                            else:
+                                                keys.fill(0)
+                                                if cutlass.const_expr(block > 0):  # noqa: SIM102
+                                                    if chunk == 0:
+                                                        sScale[tid // 16 + 16 * m] = Float32(0.0)
                                     cute.copy(store, rK, tKsK)
                                     cute.arch.barrier()
 
                                     # ---- S = Q K^T, then sum_h w_h relu(S) ----
                                     acc = cute.make_rmem_tensor(
-                                        thr_mma.partition_shape_C((group * heads, KEYS)), Float32
+                                        thr_mma.partition_shape_C(
+                                            (group * heads, KEYS)
+                                        ),
+                                        Float32,
                                     )
                                     acc.fill(0.0)
                                     for k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
-                                        cute.copy(copy_a, tSsQ[None, None, k], tSrQ_view[None, None, k])
-                                        cute.copy(copy_b, tSsK[None, None, k], tSrK_view[None, None, k])
+                                        cute.copy(
+                                            copy_a,
+                                            tSsQ[None, None, k],
+                                            tSrQ_view[None, None, k],
+                                        )
+                                        cute.copy(
+                                            copy_b,
+                                            tSsK[None, None, k],
+                                            tSrK_view[None, None, k],
+                                        )
                                         cute.gemm(
                                             tiled_mma,
                                             acc,
@@ -605,21 +970,31 @@ class MqaLogits:
                                     # 2t, 2t + 1 of its warp's 8 keys (g = lane / 4, t = lane % 4).
                                     # Value i is in the 16-head block i // 4 of row
                                     # (i // 4) * 16 // heads.
-                                    sums = cute.make_rmem_tensor(cute.make_layout(2 * group), Float32)
+                                    sums = cute.make_rmem_tensor(
+                                        cute.make_layout(2 * group), Float32
+                                    )
                                     sums.fill(0.0)
                                     for i in cutlass.range_constexpr(cute.size(acc)):
                                         head, column = tScS[i]
                                         r = (i // 4) * 16 // heads
                                         score = cute.arch.fmax(acc[i], Float32(0.0)) * sW[head]
-                                        sums[2 * r + column % 2] = sums[2 * r + column % 2] + score
+                                        sums[2 * r + column % 2] = (
+                                            sums[2 * r + column % 2] + score
+                                        )
                                     for r in cutlass.range_constexpr(group):
+                                        mval = Float32(float("-inf"))
                                         for j in cutlass.range_constexpr(2):
                                             total = sums[2 * r + j]
                                             for offset in cutlass.range_constexpr(3):
                                                 total = total + cute.arch.shuffle_sync_bfly(
                                                     total, offset=4 << offset
                                                 )
-                                            key = tile * KEYS + (tid // 32) * 8 + (lane % 4) * 2 + j
+                                            key = (
+                                                tile * KEYS
+                                                + (tid // 32) * 8
+                                                + (lane % 4) * 2
+                                                + j
+                                            )
                                             if row_mask[r] == 1 and lane < 4 and key < row_lengths[r]:
                                                 if cutlass.const_expr(block > 0):
                                                     scale = sScale[key - tile * KEYS]
@@ -627,6 +1002,27 @@ class MqaLogits:
                                                     if scale == Float32(0.0):
                                                         total = Float32(float("-inf"))
                                                 gOut[r, key] = total
+                                                if cutlass.const_expr(self.emit_block_max):
+                                                    mval = cute.arch.fmax(mval, total)
+                                        if cutlass.const_expr(self.emit_block_max):
+                                            mval = cute.arch.fmax(
+                                                mval,
+                                                cute.arch.shuffle_sync_bfly(mval, offset=1),
+                                            )
+                                            mval = cute.arch.fmax(
+                                                mval,
+                                                cute.arch.shuffle_sync_bfly(mval, offset=2),
+                                            )
+                                            blk = tile * 8 + tid // 32
+                                            num_blks = (row_lengths[r] + 7) // 8
+                                            if (
+                                                lane == 0
+                                                and row_mask[r] == 1
+                                                and blk < num_blks
+                                            ):
+                                                if blk == num_blks - 1:
+                                                    mval = Float32(float("inf"))
+                                                gBlockMax[r, blk] = mval
                                     cute.arch.barrier()
         else:
             tiles = (length + KEYS - 1) // KEYS
@@ -646,17 +1042,35 @@ class MqaLogits:
                 # ---- the rows' queries, row r's heads at r * heads ----
                 tQsQ = thr_store.partition_D(sQ)
                 rQ = cute.make_rmem_tensor_like(tQsQ, BFloat16)
-                for m in cutlass.range_constexpr(group * heads // 16):
-                    item = Int64(row) * heads + tid // 16 + 16 * m
-                    if cutlass.const_expr(self.fp8):
-                        _decode_e4m3_chunk(q_values + item * DIM, chunk, rQ[None, m, None])
-                    else:
-                        _decode_mxfp4_chunk(
-                            q_values + item * 64,
-                            q_scales + item * 4,
+                q_items = group * heads // 16
+                q_codes_buf = cute.make_rmem_tensor(cute.make_layout(q_items), Uint32)
+                q_scales_buf = cute.make_rmem_tensor(cute.make_layout(q_items), Uint32)
+                if cutlass.const_expr(self.fast_decode and not self.fp8):
+                    for m in cutlass.range_constexpr(group * heads // 16):
+                        item = Int64(row) * heads + tid // 16 + 16 * m
+                        q_codes_buf[m] = issue_u32(q_values + item * 64 + chunk * 4)
+                        q_scales_buf[m] = issue_u32(q_scales + item * 4)
+                    for m in cutlass.range_constexpr(group * heads // 16):
+                        _decode_mxfp4_words(
+                            q_codes_buf[m],
+                            q_scales_buf[m],
                             chunk,
                             rQ[None, m, None],
                         )
+                else:
+                    for m in cutlass.range_constexpr(group * heads // 16):
+                        item = Int64(row) * heads + tid // 16 + 16 * m
+                        if cutlass.const_expr(self.fp8):
+                            _decode_e4m3_chunk(
+                                q_values + item * DIM, chunk, rQ[None, m, None]
+                            )
+                        else:
+                            _decode_mxfp4_chunk(
+                                q_values + item * 64,
+                                q_scales + item * 4,
+                                chunk,
+                                rQ[None, m, None],
+                            )
                 cute.copy(store, rQ, tQsQ)
                 if tid < group * heads:
                     gW = cute.make_tensor(
@@ -689,76 +1103,210 @@ class MqaLogits:
 
                 tKsK = thr_store.partition_D(sK)
                 rK = cute.make_rmem_tensor_like(tKsK, BFloat16)
+                codes_buf = cute.make_rmem_tensor(
+                    cute.make_layout(KEYS // 16), Uint32
+                )
+                scales_buf = cute.make_rmem_tensor(
+                    cute.make_layout(KEYS // 16), Uint32
+                )
+                present_buf = cute.make_rmem_tensor(
+                    cute.make_layout(KEYS // 16), Int32
+                )
+                listed_buf = cute.make_rmem_tensor(
+                    cute.make_layout(KEYS // 16), Int32
+                )
+                pos_buf = cute.make_rmem_tensor(cute.make_layout(KEYS // 16), Int32)
+                page_buf = cute.make_rmem_tensor(cute.make_layout(KEYS // 16), Int32)
                 gOut = cute.make_tensor(
                     out + Int64(row) * Int64(out_stride),
                     cute.make_layout((group, length), stride=(out_stride, 1)),
                 )
+                if cutlass.const_expr(self.emit_block_max):
+                    gBlockMax = cute.make_tensor(
+                        block_max_out + Int64(row) * Int64(block_max_stride),
+                        cute.make_layout(
+                            (group, block_max_stride),
+                            stride=(block_max_stride, 1),
+                        ),
+                    )
                 request = row // next_n
                 if cutlass.const_expr(group == 1 and self.has_row_req_ids):
                     request = load_s32(row_starts + Int64(row) * 4)
                 lane = tid % 32
                 for tile in cutlass.range(tile_begin, tile_end, unroll=1):
                     # ---- decode 64 keys ----
-                    for m in cutlass.range_constexpr(KEYS // 16):
-                        key = tile * KEYS + tid // 16 + 16 * m
-                        keys = rK[None, m, None]
-                        position = key
-                        present = Int32(0)
-                        if key < length:
-                            present = Int32(1)
-                        if cutlass.const_expr(block > 0):
-                            listed = Int32(-1)
-                            if present == 1:
-                                listed = load_s32(
-                                    candidates
-                                    + (
-                                        Int64(row) * Int64(candidate_stride)
-                                        + Int64(key // block)
-                                    )
-                                    * 4
-                                )
-                            position = listed * block + key % block
-                            if listed < 0 or position >= positions:
-                                present = Int32(0)
-                        if present == 1:
-                            values = Int64(0)
-                            scales = Int64(0)
-                            if cutlass.const_expr(self.paged):
-                                page = load_s32(
+                    if cutlass.const_expr(self.fast_decode and not self.fp8):
+                        tile_page_ok = Int32(0)
+                        tile_page = Int32(0)
+                        tile_page_offset = Int64(0)
+                        if cutlass.const_expr(self.paged and block == 0):
+                            if block_size % KEYS == 0:
+                                tile_page_ok = Int32(1)
+                                tile_page = issue_s32(
                                     block_table
                                     + (
                                         Int64(request) * Int64(block_table_stride)
-                                        + Int64(position // block_size)
+                                        + Int64((tile * KEYS) // block_size)
                                     )
                                     * 4
                                 )
-                                base = k_values + Int64(page) * block_bytes
-                                offset = Int64(position % block_size)
-                                if cutlass.const_expr(self.fp8):
-                                    values = base + offset * DIM
-                                    scales = base + Int64(block_size) * DIM + offset * 4
-                                else:
+                                tile_page_offset = Int64((tile * KEYS) % block_size)
+                        for m in cutlass.range_constexpr(KEYS // 16):
+                            key = tile * KEYS + tid // 16 + 16 * m
+                            present_buf[m] = Int32(0)
+                            listed_buf[m] = Int32(-1)
+                            pos_buf[m] = key
+                            if key < length:
+                                present_buf[m] = Int32(1)
+                            if cutlass.const_expr(block > 0):
+                                if present_buf[m] == 1:
+                                    listed_buf[m] = issue_s32(
+                                        candidates
+                                        + (
+                                            Int64(row) * Int64(candidate_stride)
+                                            + Int64(key // block)
+                                        )
+                                        * 4
+                                    )
+                        for m in cutlass.range_constexpr(KEYS // 16):
+                            key = tile * KEYS + tid // 16 + 16 * m
+                            if cutlass.const_expr(block > 0):
+                                if present_buf[m] == 1:
+                                    position = listed_buf[m] * block + key % block
+                                    pos_buf[m] = position
+                                    if listed_buf[m] < 0 or position >= positions:
+                                        present_buf[m] = Int32(0)
+                            if cutlass.const_expr(self.paged):
+                                if present_buf[m] == 1:
+                                    if cutlass.const_expr(block == 0):
+                                        if tile_page_ok == 0:
+                                            page_buf[m] = issue_s32(
+                                                block_table
+                                                + (
+                                                    Int64(request)
+                                                    * Int64(block_table_stride)
+                                                    + Int64(pos_buf[m] // block_size)
+                                                )
+                                                * 4
+                                            )
+                                    else:
+                                        page_buf[m] = issue_s32(
+                                            block_table
+                                            + (
+                                                Int64(request)
+                                                * Int64(block_table_stride)
+                                                + Int64(pos_buf[m] // block_size)
+                                            )
+                                            * 4
+                                        )
+                        for m in cutlass.range_constexpr(KEYS // 16):
+                            key = tile * KEYS + tid // 16 + 16 * m
+                            if present_buf[m] == 1:
+                                values = Int64(0)
+                                scales = Int64(0)
+                                if cutlass.const_expr(self.paged):
+                                    base = Int64(0)
+                                    offset = Int64(0)
+                                    if cutlass.const_expr(block == 0):
+                                        if tile_page_ok == 1:
+                                            base = k_values + Int64(tile_page) * block_bytes
+                                            offset = tile_page_offset + Int64(key % KEYS)
+                                        else:
+                                            base = k_values + Int64(page_buf[m]) * block_bytes
+                                            offset = Int64(pos_buf[m] % block_size)
+                                    else:
+                                        base = k_values + Int64(page_buf[m]) * block_bytes
+                                        offset = Int64(pos_buf[m] % block_size)
                                     values = base + offset * 64
                                     scales = base + Int64(block_size) * 64 + offset * 4
+                                else:
+                                    index = Int64(start + key)
+                                    values = k_values + index * 64
+                                    scales = k_scales + index * 4
+                                codes_buf[m] = issue_u32(values + chunk * 4)
+                                scales_buf[m] = issue_u32(scales)
                             else:
-                                index = Int64(start + key)
-                                values = k_values + index * 64
-                                scales = k_scales + index * 4
-                            if cutlass.const_expr(self.fp8):
-                                _decode_e4m3_chunk(values, chunk, keys)
-                            else:
-                                _decode_mxfp4_chunk(values, scales, chunk, keys)
-                            if cutlass.const_expr(block > 0):  # noqa: SIM102
+                                codes_buf[m] = Uint32(0)
+                                scales_buf[m] = Uint32(0)
+                            if cutlass.const_expr(block > 0):
                                 if chunk == 0:
-                                    scale = Float32(1.0)
+                                    if present_buf[m] == 1:
+                                        sScale[tid // 16 + 16 * m] = Float32(1.0)
+                                    else:
+                                        sScale[tid // 16 + 16 * m] = Float32(0.0)
+                        for m in cutlass.range_constexpr(KEYS // 16):
+                            keys = rK[None, m, None]
+                            if present_buf[m] == 1:
+                                _decode_mxfp4_words(
+                                    codes_buf[m], scales_buf[m], chunk, keys
+                                )
+                            else:
+                                keys.fill(0)
+                    else:
+                        for m in cutlass.range_constexpr(KEYS // 16):
+                            key = tile * KEYS + tid // 16 + 16 * m
+                            keys = rK[None, m, None]
+                            position = key
+                            present = Int32(0)
+                            if key < length:
+                                present = Int32(1)
+                            if cutlass.const_expr(block > 0):
+                                listed = Int32(-1)
+                                if present == 1:
+                                    listed = load_s32(
+                                        candidates
+                                        + (
+                                            Int64(row) * Int64(candidate_stride)
+                                            + Int64(key // block)
+                                        )
+                                        * 4
+                                    )
+                                position = listed * block + key % block
+                                if listed < 0 or position >= positions:
+                                    present = Int32(0)
+                            if present == 1:
+                                values = Int64(0)
+                                scales = Int64(0)
+                                if cutlass.const_expr(self.paged):
+                                    page = load_s32(
+                                        block_table
+                                        + (
+                                            Int64(request) * Int64(block_table_stride)
+                                            + Int64(position // block_size)
+                                        )
+                                        * 4
+                                    )
+                                    base = k_values + Int64(page) * block_bytes
+                                    offset = Int64(position % block_size)
                                     if cutlass.const_expr(self.fp8):
-                                        scale = f32_from_bits(load_u32(scales))
-                                    sScale[tid // 16 + 16 * m] = scale
-                        else:
-                            keys.fill(0)
-                            if cutlass.const_expr(block > 0):  # noqa: SIM102
-                                if chunk == 0:
-                                    sScale[tid // 16 + 16 * m] = Float32(0.0)
+                                        values = base + offset * DIM
+                                        scales = (
+                                            base + Int64(block_size) * DIM + offset * 4
+                                        )
+                                    else:
+                                        values = base + offset * 64
+                                        scales = (
+                                            base + Int64(block_size) * 64 + offset * 4
+                                        )
+                                else:
+                                    index = Int64(start + key)
+                                    values = k_values + index * 64
+                                    scales = k_scales + index * 4
+                                if cutlass.const_expr(self.fp8):
+                                    _decode_e4m3_chunk(values, chunk, keys)
+                                else:
+                                    _decode_mxfp4_chunk(values, scales, chunk, keys)
+                                if cutlass.const_expr(block > 0):  # noqa: SIM102
+                                    if chunk == 0:
+                                        scale = Float32(1.0)
+                                        if cutlass.const_expr(self.fp8):
+                                            scale = f32_from_bits(load_u32(scales))
+                                        sScale[tid // 16 + 16 * m] = scale
+                            else:
+                                keys.fill(0)
+                                if cutlass.const_expr(block > 0):  # noqa: SIM102
+                                    if chunk == 0:
+                                        sScale[tid // 16 + 16 * m] = Float32(0.0)
                     cute.copy(store, rK, tKsK)
                     cute.arch.barrier()
 
@@ -789,6 +1337,7 @@ class MqaLogits:
                         score = cute.arch.fmax(acc[i], Float32(0.0)) * sW[head]
                         sums[2 * r + column % 2] = sums[2 * r + column % 2] + score
                     for r in cutlass.range_constexpr(group):
+                        mval = Float32(float("-inf"))
                         for j in cutlass.range_constexpr(2):
                             total = sums[2 * r + j]
                             for offset in cutlass.range_constexpr(3):
@@ -803,8 +1352,23 @@ class MqaLogits:
                                     if scale == Float32(0.0):
                                         total = Float32(float("-inf"))
                                 gOut[r, key] = total
+                                if cutlass.const_expr(self.emit_block_max):
+                                    mval = cute.arch.fmax(mval, total)
+                        if cutlass.const_expr(self.emit_block_max):
+                            mval = cute.arch.fmax(
+                                mval, cute.arch.shuffle_sync_bfly(mval, offset=1)
+                            )
+                            mval = cute.arch.fmax(
+                                mval, cute.arch.shuffle_sync_bfly(mval, offset=2)
+                            )
+                            blk = tile * 8 + tid // 32
+                            num_blks = (row_lengths[r] + 7) // 8
+                            if lane == 0 and blk < num_blks:
+                                if blk == num_blks - 1:
+                                    mval = Float32(float("inf"))
+                                gBlockMax[r, blk] = mval
                     cute.arch.barrier()
-# <<< MQA_LOGITS_V060_PATCH:mqa_kernel v1 END
+# <<< MQA_LOGITS_V070_PATCH:mqa_kernel v1 END
 
 
 def _fake(dtype: type[cutlass.Numeric], align: int):
@@ -819,7 +1383,7 @@ def _pointer(dtype: type[cutlass.Numeric], tensor: torch.Tensor, align: int):
     )
 
 
-# >>> MQA_LOGITS_V060_PATCH:mqa_launcher v1 BEGIN
+# >>> MQA_LOGITS_V070_PATCH:mqa_launcher v1 BEGIN
 @cache
 def _kernel(
     device_index: int,
@@ -829,13 +1393,23 @@ def _kernel(
     group: int = 1,
     fp8: bool = False,
     has_row_req_ids: bool = False,
+    fast_decode: bool = True,
+    emit_block_max: bool = False,
 ):
     """`MqaLogits` compiled for a device, key source, head count, candidate
-    block size (0: dense rows), row group and key format."""
+    block size (0: dense rows), row group, key format, fast BF16x2 decode
+    and fused block-max output."""
     with torch.accelerator.device_index(device_index):
         return cute.compile(
             MqaLogits(
-                paged, heads, candidate_block, group, fp8, has_row_req_ids
+                paged,
+                heads,
+                candidate_block,
+                group,
+                fp8,
+                has_row_req_ids,
+                fast_decode,
+                emit_block_max,
             ),
             Int64(0),
             Int64(0),
@@ -845,9 +1419,11 @@ def _kernel(
             *(Int32(1),) * 5,
             Int64(1),
             *(Int32(1),) * 3,
+            _fake(Float32, 16),
+            Int32(1),
             make_fake_stream(),
         )
-# <<< MQA_LOGITS_V060_PATCH:mqa_launcher v1 END
+# <<< MQA_LOGITS_V070_PATCH:mqa_launcher v1 END
 
 @cache
 def _decode_splits_target(device_index: int, group: int) -> int:
@@ -870,6 +1446,7 @@ def _check_query(
     return rows, heads
 
 
+# >>> MQA_LOGITS_V070_PATCH:mqa_ragged v1 BEGIN
 def mqa_logits(
     q_values: torch.Tensor,
     q_scales: torch.Tensor,
@@ -880,15 +1457,28 @@ def mqa_logits(
     row_ends: torch.Tensor,
     max_len: int,
     out_workspace: torch.Tensor | None = None,
+    block_max_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Ragged logits `[rows, max_len]` (FP32): row `m` scores keys
     `[row_starts[m], row_ends[m])` of `k_values [N, 64]` /
-    `k_scales [N, 4]` (uint8, contiguous)."""
+    `k_scales [N, 4]` (uint8, contiguous). With `block_max_out` (FP32
+    `[rows, width]`, rows 16-byte aligned, `width >= ceil(max_len / 8)`),
+    also writes each row's maximum per 8-key block, newest block pinned on
+    top."""
     rows, heads = _check_query(q_values, q_scales, weights)
     assert k_values.is_contiguous() and k_scales.is_contiguous()
     assert row_starts.dtype == torch.int32 and row_ends.dtype == torch.int32
     width = max(max_len, 1)
     padded_width = (width + 3) // 4 * 4
+    emit_block_max = block_max_out is not None
+    if emit_block_max:
+        assert block_max_out.dtype == torch.float32
+        assert block_max_out.device == q_values.device
+        assert block_max_out.stride(1) == 1
+        assert block_max_out.stride(0) % 4 == 0
+        assert block_max_out.data_ptr() % 16 == 0
+        assert block_max_out.shape[0] >= rows
+        assert block_max_out.shape[1] >= (max_len + 7) // 8
     if (
         out_workspace is not None
         and out_workspace.dtype == torch.float32
@@ -906,7 +1496,18 @@ def mqa_logits(
     splits = (max_len + KEYS * TILES_PER_CTA - 1) // (KEYS * TILES_PER_CTA)
     if rows == 0 or splits == 0:
         return out
-    _kernel(q_values.device.index, False, heads)(
+    fast_decode = _fast_decode_enabled()
+    _kernel(
+        q_values.device.index,
+        False,
+        heads,
+        0,
+        1,
+        False,
+        False,
+        fast_decode,
+        emit_block_max,
+    )(
         Int64(q_values.data_ptr()),
         Int64(q_scales.data_ptr()),
         _pointer(Float32, weights, 4),
@@ -927,12 +1528,15 @@ def mqa_logits(
         Int32(1),
         Int32(0),
         Int32(0),
+        _pointer(Float32, block_max_out if emit_block_max else out, 16),
+        Int32(block_max_out.stride(0) if emit_block_max else 0),
         current_cu_stream(),
     )
     return out
+# <<< MQA_LOGITS_V070_PATCH:mqa_ragged v1 END
 
 
-# >>> MQA_LOGITS_V060_PATCH:mqa_paged v1 BEGIN
+# >>> MQA_LOGITS_V070_PATCH:mqa_paged v1 BEGIN
 def paged_mqa_logits(
     q_values: torch.Tensor,
     q_scales: torch.Tensor,
@@ -946,13 +1550,17 @@ def paged_mqa_logits(
     group: int = 1,
     out_workspace: torch.Tensor | None = None,
     row_req_ids: torch.Tensor | None = None,
+    block_max_out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Paged logits `[rows, max_len]` (FP32, rows 16-byte aligned): row
     `m` scores the first `lens[m]` keys of request `m // next_n` in the
     indexer key cache `k_cache` (`[blocks, block_size, ...]` uint8 pages of
     68-byte keys). Each `group` consecutive rows (tokens of one request:
     equal block tables) share a CTA and the keys it decodes. `splits` (CTAs
-    per group) defaults to about eight CTAs per SM over all groups."""
+    per group) defaults to about eight CTAs per SM over all groups. With
+    `block_max_out` (FP32 `[rows, width]`, rows 16-byte aligned, `width >=
+    ceil(max_len / 8)`), also writes each row's maximum per 8-key block,
+    newest block pinned on top."""
     rows, heads = _check_query(q_values, q_scales, weights)
     assert lens.dtype == torch.int32 and lens.numel() == rows
     assert block_table.dtype == torch.int32 and block_table.stride(1) == 1
@@ -961,6 +1569,15 @@ def paged_mqa_logits(
         assert row_req_ids.dtype == torch.int32
         assert row_req_ids.numel() >= rows
         assert row_req_ids.is_contiguous()
+    emit_block_max = block_max_out is not None
+    if emit_block_max:
+        assert block_max_out.dtype == torch.float32
+        assert block_max_out.device == q_values.device
+        assert block_max_out.stride(1) == 1
+        assert block_max_out.stride(0) % 4 == 0
+        assert block_max_out.data_ptr() % 16 == 0
+        assert block_max_out.shape[0] >= rows
+        assert block_max_out.shape[1] >= (max_len + 7) // 8
     padded_width = (max_len + 3) // 4 * 4
     if (
         out_workspace is not None
@@ -984,6 +1601,7 @@ def paged_mqa_logits(
         tiles = (max_len + KEYS - 1) // KEYS
         target = _decode_splits_target(q_values.device.index, group)
         splits = min(tiles, max(1, (target + groups - 1) // groups))
+    fast_decode = _fast_decode_enabled()
     _kernel(
         q_values.device.index,
         True,
@@ -992,6 +1610,8 @@ def paged_mqa_logits(
         group,
         False,
         row_req_ids is not None,
+        fast_decode,
+        emit_block_max,
     )(
         Int64(q_values.data_ptr()),
         Int64(q_scales.data_ptr()),
@@ -1013,13 +1633,15 @@ def paged_mqa_logits(
         Int32(next_n),
         Int32(0),
         Int32(0),
+        _pointer(Float32, block_max_out if emit_block_max else out, 16),
+        Int32(block_max_out.stride(0) if emit_block_max else 0),
         current_cu_stream(),
     )
     return out
-# <<< MQA_LOGITS_V060_PATCH:mqa_paged v1 END
+# <<< MQA_LOGITS_V070_PATCH:mqa_paged v1 END
 
 
-# >>> MQA_LOGITS_V060_PATCH:mqa_candidate v1 BEGIN
+# >>> MQA_LOGITS_V070_PATCH:mqa_candidate v1 BEGIN
 def candidate_mqa_logits(
     q_values: torch.Tensor,
     q_scales: torch.Tensor | None,
@@ -1097,6 +1719,7 @@ def candidate_mqa_logits(
         tiles = (width + KEYS - 1) // KEYS
         target = _decode_splits_target(q_values.device.index, 1)
         splits = min(tiles, max(1, (target + rows - 1) // rows))
+    fast_decode = _fast_decode_enabled()
     _kernel(
         q_values.device.index,
         True,
@@ -1105,6 +1728,8 @@ def candidate_mqa_logits(
         1,
         fp8,
         row_req_ids is not None,
+        fast_decode,
+        False,
     )(
         Int64(q_values.data_ptr()),
         Int64(q_scales.data_ptr() if q_scales is not None else 0),
@@ -1126,7 +1751,9 @@ def candidate_mqa_logits(
         Int32(next_n),
         Int32(candidates.stride(0)),
         Int32(candidates.shape[1]),
+        _pointer(Float32, out, 16),
+        Int32(0),
         current_cu_stream(),
     )
     return out, compact_lens
-# <<< MQA_LOGITS_V060_PATCH:mqa_candidate v1 END
+# <<< MQA_LOGITS_V070_PATCH:mqa_candidate v1 END
