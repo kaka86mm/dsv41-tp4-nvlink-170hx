@@ -736,21 +736,36 @@ def _ops():
     return _OPS
 
 
+# <<< OPT_TP4_HYBRID_SCALES_OK_BEGIN
 def _scales_ok(s: torch.Tensor, limit: int = 128) -> bool | None:
     key = s.data_ptr() if limit == 128 else (s.data_ptr(), limit)
     ok = _SCALE_OK.get(key)
     if ok is None:
         if torch.cuda.is_current_stream_capturing():
+            if (
+                limit == 128
+                and os.environ.get("VLLM_OPT_TP4_HYBRID_MOE", "0") == "1"
+            ):
+                logger.warning_once(
+                    "VLLM_OPT_TP4_HYBRID_MOE: _scales_ok(..., 128) missed cache "
+                    "during CUDA graph capture; falling back to dec2"
+                )
             return None
-        ok = int(s.view(torch.uint8).max().item()) <= limit
+        max_val = int(s.view(torch.uint8).max().item())
+        ok = max_val <= limit
         _SCALE_OK[key] = ok
+        if limit != 128 and s.data_ptr() not in _SCALE_OK:
+            _SCALE_OK[s.data_ptr()] = max_val <= 128
+        elif limit == 128 and (s.data_ptr(), 254) not in _SCALE_OK:
+            _SCALE_OK[(s.data_ptr(), 254)] = max_val <= 254
         if not ok:
             logger.warning(
                 "VLLM_DSV4_MXFP4_DECODE: a layer has e8m0 scales > %d; "
-                "it keeps the Marlin path",
+                "using fallback path",
                 limit,
             )
     return ok
+# >>> OPT_TP4_HYBRID_SCALES_OK_END
 
 
 _HYBRID_STREAM: dict[str, torch.cuda.Stream] = {}

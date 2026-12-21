@@ -1,4 +1,4 @@
-# Optimization Ledger, VRAM Budget, Physical Rooflines & Pitfalls (`v0.1.0 – v0.8.0`)
+# Optimization Ledger, VRAM Budget, Physical Rooflines & Pitfalls (`v0.1.0 – v0.8.1`)
 
 English · [简体中文](OPTIMIZATION.zh-CN.md)
 
@@ -6,7 +6,7 @@ This document records the exact engineering details, memory accounting, zero-spi
 
 ---
 
-## 1. Exact VRAM Ledger (`79.30 GiB` Usable per GPU, `v0.3.0 – v0.8.0`)
+## 1. Exact VRAM Ledger (`79.30 GiB` Usable per GPU, `v0.3.0 – v0.8.1`)
 
 On 80 GB CMP 170HX cards (`81,920 MiB` nominal), ECC/driver overhead leaves **`79.30 GiB` (`81,201 MiB`)** usable for CUDA processes. In `v0.2.0`, `MAX_NUM_BATCHED_TOKENS=4096` OOM'd. `v0.3.0` reclaimed **`~504 MiB/GPU`** via three structural changes, unlocking `4096`-token prefill chunks while preserving `>= 1.06M` GPU KV and `> 1.16 GiB/GPU` post-stress headroom; `v0.4.0 – v0.6.0` expanded active KV to **`3.46M–7.64M`** via Dual-NV12 HostKV while eliminating peak prefill OOMs via Engram in-place (`-160 MiB`) and `model.py` dead-tensor early-free (`-200 MiB`):
 
@@ -25,11 +25,12 @@ On 80 GB CMP 170HX cards (`81,920 MiB` nominal), ECC/driver overhead leaves **`7
 | **`v0.6.0` (`HYBRID_MOE=1` + `AG_H1` + `model.py` Early-Free)** | **`1,119–1,171` → `473–523 MiB` (short) / `33–83 MiB` unmapped NVML (333K+32×120K)** | **`+20 MiB`** Hybrid MoE graph pool + **`+0.5 MiB`** `ag_h1` slots; `model.py` early-free reclaims **`~200 MiB/GPU`** before `engram.wkv` during simultaneous LMCache-SC `M=4096` bursts; **0 OOMs / 0 `expandable_segments` warnings / 0 Xids** |
 | **`v0.7.0` (`MQA_FAST_DECODE=1` + `HYBRID_MID_MIN_M=80` + `NVLINK_DECODE=0`)** | **`1,117–1,189` → `373–445 MiB` (post-`333K + 2×[32×120K]`)** | **`0 B`** static VRAM added by Track 2A/4B (negative Tracks 1 & 3 kept out of live overlays); skipping peer `gpu_slab` IPC mappings (`NVLINK_DECODE=0`) leaves **`373–445 MiB/GPU`** free even after double `32×120K` stress; **0 OOMs / 0 sticky NV12 / 0 Xids** |
 | **`v0.7.1` (40L Deferred-Finalize Hybrid MoE Unlock + Deep-Review Hardening)** | **`1,085–1,157` → `465–537 MiB` (post-`333K + 2×[32×120K]`)** | `Graph capturing` rises `+40 MiB` (`1.34–1.36 GiB`) from capturing 40-layer deferred hybrid graphs across `M=80..192`; post-stress headroom increases **`+92 MiB/GPU`** (`465–537 MiB/GPU`); **0 OOMs / 0 sticky NV12 / 0 Xids** |
-| **`v0.8.0` (5× Sharded Engram + `defer_coeff` + Coalesced INT6 + `th=6/c11` + `M0=2560` + 14 Mixed Buckets)** | **`1,057–1,129` → `359–429 MiB` (post-3.84M-stress)** | Dual-NV12 sharded Engram eliminates the **`200 MiB/GPU`** full-`wkv` AG buffer (on top of `160 MiB/GPU` in-place `_post_wkv_sharded`) and adds `0 B` static VRAM; coalesced v9 INT6 adds `0 B` VRAM; `+3` extra mixed-spec graphs (`112, 144, 176`) raise `Graph capturing` `+40 MiB` (`1.38–1.40 GiB`) with **`1,057–1,129 MiB/GPU`** post-boot idle and **`359–429 MiB/GPU`** post-3.84M-stress; **0 OOMs / 0 sticky NV12 / 0 Xids** |
+| **`v0.8.0` (5× Sharded Engram + `defer_coeff` + Coalesced INT6 + `th=6/c11` + `M0=2560` + 14 Mixed Buckets)** | **`1,057–1,129` → `359–429 MiB` (post-3.84M-stress)** | Dual-NV12 sharded Engram eliminates the **`200 MiB/GPU`** full-`wkv` AG buffer (on top of `160 MiB/GPU` in-place `_post_wkv_sharded`) and adds `0 B` static VRAM; coalesced v9 INT6 adds `0 B` VRAM; `+3` extra mixed-spec graphs (`112, 144, 176`) raise `Graph capturing` `+40 MiB` (`1.38–1.40 GiB`) with **`1,057–1,129 MiB/GPU`** post-boot idle and **`359–429 MiB/GPU`** post-3.84M-stress (forensic `-106.75 MiB` vs `v0.7.1` = `-28 MiB` idle graphs/`_h_part` + `-78.75 MiB` `SPLIT_MOE=0` unsplit `M=4096` `intermediate_cache13` slab HWM; zero leak); **0 OOMs / 0 sticky NV12 / 0 Xids** |
+| **`v0.8.1` (Deep-Audit Hardening + `ENGRAM_SHARDED_MIN_M=1` + `SPLIT_MOE=auto` + `LMCACHE_MAX_GAP=960`)** | **`1,059–1,111` → `313–365 MiB` (settled post-3.84M-stress)** | `0 B` static VRAM added across all 6 P1 fixes & 3 wins (`Graph capturing`: `1.40 GiB`, `46 s`); **`0` OOMs / `0` `_scales_ok` capture misses / `0` LMCache `Session not found` / `0` sticky NV12 / `0` Xids / `+0` NVLink errors** |
 
 ---
 
-## 2. Full Engineering Stack (`v0.3.0 – v0.8.0`)
+## 2. Full Engineering Stack (`v0.3.0 – v0.8.1`)
 
 ### 2.1 Piecewise Prefill Graphs & Shared `INT8-g128` `lm_head` (`opt123`)
 1. **`FULL_AND_PIECEWISE` Prefill Graphs**: Switching from `FULL_DECODE_ONLY` to `prefill_cudagraph_capture_token_sizes=[16,32,64,128,192]` eliminated 43 layers of eager Python dispatch on Broadwell-EP, cutting short TTFT from **`170–188 ms → 52–83 ms` (`-51% to -72%`, `3.3×`)** and 16K warm prefill from `159 ms → 62 ms` (`2.6×`).
@@ -111,6 +112,16 @@ Ported the minimal Apache-2.0 SM80 subset (`sm80_common.cuh`, `argmax_sm80.cu`, 
    - Adds 4 zero-spill SM80 entry kernels (`hier_v9_h1_int6_coal_post_collapse<0/1>` [2 active, `96` regs, `4,256 B` SMEM] + `hier_v9_h1_int6_t2_post_collapse<0/1>` [2 env-gated off, `96` regs, `19,624 B` SMEM via bank-conflict-free `s_qsave[3][640]`], all `0 B stack / 0 B spill`), replacing fragmented `st_cg_4`/`st_cg_8` TX and `uint2`+`__half` RX with SMEM-staged 13-lane `st_cg_16` TX and L1-cached `uint4` RX (`bd = 0`, `1.015×–1.065×` at every `M=16..192`, `M=160: 102.74 → 96.49 µs`, `M=192: 117.20 → 111.71 µs`). Stack accounting rises to **`68/68` (`50` active + `18` env-gated off) + `10` standalone = `78/78` `0 B spill`**.
 4. **Track 4 — Cold-L2 Hybrid MoE `THRESH=6` + `COLD_W13_CFG=c11`, Prefill `M0=2560` + `SPLIT_MOE=0`, & `+3` Mixed-Spec Buckets (`verification/patch_v080_prefill_m0.py`, `verification/verify_v080_overlap_moe.py`)**:
    - Cold-L2 GPU-0 sweep (`BM=32, mul_tw=False`) locates the global optimum at `THRESH=5..6` + `COLD_W13_CFG=c11` (`E=384 M=192: 0.863 ms` vs `0.959 ms` in `v0.7.1`, `-96 µs/layer`; `E=128` `c11` `6/6` wins). Live Candidate A vs B A/B promotes `SPLIT_MOE=0 + PREFILL_AR_M0=2560` + `MIXED_SPEC_TOKENS` (`+112, 144, 176`), breaking **`5,000 tok/s`** short `C=32` (`5,092.5 tok/s / 36.60 ms`), **`15,000 tok/s`** 44K cold prefill (`15,090.35 tok/s / 2.9434 s`), and **`sub-47 ms`** 120K `C=32` (`3,960.5 tok/s / 46.86 ms`).
+
+### 2.14 `v0.8.1` Upgrades — Deep-Audit Hardening + Full-Range Engram (`M>=1`), Adaptive `SPLIT_MOE=auto`, & LMCache Tail Short-Circuit
+1. **Full-Range Dual-NV12 Sharded Engram (`VLLM_DSV41_ENGRAM_SHARDED_MIN_M=1`)**:
+   - 4-GPU `--bench-ms 1,4,6,8,16,24,32,40,48,96,192,4096` sweep proved lossless BF16 `sharded[hier_exact]` (`max_abs=0.0, bd=0`) beats `FULL_AG` by **`2.97×–5.18×`** across the entire range (`M=1: 4.44×`, `M=4: 5.08×`, `M=6: 4.41×`, `M=8: 4.21×`, `M=32: 3.77×`, `M=4096: 5.18×`). Lowering `MIN_M` from `48 → 1` lifts `counting C=8 T=0` **`+6.63% (-1.36 ms)`**, `prose C=8 T=0` **`+5.36%`**, and pushes all three `120K C=1` workloads under `11 ms/step` (`10.58–10.99 ms`).
+2. **Adaptive `VLLM_DSV41_PREFILL_AR_SPLIT_MOE=auto` (`overlays/model.py`, `verification/patch_v080_prefill_m0.py`)**:
+   - Disables split-MoE (`False`) on large `M0=2560` chunks (`M >= 2816`) and restores split-MoE (`True`) on medium warm-prefill / tail chunks (`1024 <= M < 2816`) where `m0` falls back to stock `((M // 3) // 64) * 64`, lifting **all 4 cold prefill lengths by `+3.13% to +4.30%`** (`15,562 / 14,941 / 14,378 / 12,885 tok/s`).
+3. **Opt-In LMCache Straddling-Tail Short-Circuit (`VLLM_LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS=960`, `overlays/lmcache_mp_connector.py`)**:
+   - Clamped to `[0, chunk_sz - 1]`; skips redundant 120K ZMQ/NVMe lookups & `end_session` on `64–960`-token chunk-boundary tails while still reporting only complete chunks `(num_computed_tokens // chunk_sz) * chunk_sz` as stored so the straddling chunk stores asynchronously. Cuts **120K `C=32` warm TTFT `-16.4% to -20.2%` (`4.52–5.01 s`)** and **`C=1` warm TTFT `-14.5% to -26.1%` (`0.525–0.624 s`)** with `0` `Session not found` warnings, while pushing 120K `C=32` past **`4,000 tok/s` (`4,074.8 / 4,038.0 tok/s`)**.
+4. **All 6 P1 & Key P2 Audit Fixes (`verification/patch_v081_out_safety.py`, `verification/verify_v081_hardening.py`)**:
+   - Plain monotonic `gen` in `hier_v9_h1_int6_t2_post_collapse` + explicit `kRowQ` (`V9_Q6_COAL_ROW_BYTES`) for `kQMode == 4/5` (`4/4` `0 B spill` re-verified via `ptxas -v`, 4-GPU `40×` stagger + Graph `bd=0`); `out=` write-contract guards across `hdlab_bf16_mm_lt_nt`, `apply_mxfp8_marlin_linear`, and `_wo_b_proj`; dual-populated `_scales_ok()` cache + capture-miss `warning_once`; `nccl_bcast` capture-fallback exact-BF16 consistency in `engram.py`; SSE `2.5 ms` burst-clustering warning (`acc > 6.0`) in decode bench scripts (`0/39` triggered in `v0.8.1`); `lmcache-server` readiness failure check in `ops/start-tp4.sh`; CoreText-verified zero-overlap `bench-{en,zh}.svg`.
 
 ---
 

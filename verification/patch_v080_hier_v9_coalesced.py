@@ -3,7 +3,8 @@
 """Idempotent, fail-closed patcher for HierNv12 v9 INT6 coalesced host wire
 layout (`kQMode == 4`) and register-resident T=2 pipelined variant (`kQMode == 5`).
 
-It adds two production decode collectives to `overlays-1214/host_shm_all_reduce.py`:
+It adds two production decode collectives to `<overlays-dir>/host_shm_all_reduce.py`
+(auto-resolves `overlays-1214/` then `overlays/`):
 
   * `hier_v9_h1_int6_coal_post_collapse<kFinalize>`:
     replaces the fragmented 4-byte scale stores + non-contiguous 8-byte data
@@ -19,17 +20,19 @@ It adds two production decode collectives to `overlays-1214/host_shm_all_reduce.
     owned rows are split into Tile 0 and Tile 1; Tile 0 TX releases
     `h1_fd_ch*[p][b][0]` non-blocking, Tile 1 TX overlaps it and releases
     `[p][b][1]`, Tile 0 RX overlaps Tile 1 TX, then Tile 1 RX completes.
-    Flags use `t2_gen = gen | 0x80000000u` in the existing
-    `HostHeader::h1_fd_ch0/ch1[p][b][0..1]` banks (zero header changes).
+    Flags use plain `gen` in the existing
+    `HostHeader::h1_fd_ch0/ch1[p][b][0..1]` banks (zero header changes),
+    sharing the full 2^32 monotonic sequence space with the legacy kernel
+    (Python passes the same `self._hier_seq_h12` tensor to both kernels).
 
 CLI:
     python3 opt20pct/patch_v080_hier_v9_coalesced.py \
-        --src overlays-1214/host_shm_all_reduce.py --dst /path/to/patched.py
+        --src <overlays-dir>/host_shm_all_reduce.py --dst /path/to/patched.py
     python3 opt20pct/patch_v080_hier_v9_coalesced.py --src COPY --check
     python3 opt20pct/patch_v080_hier_v9_coalesced.py --src COPY --revert
     python3 opt20pct/patch_v080_hier_v9_coalesced.py --cpu-selftest
 
-The patcher NEVER writes into `overlays-1214/` (or `overlays/`) in place.
+The patcher NEVER writes into repository overlay directories in place.
 """
 
 from __future__ import annotations
@@ -574,7 +577,6 @@ hier_v9_h1_int6_t2_post_collapse(
   const int lane = tid & 31;
 
   const uint32_t gen = seq_h12[b] + 1u;
-  const uint32_t t2_gen = gen | 0x80000000u;
   const int p = static_cast<int>(gen & 1u);
   const int island = rank >> 1;
   const int is_ch0 = rank & 1;
@@ -660,7 +662,7 @@ hier_v9_h1_int6_t2_post_collapse(
   if (tid == 0) {
     Flag* mf0 = is_ch0 ? &mhh->h1_fd_ch0[p][b][0]
                        : &mhh->h1_fd_ch1[p][b][0];
-    st_rel(&mf0->v, t2_gen);
+    st_rel(&mf0->v, gen);
   }
 
   // Stage 3: Tile 1 compute + coalesced TX (overlaps Tile 0 PCIe TX).
@@ -681,8 +683,8 @@ hier_v9_h1_int6_t2_post_collapse(
                        : &mhh->h1_fd_ch1[p][b][1];
     Flag* pf0 = is_ch0 ? &phh->h1_fd_ch0[p][b][0]
                        : &phh->h1_fd_ch1[p][b][0];
-    st_rel(&mf1->v, t2_gen);
-    if (spin_eq(&pf0->v, t2_gen, spin_cycles)) aborted = 1;
+    st_rel(&mf1->v, gen);
+    if (spin_eq(&pf0->v, gen, spin_cycles)) aborted = 1;
   }
   __syncthreads();
   if (aborted) {
@@ -716,7 +718,7 @@ hier_v9_h1_int6_t2_post_collapse(
   if (tid == 0) {
     Flag* pf1 = is_ch0 ? &phh->h1_fd_ch0[p][b][1]
                        : &phh->h1_fd_ch1[p][b][1];
-    if (spin_eq(&pf1->v, t2_gen, spin_cycles)) aborted = 1;
+    if (spin_eq(&pf1->v, gen, spin_cycles)) aborted = 1;
   }
   __syncthreads();
   if (aborted) {
@@ -767,23 +769,25 @@ hier_v9_h1_int6_t2_post_collapse(
 HOST_LAUNCH_CHECKS_BODY = r'''if constexpr (kQMode == 4 || kQMode == 5) {
   TORCH_CHECK(rows <= hiernv12::V9_CAPACITY,
               "hier v9 int6 coal/t2 rows exceed V9_CAPACITY: ", rows);
-  const int m_ch0_c = static_cast<int>((rows + 1) / 2);
-  const int m_ch1_c = static_cast<int>(rows) - m_ch0_c;
-  const int half_c = (m_ch0_c > m_ch1_c) ? m_ch0_c : m_ch1_c;
-  const int nb_c = (half_c < hiernv12::MAX_BLOCKS)
-                       ? half_c : hiernv12::MAX_BLOCKS;
-  TORCH_CHECK(rows * hiernv12::V9_Q6_COAL_ROW_BYTES <= h1_slot_bytes,
+  constexpr int64_t kRowQ =
+      (kQMode == 4 || kQMode == 5) ? hiernv12::V9_Q6_COAL_ROW_BYTES :
+      (kQMode == 1) ? hiernv12::V9_ROW_Q_BYTES :
+      (kQMode == 2) ? hiernv12::V9_ROW_Q6_BYTES :
+      (kQMode == 3) ? hiernv12::V9_ROW_Q4_BYTES :
+                      hiernv12::V9_ROW_Q4_BYTES;
+  TORCH_CHECK(rows * kRowQ <= h1_slot_bytes,
               "hier v9 int6 coal/t2 rows exceed h1_slot_bytes: ", rows,
-              " (", rows * hiernv12::V9_Q6_COAL_ROW_BYTES, " > ",
-              h1_slot_bytes, ")");
+              " (", rows * kRowQ, " > ", h1_slot_bytes, ")");
+  TORCH_CHECK(rows * hiernv12::V9_Q6_COAL_ROW_BYTES <= h1_slot_bytes,
+              "hier v9 int6 coal/t2 rows exceed h1_slot_bytes: ", rows);
   TORCH_CHECK(rows * hiernv12::V9_ROW_Q6_BYTES <= h1_slot_bytes,
               "hier v9 int6 coal/t2 rows exceed V9_ROW_Q6_BYTES h1 slot: ",
               rows);
-  TORCH_CHECK(nb_c > 0 &&
-                  ((half_c + nb_c - 1) / nb_c <= hiernv12::V9_MAX_PER_BLOCK),
+  TORCH_CHECK(nb > 0 &&
+                  ((half + nb - 1) / nb <= hiernv12::V9_MAX_PER_BLOCK),
               "hier v9 int6 coal/t2 rows per CTA exceed V9_MAX_PER_BLOCK: ",
-              nb_c > 0 ? ((half_c + nb_c - 1) / nb_c) : 0);
-}'''
+              nb > 0 ? ((half + nb - 1) / nb) : 0);
+} else'''
 
 HOST_LAUNCH_BRANCHES_BODY = r'''  } else if constexpr (kQMode == 4) {
     hiernv12::hier_v9_h1_int6_coal_post_collapse<kFinalize><<<nb, hiernv12::V9_UNITS, 0, stream>>>(
@@ -1195,9 +1199,16 @@ def cpu_selftest() -> int:
     src = _default_src()
     if not src.is_file():
         raise SystemExit(f"overlay not found: {src}")
-    base = revert_text(src.read_text(encoding="utf-8"))
+    current = src.read_text(encoding="utf-8")
+    base = revert_text(current)
     patched = patch_text(base)
     checks = 0
+    if current != base:
+        assert patch_text(current) == patched, (
+            "upgrade of already-patched overlay copy is not byte-identical"
+        )
+        assert revert_text(patched) == base
+        checks += 1
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         work = td_path / HOST_NAME

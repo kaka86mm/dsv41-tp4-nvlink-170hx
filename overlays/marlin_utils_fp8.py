@@ -495,7 +495,18 @@ def hdlab_bf16_mm_lt_nt(
                             out.view(m, n).copy_(out_pad[:m])
                             return out.view(m, n)
                         return out_pad[:m]
+                    # >>> V081_OUT_SAFETY_PATCH:hdlab_lt_out_copy BEGIN
+                    if (
+                        not use_out
+                        and out is not None
+                        and out.dtype == torch.bfloat16
+                        and out.is_contiguous()
+                        and out.numel() == m * n
+                    ):
+                        out.view(m, n).copy_(out_pad)
+                        return out.view(m, n)
                     return out_pad
+                    # <<< V081_OUT_SAFETY_PATCH:hdlab_lt_out_copy END
     if (
         out is not None
         and out.dtype == torch.bfloat16
@@ -568,8 +579,13 @@ def apply_mxfp8_marlin_linear(
         use_fp32_reduce=use_fp32_reduce,
     )
 
-    output = marlin_unpad_output(output, size_n, padded_n)
-    return output.reshape(out_shape)
+    # >>> V081_OUT_SAFETY_PATCH:marlin_fallback_out_copy BEGIN
+    output = marlin_unpad_output(output, size_n, padded_n).reshape(out_shape)
+    if out is not None and output.data_ptr() != out.data_ptr():
+        out.copy_(output)
+        return out
+    return output
+    # <<< V081_OUT_SAFETY_PATCH:marlin_fallback_out_copy END
 
 
 def prepare_mxfp8_layer_for_marlin(layer: torch.nn.Module) -> None:

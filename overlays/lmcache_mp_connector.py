@@ -1284,9 +1284,33 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
             prompt_len = len(request.all_token_ids)
             if chunk_sz > 0 and prompt_len > 0:
+                _max_gap = 0
+                _max_gap_raw = os.environ.get(
+                    "VLLM_LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS", "0"
+                ).strip()
+                if _max_gap_raw:
+                    try:
+                        _max_gap = int(_max_gap_raw)
+                    except ValueError:
+                        _max_gap = 0
+                if _max_gap < 0:
+                    _max_gap = 0
+                elif _max_gap >= chunk_sz:
+                    _max_gap = chunk_sz - 1
                 max_possible_ret = ((prompt_len - 1) // chunk_sz) * chunk_sz
-                if num_computed_tokens >= max_possible_ret:
-                    tracker.increase_num_stored_tokens(max_possible_ret)
+                _gap = max_possible_ret - num_computed_tokens
+                _local_tail_ok = (
+                    _max_gap > 0
+                    and _gap <= _max_gap
+                    and num_computed_tokens >= chunk_sz
+                )
+                if _gap <= 0 or _local_tail_ok:
+                    _stored_tok = (
+                        max_possible_ret
+                        if _gap <= 0
+                        else (num_computed_tokens // chunk_sz) * chunk_sz
+                    )
+                    tracker.increase_num_stored_tokens(_stored_tok)
                     tracker.num_vllm_hit_tokens = (
                         num_computed_tokens
                         // self._hit_alignment_tokens

@@ -1086,7 +1086,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     apply_mxfp8_marlin_linear,
                 )
 
-                return apply_mxfp8_marlin_linear(
+                # >>> V081_OUT_SAFETY_PATCH:wob_proj_out_copy BEGIN
+                res = apply_mxfp8_marlin_linear(
                     input=z,
                     weight=self.wo_b.weight,
                     weight_scale=self.wo_b.weight_scale,
@@ -1096,6 +1097,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                     bias=None,
                     out=out,
                 )
+                if res.data_ptr() != out.data_ptr():
+                    out.copy_(res)
+                    return out
+                return res
+                # <<< V081_OUT_SAFETY_PATCH:wob_proj_out_copy END
             res = self.wo_b(z)
             if out is not None:
                 out.copy_(res)

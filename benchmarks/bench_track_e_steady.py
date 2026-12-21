@@ -12,7 +12,7 @@ benchmark is actually invoked:
   --host        VLLM_HOST                 (default 127.0.0.1)
   --port        VLLM_PORT                 (default 8000)
   --model       VLLM_MODEL                (default deepseek-ai/DeepSeek-V4.1-Flash)
-  --out         TRACK_E_OUT_JSONL         (default ./benchmarks/results/track_e_live_ab.jsonl)
+  --out         TRACK_E_OUT_JSONL         (default ./track_e_live_ab.jsonl)
   --timeout                               (default 180.0 s per socket operation)
   --max-tokens                            (default 500 decode tokens per request)
   --api-key     VLLM_API_KEY
@@ -41,9 +41,7 @@ import time
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 DEFAULT_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
-DEFAULT_OUT_JSONL = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "results", "track_e_live_ab.jsonl"
-)
+DEFAULT_OUT_JSONL = "./track_e_live_ab.jsonl"
 DEFAULT_TIMEOUT = 180.0
 
 # SSE chunks arriving within this gap of the PREVIOUS chunk belong to the same
@@ -354,10 +352,23 @@ async def bench_case(
         # restricted to the (t0, t1] window, unlike lifetime `est_acc`.
         "win_est_acc": round(m["win_est_acc"], 2),
     }
+    # DeepSeek-V4.1-Flash MTP k=5 emits at most k+1 = 6.0 tokens per step.
+    # Values above 6.0 indicate client-side SSE burst clustering (BURST_GAP_S
+    # = 2.5 ms) merging consecutive steps after brief API/TCP pauses; aggregate
+    # throughput and med_step_ms are unaffected.
+    _max_spec_tok = float(os.environ.get("BENCH_MAX_SPEC_STEP_TOKENS", "6.0"))
+    _burst_warn = (m["est_acc"] > _max_spec_tok) or (m["win_est_acc"] > _max_spec_tok)
+    if _burst_warn:
+        rec["sse_burst_merge_warning"] = True
+    _warn_s = (
+        f" [WARN: acc>{_max_spec_tok:.1f}; SSE 2.5ms burst-merge]"
+        if _burst_warn
+        else ""
+    )
     print(
         f"{workload:8s} c={c:2d} T={temp:.1f} top_p={top_p:.2f} | "
         f"full_batch={full_batch_tok_s:7.1f} tok/s | step={step_ms:5.2f}ms (med {med_step_ms:5.2f}ms) | "
-        f"est_acc={m['est_acc']:4.2f} (win {m['win_est_acc']:4.2f}) | e2e={e2e_tok_s:7.1f}",
+        f"est_acc={m['est_acc']:4.2f} (win {m['win_est_acc']:4.2f}) | e2e={e2e_tok_s:7.1f}{_warn_s}",
         flush=True,
     )
     return rec

@@ -65,10 +65,19 @@ docker run -d \
   --max-workers=8 \
   --l2-adapter="{\"type\":\"fs_native\",\"base_path\":\"/lmcache-l2\",\"num_workers\":2,\"use_odirect\":false,\"max_capacity_gb\":${LMCACHE_L2_MAX_GB:-120},\"adopt_existing\":true,\"eviction\":{\"eviction_policy\":\"LRU\"}}"
 
+LMCACHE_READY=0
 for _ in $(seq 1 60); do
-  curl -fsS http://127.0.0.1:18556/status >/dev/null 2>&1 && break
+  if curl -fsS http://127.0.0.1:18556/status >/dev/null 2>&1; then
+    LMCACHE_READY=1
+    break
+  fi
   sleep 2
 done
+if [ "${LMCACHE_READY}" -ne 1 ]; then
+  echo "ERROR: lmcache-server did not become ready on :18556 within 120s" >&2
+  docker logs --tail 50 deepseek-v4.1-flash-tp4-lmcache >&2 || true
+  exit 1
+fi
 
 docker run -d \
   --name deepseek-v4.1-flash-tp4 \
@@ -96,6 +105,7 @@ docker run -d \
   -e VLLM_DSV41_MQA_FAST_DECODE="${VLLM_DSV41_MQA_FAST_DECODE:-1}" \
   -e VLLM_DSV41_INDEXER_FUSED_BLKMAX="${VLLM_DSV41_INDEXER_FUSED_BLKMAX:-0}" \
   -e VLLM_LMCACHE_SKIP_LOCAL_COVERED_LOOKUP="${VLLM_LMCACHE_SKIP_LOCAL_COVERED_LOOKUP:-1}" \
+  -e VLLM_LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS="${VLLM_LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS:-0}" \
   -e VLLM_DSV41_COST_MS_FUSED="${VLLM_DSV41_COST_MS_FUSED:-tp4}" \
   -e VLLM_DSV41_HOST_KV_STATS_LOG="${VLLM_DSV41_HOST_KV_STATS_LOG:-0}" \
   -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False \
@@ -136,7 +146,7 @@ docker run -d \
   -e VLLM_HIER_PREFILL_RS_AG="${VLLM_HIER_PREFILL_RS_AG:-1}" \
   -e VLLM_HIER_RS_INT8="${VLLM_HIER_RS_INT8:-1}" \
   -e VLLM_DSV41_PREFILL_AR_OVERLAP="${VLLM_DSV41_PREFILL_AR_OVERLAP:-1}" \
-  -e VLLM_DSV41_PREFILL_AR_SPLIT_MOE="${VLLM_DSV41_PREFILL_AR_SPLIT_MOE:-0}" \
+  -e VLLM_DSV41_PREFILL_AR_SPLIT_MOE="${VLLM_DSV41_PREFILL_AR_SPLIT_MOE:-auto}" \
   -e VLLM_DSV41_PREFILL_AR_M0="${VLLM_DSV41_PREFILL_AR_M0:-2560}" \
   -e VLLM_HIER_V9_MHC_FUSE="${VLLM_HIER_V9_MHC_FUSE:-1}" \
   -e VLLM_HIER_V9_BF16_MAX_ROWS="${VLLM_HIER_V9_BF16_MAX_ROWS:-6}" \
@@ -150,7 +160,7 @@ docker run -d \
   -e VLLM_DSV41_DSPARK_MIXED_TRIM="${VLLM_DSV41_DSPARK_MIXED_TRIM:-1}" \
   -e VLLM_DSV41_ENGRAM_INPLACE="${VLLM_DSV41_ENGRAM_INPLACE:-1}" \
   -e VLLM_DSV41_ENGRAM_HIER_SHARDED="${VLLM_DSV41_ENGRAM_HIER_SHARDED:-1}" \
-  -e VLLM_DSV41_ENGRAM_SHARDED_MIN_M="${VLLM_DSV41_ENGRAM_SHARDED_MIN_M:-48}" \
+  -e VLLM_DSV41_ENGRAM_SHARDED_MIN_M="${VLLM_DSV41_ENGRAM_SHARDED_MIN_M:-1}" \
   -e VLLM_DSV41_ENGRAM_V_BCAST_MODE="${VLLM_DSV41_ENGRAM_V_BCAST_MODE:-hier_bf16}" \
   -e VLLM_DSV41_ENGRAM_V_EXACT_BF16="${VLLM_DSV41_ENGRAM_V_EXACT_BF16:-1}" \
   -e OPT_BF16TC_MOE_LIB=/opt/opt20pct/libmxfp4_bf16tc.so \
@@ -264,4 +274,4 @@ docker run -d \
   --reasoning-parser=deepseek_v41 \
   --api-key="${VLLM_API_KEY}"
 
-echo "Started deepseek-v4.1-flash-tp4 v0.8.0 (${GPU_POWER_LIMIT_W:-270}W + 1214 + DeferCoeffFix=${VLLM_OPT_DEFER_COEFF_FIX:-1} + EngramSharded=${VLLM_DSV41_ENGRAM_HIER_SHARDED:-1}[${VLLM_DSV41_ENGRAM_V_BCAST_MODE:-hier_bf16}] + HierNv12v9[int6/coal=${VLLM_HIER_V9_INT6_COALESCED:-1}/ag_h1=${VLLM_HIER_AG_H1:-1}] + HybridMoE[th=${VLLM_OPT_TP4_HYBRID_THRESH:-6}/${VLLM_OPT_TP4_HYBRID_COLD_W13_CFG:-c11}] + PrefillM0=${VLLM_DSV41_PREFILL_AR_M0:-2560}[splitMoE=${VLLM_DSV41_PREFILL_AR_SPLIT_MOE:-0}] + MqaFastDecode=${VLLM_DSV41_MQA_FAST_DECODE:-1} + Dual-NV12 HostKV[NUMA/NV12Prefill/LocalDecode/ZeroSync/IslandBar] 3.46-7.64M + H2_INT6 + TP4Ksplit=${VLLM_OPT_TP4_KSPLIT_NOBAR:-1} + LMCacheSC + Policy=${VLLM_DSV41_COST_MS_FUSED:-tp4} + ${LMCACHE_L1_SIZE_GB:-64}G L1 / ${LMCACHE_L2_MAX_GB:-120}G L2)"
+echo "Started deepseek-v4.1-flash-tp4 v0.8.1 (${GPU_POWER_LIMIT_W:-270}W + 1214 + DeferCoeffFix=${VLLM_OPT_DEFER_COEFF_FIX:-1} + EngramSharded=${VLLM_DSV41_ENGRAM_HIER_SHARDED:-1}[${VLLM_DSV41_ENGRAM_V_BCAST_MODE:-hier_bf16}/minM=${VLLM_DSV41_ENGRAM_SHARDED_MIN_M:-1}] + HierNv12v9[int6/coal=${VLLM_HIER_V9_INT6_COALESCED:-1}/ag_h1=${VLLM_HIER_AG_H1:-1}] + HybridMoE[th=${VLLM_OPT_TP4_HYBRID_THRESH:-6}/${VLLM_OPT_TP4_HYBRID_COLD_W13_CFG:-c11}] + PrefillM0=${VLLM_DSV41_PREFILL_AR_M0:-2560}[splitMoE=${VLLM_DSV41_PREFILL_AR_SPLIT_MOE:-auto}] + MqaFastDecode=${VLLM_DSV41_MQA_FAST_DECODE:-1} + Dual-NV12 HostKV[NUMA/NV12Prefill/LocalDecode/ZeroSync/IslandBar] 3.46-7.64M + H2_INT6 + TP4Ksplit=${VLLM_OPT_TP4_KSPLIT_NOBAR:-1} + LMCacheSC[gap=${VLLM_LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS:-0}] + Policy=${VLLM_DSV41_COST_MS_FUSED:-tp4} + ${LMCACHE_L1_SIZE_GB:-64}G L1 / ${LMCACHE_L2_MAX_GB:-120}G L2)"

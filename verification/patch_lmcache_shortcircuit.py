@@ -16,6 +16,13 @@ The short-circuit is gated by `VLLM_LMCACHE_SKIP_LOCAL_COVERED_LOOKUP`
   * `num_computed_tokens >= ((prompt_len - 1) // chunk_sz) * chunk_sz`, which
     is the exact maximum hit after the existing `< prompt_len` chunk trim.
 
+Optionally, `VLLM_LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS` (default `0`) allows
+skipping a straddling tail gap of at most that many tokens.  The value is
+clamped to `chunk_sz - 1`, requires `num_computed_tokens >= chunk_sz`, and
+still reports only complete chunks (`(num_computed_tokens // chunk_sz) *
+chunk_sz`) as stored so the straddling chunk is stored asynchronously after
+prefill.
+
 Usage:
   python3 opt20pct/patch_lmcache_shortcircuit.py --src <src> [--output <dst>]
   python3 opt20pct/patch_lmcache_shortcircuit.py --overlays-dir <dir>
@@ -38,9 +45,9 @@ TARGET_NAME = "lmcache_mp_connector.py"
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 DEFAULT_OVERLAYS = (
-    os.path.join(REPO, "overlays")
-    if os.path.isdir(os.path.join(REPO, "overlays"))
-    else os.path.join(REPO, "overlays-1214")
+    os.path.join(REPO, "overlays-1214")
+    if os.path.isdir(os.path.join(REPO, "overlays-1214"))
+    else os.path.join(REPO, "overlays")
 )
 DEFAULT_SRC = os.path.join(DEFAULT_OVERLAYS, "lmcache_mp_connector.py")
 
@@ -81,9 +88,33 @@ if (
     )
     prompt_len = len(request.all_token_ids)
     if chunk_sz > 0 and prompt_len > 0:
+        _max_gap = 0
+        _max_gap_raw = os.environ.get(
+            "VLLM_LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS", "0"
+        ).strip()
+        if _max_gap_raw:
+            try:
+                _max_gap = int(_max_gap_raw)
+            except ValueError:
+                _max_gap = 0
+        if _max_gap < 0:
+            _max_gap = 0
+        elif _max_gap >= chunk_sz:
+            _max_gap = chunk_sz - 1
         max_possible_ret = ((prompt_len - 1) // chunk_sz) * chunk_sz
-        if num_computed_tokens >= max_possible_ret:
-            tracker.increase_num_stored_tokens(max_possible_ret)
+        _gap = max_possible_ret - num_computed_tokens
+        _local_tail_ok = (
+            _max_gap > 0
+            and _gap <= _max_gap
+            and num_computed_tokens >= chunk_sz
+        )
+        if _gap <= 0 or _local_tail_ok:
+            _stored_tok = (
+                max_possible_ret
+                if _gap <= 0
+                else (num_computed_tokens // chunk_sz) * chunk_sz
+            )
+            tracker.increase_num_stored_tokens(_stored_tok)
             tracker.num_vllm_hit_tokens = (
                 num_computed_tokens
                 // self._hit_alignment_tokens

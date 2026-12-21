@@ -338,7 +338,7 @@ if (
             v_buf.zero_()
         _exact_v = (
             True
-            if _v_mode == "hier_bf16"
+            if _v_mode in ("hier_bf16", "nccl_bcast")
             else False
             if _v_mode == "hier_ar"
             else (

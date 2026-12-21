@@ -339,11 +339,24 @@ async def bench_case(
         "running_before": m0.get("running", 0.0),
         "preempt_delta": round(max(m1.get("preempt", 0.0) - m0.get("preempt", 0.0), 0.0), 1),
     }
+    # DeepSeek-V4.1-Flash MTP k=5 emits at most k+1 = 6.0 tokens per step.
+    # Values above 6.0 indicate client-side SSE burst clustering (BURST_GAP_S
+    # = 2.5 ms) merging consecutive steps after brief API/TCP pauses; aggregate
+    # throughput and med_step_ms are unaffected.
+    _max_spec_tok = float(os.environ.get("BENCH_MAX_SPEC_STEP_TOKENS", "6.0"))
+    _burst_warn = (est_acc > _max_spec_tok) or (win_est_acc > _max_spec_tok)
+    if _burst_warn:
+        rec["sse_burst_merge_warning"] = True
+    _warn_s = (
+        f" [WARN: acc>{_max_spec_tok:.1f}; SSE 2.5ms burst-merge]"
+        if _burst_warn
+        else ""
+    )
     print(
         f"{workload:8} c={c:2d} T={temp:.1f} p={top_p:.2f} | "
         f"ctx={mean_pt/1000:5.1f}K (hit {cache_pct:5.1f}%, ttft<={max_ttft:4.2f}s) | "
         f"agg={full_batch_tok_s:6.1f} tok/s ({full_batch_tok_s/c:5.1f}/req) | "
-        f"step={step_ms:5.2f}ms (med {med_step_ms:5.2f}) | acc={win_est_acc:.2f} | win={win_s:4.1f}s",
+        f"step={step_ms:5.2f}ms (med {med_step_ms:5.2f}) | acc={win_est_acc:.2f} | win={win_s:4.1f}s{_warn_s}",
         flush=True,
     )
     return rec
@@ -450,7 +463,7 @@ def main() -> int:
     p.add_argument("--target-ctx", type=int, default=120000)
     p.add_argument("--max-c", type=int, default=32)
     p.add_argument("--prime-wave", type=int, default=4)
-    p.add_argument("--out", default="benchmarks/results/longctx_120k_decode_ab.jsonl")
+    p.add_argument("--out", default="./longctx_120k_decode_ab.jsonl")
     args = p.parse_args()
     asyncio.run(main_async(args))
     return 0

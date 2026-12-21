@@ -3297,9 +3297,20 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         dev = hidden_states.device
         def_stream = torch.cuda.current_stream(dev)
         dma = self._pcie_dma_ring
-        split_moe_in_ar = (
-            os.environ.get("VLLM_DSV41_PREFILL_AR_SPLIT_MOE", "1") == "1"
+        # <<< OPT_V081_SPLIT_MOE_ADAPTIVE_BEGIN
+        _v081_smoe_raw = (
+            os.environ.get("VLLM_DSV41_PREFILL_AR_SPLIT_MOE", "1")
+            .strip()
+            .lower()
         )
+        if _v081_smoe_raw == "auto":
+            _v081_stock_m0 = ((full_num_tokens // 3) // 64) * 64
+            split_moe_in_ar = (m0 == _v081_stock_m0) and (
+                full_num_tokens >= 1024
+            )
+        else:
+            split_moe_in_ar = _v081_smoe_raw == "1"
+        # >>> OPT_V081_SPLIT_MOE_ADAPTIVE_END
 
         _hostshm = getattr(
             getattr(get_tp_group(), "device_communicator", None),

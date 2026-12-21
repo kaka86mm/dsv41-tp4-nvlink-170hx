@@ -1,4 +1,4 @@
-# 优化账本、显存预算、物理天花板与排坑详解（`v0.1.0 – v0.8.0`）
+# 优化账本、显存预算、物理天花板与排坑详解（`v0.1.0 – v0.8.1`）
 
 [English](OPTIMIZATION.md) · 简体中文
 
@@ -6,7 +6,7 @@
 
 ---
 
-## 1. 精确显存账本（单卡可用 `79.30 GiB`，`v0.3.0 – v0.8.0`）
+## 1. 精确显存账本（单卡可用 `79.30 GiB`，`v0.3.0 – v0.8.1`）
 
 80 GB CMP 170HX（标称 `81,920 MiB`）扣除 ECC/驱动开销后，CUDA 可用上限为 **`79.30 GiB`（`81,201 MiB`）**。`v0.2.0` 中 `MAX_NUM_BATCHED_TOKENS=4096` 会触发 OOM；`v0.3.0` 通过三项结构性瘦身合计腾出 **`~504 MiB/GPU`**，在保住 `>= 1.06M` GPU KV 的前提下无 OOM 解锁 `4096` 预填块；`v0.4.0 – v0.6.0` 通过 Dual-NV12 HostKV 将活跃 KV 扩至 **`3.46M–7.64M`**，并以原地 Engram（`-160 MiB`）+ `model.py` 已死张量提前释放（`-200 MiB`）彻底封死 32 路 120K 并发峰值 OOM：
 
@@ -25,11 +25,12 @@
 | **`v0.6.0`（`HYBRID_MOE=1` + `AG_H1` + `model.py` 提前释放）** | **`1,119–1,171` → `473–523 MiB`（短解码）/ `33–83 MiB` 未映射 NVML（333K+32×120K）** | 混合 MoE 图池 **`+20 MiB`** + `ag_h1` **`+0.5 MiB`**；`model.py` 在 `engram.wkv` 前提前释放 **`~200 MiB/GPU`** 消除 LMCache 短路突发 `M=4096` OOM；**`0` OOM / `0` `expandable_segments` 告警 / `0` Xid** |
 | **`v0.7.0`（`MQA_FAST_DECODE=1` + `HYBRID_MID_MIN_M=80` + `NVLINK_DECODE=0`）** | **`1,117–1,189` → `373–445 MiB`（`333K + 2×[32×120K]` 重压后）** | Track 2A/4B 零额外静态显存（负向 Track 1/3 不入线上 overlay）；`NVLINK_DECODE=0` 跳过对端 `gpu_slab` IPC 映射，双轮 `32×120K` 压测后仍余 **`373–445 MiB/GPU`**；**`0` OOM / `0` 粘性 NV12 / `0` Xid** |
 | **`v0.7.1`（40 层延迟融合混合 MoE 解锁 + 深度审查全量加固）** | **`1,085–1,157` → `465–537 MiB`（`333K + 2×[32×120K]` 重压后）** | 捕获 40 层延迟混合图使 `Graph capturing` 升 `+40 MiB`（`1.34–1.36 GiB`），但重压后剩余显存反增 **`+92 MiB/GPU`**（`465–537 MiB/GPU`）；**`0` OOM / `0` 粘性 NV12 / `0` Xid** |
-| **`v0.8.0`（5× 分片 Engram + `defer_coeff` + 合并 INT6 + `th=6/c11` + `M0=2560` + 14 混合桶）** | **`1,057–1,129` → `359–429 MiB`（3.84M 重压后）** | Dual-NV12 分片 Engram 直接消除 **`200 MiB/GPU`** 全量 `wkv` AG 缓冲（叠加 `160 MiB/GPU` 原地 `_post_wkv_sharded`），且静态显存开销为 `0 B`；合并 v9 INT6 零显存开销；新增 `+3` 混合宽度图（`112, 144, 176`）使 `Graph capturing` 仅升 `+40 MiB`（`1.38–1.40 GiB`），启动空闲仍余 **`1,057–1,129 MiB/GPU`**，3.84M 重压后余 **`359–429 MiB/GPU`**；**`0` OOM / `0` 粘性 NV12 / `0` Xid** |
+| **`v0.8.0`（5× 分片 Engram + `defer_coeff` + 合并 INT6 + `th=6/c11` + `M0=2560` + 14 混合桶）** | **`1,057–1,129` → `359–429 MiB`（3.84M 重压后）** | Dual-NV12 分片 Engram 直接消除 **`200 MiB/GPU`** 全量 `wkv` AG 缓冲（叠加 `160 MiB/GPU` 原地 `_post_wkv_sharded`），且静态显存开销为 `0 B`；合并 v9 INT6 零显存开销；新增 `+3` 混合宽度图（`112, 144, 176`）使 `Graph capturing` 仅升 `+40 MiB`（`1.38–1.40 GiB`），启动空闲仍余 **`1,057–1,129 MiB/GPU`**，3.84M 重压后余 **`359–429 MiB/GPU`**（较 `v0.7.1` `-106.75 MiB` 已精准闭合 = `-28 MiB` 图池/`_h_part` + `-78.75 MiB` `SPLIT_MOE=0` 不拆分 `M=4096` `intermediate_cache13` 高水位，零泄漏）；**`0` OOM / `0` 粘性 NV12 / `0` Xid** |
+| **`v0.8.1`（深度审查加固 + `ENGRAM_SHARDED_MIN_M=1` + `SPLIT_MOE=auto` + `LMCACHE_MAX_GAP=960`）** | **`1,059–1,111` → `313–365 MiB`（3.84M 重压静置后）** | 全部 6 项 P1 修复与 3 项提速零静态显存开销（`Graph capturing: 1.40 GiB`, `46 s`）；**`0` OOM / `0` `_scales_ok` 捕获未命中 / `0` LMCache `Session not found` / `0` 粘性 NV12 / `0` Xid / `+0` NVLink 错误** |
 
 ---
 
-## 2. 全栈工程演进（`v0.3.0 – v0.8.0`）
+## 2. 全栈工程演进（`v0.3.0 – v0.8.1`）
 
 ### 2.1 分段预填图与共享 `INT8-g128` `lm_head`（`opt123`）
 1. **`FULL_AND_PIECEWISE` 分段预填图**：从 `FULL_DECODE_ONLY` 切到 `prefill_cudagraph_capture_token_sizes=[16,32,64,128,192]`，消除 Broadwell-EP 上 43 层 eager Python 调度开销，短提示 TTFT 从 **`170–188 ms → 52–83 ms`（`-51% ~ -72%`, `3.3×`）**，16K 热预填从 `159 ms → 62 ms`（`2.6×`）。
@@ -109,6 +110,16 @@
    - 新增 4 个 0-spill SM80 入口核（`hier_v9_h1_int6_coal_post_collapse<0/1>` [2 启用, `96` regs, `4,256 B` SMEM] + `hier_v9_h1_int6_t2_post_collapse<0/1>` [2 环境变量关闭, `96` regs, `19,624 B` SMEM 无 bank 冲突 `s_qsave[3][640]`]，全部 `0 B stack / 0 B spill`），用 SMEM 暂存 13-lane 合并 `st_cg_16` TX 与 L1 缓存 `uint4` RX 取代碎片写读（`bd = 0`，`M=16..192` 全胜 `1.015×–1.065×`, `M=160: 102.74 → 96.49 µs`, `M=192: 117.20 → 111.71 µs`）。栈核账本升至 **`68/68`（`50` 启用 + `18` 关闭）+ `10` 独立验证 = `78/78` 全 0-spill**。
 4. **Track 4 — 冷 L2 混合 MoE `THRESH=6` + `COLD_W13_CFG=c11`、预填 `M0=2560` + `SPLIT_MOE=0` 与 `+3` 混合桶（`verification/patch_v080_prefill_m0.py`, `verification/verify_v080_overlap_moe.py`）**：
    - GPU-0 冷 L2 扫描（`BM=32, mul_tw=False`）定位全局最优点 `THRESH=5..6` + `COLD_W13_CFG=c11`（`E=384 M=192: 0.863 ms` vs `v0.7.1` `0.959 ms`，`-96 µs/层`；`E=128` `c11` `6/6` 全胜）。线上候选 A vs B A/B 确认 `SPLIT_MOE=0 + PREFILL_AR_M0=2560` + 3 个新增混合桶（`112, 144, 176`）全面胜出，一举实现短上下文 `C=32` **破 5K**（`5,092.5 tok/s / 36.60 ms`）、44K 冷预填 **破 15K**（`15,090.35 tok/s / 2.9434 s`）与 120K `C=32` **破 47 ms**（`3,960.5 tok/s / 46.86 ms`）。
+
+### 2.14 `v0.8.1` 升级 —— 深度审查全量加固 + 全批量 Engram（`M>=1`）、自适应 `SPLIT_MOE=auto` 与 LMCache 跨块尾差短路
+1. **全批量 Dual-NV12 分片 Engram（`VLLM_DSV41_ENGRAM_SHARDED_MIN_M=1`）**：
+   - 4 卡 `--bench-ms 1,4,6,8,16,24,32,40,48,96,192,4096` 实测证实无损 BF16 `sharded[hier_exact]`（`max_abs=0.0, bd=0`）全区间领先 `FULL_AG` **`2.97×–5.18×`**（`M=1: 4.44×`, `M=4: 5.08×`, `M=6: 4.41×`, `M=8: 4.21×`, `M=32: 3.77×`, `M=4096: 5.18×`）。`MIN_M` 下调至 `1` 后 `counting C=8 T=0` **`+6.63% (-1.36 ms)`**、`prose C=8 T=0` **`+5.36%`**，`120K C=1` 三类负载全部压入 `11 ms/步`（`10.58–10.99 ms`）。
+2. **自适应 `VLLM_DSV41_PREFILL_AR_SPLIT_MOE=auto`（`overlays/model.py`, `verification/patch_v080_prefill_m0.py`）**：
+   - 大块（`M >= 2816`）保持自定义 `M0=2560` 不拆分，中块/尾块（`1024 <= M < 2816`）自动恢复拆分重叠，将**全部 4 档冷预填推高 `+3.13% ~ +4.30%`**（`15,562 / 14,941 / 14,378 / 12,885 tok/s`）。
+3. **可选 LMCache 跨块尾差短路（`VLLM_LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS=960`, `overlays/lmcache_mp_connector.py`）**：
+   - 上界钳制为 `chunk_sz - 1`，跳过 120K 跨 1024 块尾差的冗余 ZMQ/NVMe 查询与 `end_session`，同时只将完整块记为已存保证新块异步回存，实测 **120K `C=32` 热 TTFT 缩短 `-16.4% ~ -20.2%`（`4.52–5.01 s`）**、**`C=1` 热 TTFT 缩短 `-14.5% ~ -26.1%`（`0.525–0.624 s`）**，并将 120K `C=32` 推破 **`4,000 tok/s`（`4,074.8 / 4,038.0 tok/s`）**且 `0` 条 `Session not found` 告警。
+4. **全部 6 项 P1 与关键 P2 审查修复（`verification/patch_v081_out_safety.py`, `verification/verify_v081_hardening.py`）**：
+   - `hier_v9_h1_int6_t2_post_collapse` 改用共享单调 `gen` + `hier_v9_launch` 补齐 `kRowQ`（`ptxas -v` 复验 4/4 `0 B spill`、4 卡 `40×` 错位/图重放 `bd=0`）；`hdlab_bf16_mm_lt_nt` / `apply_mxfp8_marlin_linear` / `_wo_b_proj` 全路径 `out=` 写入守卫；`_scales_ok()` 单次同步双写缓存 + 捕获未命中 `warning_once`；`engram.py` `nccl_bcast` 捕获回退双分支强制精确 BF16；基准脚本增加 SSE `2.5 ms` 聚簇告警（`acc > 6.0`，`v0.8.1` `0/39` 触发）；`ops/start-tp4.sh` 增加 `lmcache-server` 就绪超时失败退出；CoreText 验证 4 张 SVG `0` 字形重叠。
 
 ---
 

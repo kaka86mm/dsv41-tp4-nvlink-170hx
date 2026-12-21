@@ -4,15 +4,18 @@
 
 CPU selftest (`--cpu-selftest`, zero GPU required):
   1. Patcher lifecycle on a temporary copy of the real
-     `overlays-1214/host_shm_all_reduce.py`: apply, `--check`, 2nd-run byte
-     idempotency, stale-marker upgrade, malformed-marker rejection, `--revert`
+     `<overlays-dir>/host_shm_all_reduce.py` (auto-resolves `overlays-1214/`
+     then `overlays/`): apply, `--check`, 2nd-run byte idempotency,
+     stale-marker upgrade, malformed-marker rejection, `--revert`
      restoration, mode-bit preservation, and `py_compile`.
   2. Static C++/Python parity checks: 13 x uint4 SMEM staging, one coalesced
      `st_cg_16` burst per warp on lanes < 13, regular L1-cached `uint4` RX
      loads (no `ld.global.cg`), `#pragma unroll` over `V9_MAX_PER_BLOCK` with
-     only constant `qlo[t]`/`qhi_sc[t]` indices, `t2_gen = gen | 0x80000000u`,
-     `h1_fd_ch0/ch1[p][b][0]` and `[1]`, symmetric abort paths +
-     `advance_seq_all`, pybind names matching Python callers, and unchanged
+     only constant `qlo[t]`/`qhi_sc[t]` indices, plain `gen` (no `t2_gen` /
+     bit-31 isolation) for `h1_fd_ch0/ch1[p][b][0]` and `[1]`,
+     explicit `kRowQ` mapping for `kQMode == 4 || kQMode == 5` to
+     `V9_Q6_COAL_ROW_BYTES`, symmetric abort paths + `advance_seq_all`,
+     pybind names matching Python callers, and unchanged
      `HostHeader`/`IpcHeader` layouts.
   3. Pure-Python bit-exact wire-layout and 4-rank protocol simulation proving
      `int6_coal` and `int6_t2` outputs are 0-bit different (`max_diff == 0`)
@@ -299,10 +302,17 @@ def patcher_checks(overlays_dir: str | None):
     import patch_v080_hier_v9_coalesced as pmod
 
     host_path = resolve_overlay(overlays_dir)
-    base = pmod.revert_text(host_path.read_text(encoding="utf-8"))
+    current = host_path.read_text(encoding="utf-8")
+    base = pmod.revert_text(current)
     patched = pmod.patch_text(base)
     script = HERE / "patch_v080_hier_v9_coalesced.py"
     checks = 0
+    if current != base:
+        assert pmod.patch_text(current) == patched, (
+            "upgrade of already-patched overlay copy is not byte-identical"
+        )
+        assert pmod.revert_text(patched) == base
+        checks += 1
 
     def run(args):
         return subprocess.run(
@@ -513,14 +523,15 @@ def static_checks(base: str, patched: str) -> int:
         "s_row[lane] = reinterpret_cast<const uint4*>(p_row)[warp * 13 + lane];",
         "reinterpret_cast<const uint2*>(s_row)[qgrp * 3 + qsub]",
         "reinterpret_cast<const __half*>(s_row + 12)[qgrp]",
-        "const uint32_t t2_gen = gen | 0x80000000u;",
+        "const uint32_t gen = seq_h12[b] + 1u;",
         "h1_fd_ch0[p][b][0]",
         "h1_fd_ch1[p][b][0]",
         "h1_fd_ch0[p][b][1]",
         "h1_fd_ch1[p][b][1]",
-        "st_rel(&mf1->v, t2_gen);",
-        "spin_eq(&pf0->v, t2_gen, spin_cycles)",
-        "spin_eq(&pf1->v, t2_gen, spin_cycles)",
+        "st_rel(&mf0->v, gen);",
+        "st_rel(&mf1->v, gen);",
+        "spin_eq(&pf0->v, gen, spin_cycles)",
+        "spin_eq(&pf1->v, gen, spin_cycles)",
         "record_err(mhh, rank, gen);",
         "advance_seq_all(seq_h12, b, nb, tid, gen);",
         "hier_v9_sublayer<kFinalize>",
@@ -532,6 +543,33 @@ def static_checks(base: str, patched: str) -> int:
     for item in required:
         assert item in kernels, f"kernel region missing: {item!r}"
         checks += 1
+
+    # T2 pipeline must share plain monotonic `gen` with legacy (no bit-31 wrap
+    # aliasing via t2_gen).
+    t2_idx = kernels.index("hier_v9_h1_int6_t2_post_collapse(")
+    t2_src = kernels[t2_idx:]
+    assert "0x80000000u" not in t2_src, (
+        "t2 kernel must not use 0x80000000u bit-31 isolation"
+    )
+    assert "t2_gen" not in t2_src, "t2 kernel must not reference t2_gen"
+    assert "const uint32_t gen = seq_h12[b] + 1u;" in t2_src
+    for item in (
+        "Flag* mf0 = is_ch0 ? &mhh->h1_fd_ch0[p][b][0]\n"
+        "                       : &mhh->h1_fd_ch1[p][b][0];\n"
+        "    st_rel(&mf0->v, gen);",
+        "Flag* mf1 = is_ch0 ? &mhh->h1_fd_ch0[p][b][1]\n"
+        "                       : &mhh->h1_fd_ch1[p][b][1];\n"
+        "    Flag* pf0 = is_ch0 ? &phh->h1_fd_ch0[p][b][0]\n"
+        "                       : &phh->h1_fd_ch1[p][b][0];\n"
+        "    st_rel(&mf1->v, gen);\n"
+        "    if (spin_eq(&pf0->v, gen, spin_cycles)) aborted = 1;",
+        "Flag* pf1 = is_ch0 ? &phh->h1_fd_ch0[p][b][1]\n"
+        "                       : &phh->h1_fd_ch1[p][b][1];\n"
+        "    if (spin_eq(&pf1->v, gen, spin_cycles)) aborted = 1;",
+    ):
+        assert item in t2_src, f"t2 plain-gen signal/wait missing: {item!r}"
+        checks += 1
+    checks += 2
 
     assert kernels.count("__launch_bounds__(V9_UNITS, 1)") == 2
     checks += 1
@@ -615,6 +653,11 @@ def static_checks(base: str, patched: str) -> int:
         "V9_Q6_COAL_ROW_BYTES <= h1_slot_bytes",
         "V9_ROW_Q6_BYTES <= h1_slot_bytes",
         "V9_MAX_PER_BLOCK",
+        "constexpr int64_t kRowQ =",
+        "(kQMode == 4 || kQMode == 5) ? hiernv12::V9_Q6_COAL_ROW_BYTES :",
+        "(kQMode == 1) ? hiernv12::V9_ROW_Q_BYTES :",
+        "(kQMode == 2) ? hiernv12::V9_ROW_Q6_BYTES :",
+        "(kQMode == 3) ? hiernv12::V9_ROW_Q4_BYTES :",
     ):
         assert item in lchecks, f"launch_checks missing: {item!r}"
         checks += 1
@@ -1033,7 +1076,7 @@ def _gpu_main(overlays_dir: str | None) -> int:
     os.environ["VLLM_HIER_AR_H2_BLOCKS"] = "32"
     os.environ["VLLM_HIER_V9_BF16_MAX_ROWS"] = "6"
     os.environ["VLLM_HIER_V9_AR_DTYPE"] = "int6"
-    os.environ["VLLM_HIER_V9_FLAT_INT6"] = "1"
+    os.environ["VLLM_HIER_V9_FLAT_INT6"] = "0"
     os.environ["VLLM_HIER_V9_INT6_COALESCED"] = "1"
     os.environ["VLLM_HIER_V9_INT6_COALESCED_T2"] = "0"
     os.environ["VLLM_HIER_V9_INT6_T2_MIN_ROWS"] = "128"

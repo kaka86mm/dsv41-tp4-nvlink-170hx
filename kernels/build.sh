@@ -45,7 +45,7 @@ make -C "${SCRIPT_DIR}/hdlab_sm80" -j"$(nproc)" GENCODE="${GENCODE}" 2>&1 | tee 
 cp "${SCRIPT_DIR}/hdlab_sm80/libsm80_kernels.so" "${REPO_DIR}/overlays/libsm80_kernels.so"
 make -C "${SCRIPT_DIR}/hdlab_sm80" clean
 
-echo "=== [3/4] Building overlays/libhostkv_sm80.so (Dual-NV12 HostKV, 10 kernels) ==="
+echo "=== [3/4] Building overlays/libhostkv_sm80.so (Dual-NV12 HostKV, 10 __global__ defs / 9 C exports) ==="
 nvcc -O3 -std=c++17 ${GENCODE} -Xcompiler -fPIC -Xptxas=-v -shared \
   "${SCRIPT_DIR}/hostkv_sm80_kernels.cu" \
   -o "${REPO_DIR}/overlays/libhostkv_sm80.so" 2>&1 | tee "${LOG_HK}"

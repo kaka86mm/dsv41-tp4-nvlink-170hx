@@ -1,5 +1,5 @@
 {
-  "version": "v0.8.0",
+  "version": "v0.8.1",
   "hardware": {
     "gpus": "4x NVIDIA CMP 170HX 80GB (122/128/128/124 SMs, 79.30 GiB usable)",
     "topology": "Dual-NV12 islands (GPU 0<->1 NUMA 0, GPU 2<->3 NUMA 1) + cross-socket QPI (no cross-island P2P), 4x PCIe Gen3 x16",
@@ -239,6 +239,30 @@
         "prompt_tokens": 332540,
         "ttft_s": 26.9186,
         "tok_s": 12353.52
+      }
+    },
+    "prod_v081_1214_hardened_adaptive": {
+      "source_json": "benchmarks/results/tp4-270w-1214-v081-prefill-exact.json",
+      "note": "v0.8.1: ENGRAM_SHARDED_MIN_M=1 + PREFILL_AR_SPLIT_MOE=auto + PREFILL_AR_M0=2560 + out= safety + LMCache MAX_GAP=960; running=0->0, ext_fin=0",
+      "32K_44.4K": {
+        "prompt_tokens": 44420,
+        "ttft_s": 2.8543,
+        "tok_s": 15562.29
+      },
+      "64K_86.3K": {
+        "prompt_tokens": 86279,
+        "ttft_s": 5.7746,
+        "tok_s": 14941.2
+      },
+      "128K_172.5K": {
+        "prompt_tokens": 172521,
+        "ttft_s": 11.9991,
+        "tok_s": 14377.82
+      },
+      "256K_332.5K": {
+        "prompt_tokens": 332538,
+        "ttft_s": 25.8083,
+        "tok_s": 12884.92
       }
     }
   },
@@ -918,6 +942,138 @@
         "step_ms_counting": 36.6,
         "med_step_ms_counting": 36.62,
         "est_acc_counting": 5.83
+      }
+    },
+    "prod_v081_1214_short_t0_p100": {
+      "1": {
+        "prose": 277.2,
+        "prose_step_ms": 9.49,
+        "prose_med_step_ms": 9.49,
+        "prose_est_acc": 2.63,
+        "code": 468.5,
+        "code_step_ms": 9.97,
+        "code_med_step_ms": 9.94,
+        "code_est_acc": 4.67,
+        "counting": 614.3,
+        "counting_step_ms": 9.57,
+        "counting_med_step_ms": 9.58,
+        "counting_est_acc": 5.88
+      },
+      "8": {
+        "prose": 1052.8,
+        "prose_step_ms": 20.19,
+        "prose_med_step_ms": 19.87,
+        "prose_est_acc": 2.66,
+        "code": 1751.1,
+        "code_step_ms": 20.8,
+        "code_med_step_ms": 21.92,
+        "code_est_acc": 4.55,
+        "counting": 2701.9,
+        "counting_step_ms": 17.24,
+        "counting_med_step_ms": 17.29,
+        "counting_est_acc": 5.88
+      },
+      "32": {
+        "prose": 2178.7,
+        "prose_step_ms": 35.75,
+        "prose_med_step_ms": 34.9,
+        "prose_est_acc": 2.43,
+        "code": 3399.1,
+        "code_step_ms": 41.28,
+        "code_med_step_ms": 43.83,
+        "code_est_acc": 4.4,
+        "counting": 5069.0,
+        "counting_step_ms": 36.47,
+        "counting_med_step_ms": 36.47,
+        "counting_est_acc": 5.84
+      }
+    },
+    "prod_v081_1214_short_t1_p100": {
+      "1": {
+        "prose": 286.6,
+        "prose_step_ms": 9.69,
+        "prose_med_step_ms": 9.72,
+        "prose_est_acc": 2.78,
+        "code": 414.4,
+        "code_step_ms": 10.14,
+        "code_med_step_ms": 10.13,
+        "code_est_acc": 4.2,
+        "counting": 604.3,
+        "counting_step_ms": 9.72,
+        "counting_med_step_ms": 9.7,
+        "counting_est_acc": 5.88
+      },
+      "8": {
+        "prose": 909.1,
+        "prose_step_ms": 20.97,
+        "prose_med_step_ms": 21.02,
+        "prose_est_acc": 2.39,
+        "code": 1446.0,
+        "code_step_ms": 23.44,
+        "code_med_step_ms": 23.76,
+        "code_est_acc": 4.25,
+        "counting": 2674.9,
+        "counting_step_ms": 17.41,
+        "counting_med_step_ms": 17.45,
+        "counting_est_acc": 5.88
+      },
+      "32": {
+        "prose": 1994.7,
+        "prose_step_ms": 36.45,
+        "prose_med_step_ms": 35.41,
+        "prose_est_acc": 2.26,
+        "code": 2895.5,
+        "code_step_ms": 46.69,
+        "code_med_step_ms": 47.63,
+        "code_est_acc": 4.22,
+        "counting": 5066.8,
+        "counting_step_ms": 36.8,
+        "counting_med_step_ms": 36.8,
+        "counting_est_acc": 5.88
+      }
+    },
+    "prod_v081_1214_short_t1_p095": {
+      "1": {
+        "prose": 274.0,
+        "prose_step_ms": 9.7,
+        "prose_med_step_ms": 9.69,
+        "prose_est_acc": 2.66,
+        "code": 384.1,
+        "code_step_ms": 10.17,
+        "code_med_step_ms": 10.17,
+        "code_est_acc": 3.91,
+        "counting": 597.3,
+        "counting_step_ms": 9.84,
+        "counting_med_step_ms": 9.84,
+        "counting_est_acc": 5.88
+      },
+      "8": {
+        "prose": 956.0,
+        "prose_step_ms": 21.63,
+        "prose_med_step_ms": 21.45,
+        "prose_est_acc": 2.59,
+        "code": 1373.3,
+        "code_step_ms": 23.6,
+        "code_med_step_ms": 23.91,
+        "code_est_acc": 4.07,
+        "counting": 2552.8,
+        "counting_step_ms": 18.25,
+        "counting_med_step_ms": 18.34,
+        "counting_est_acc": 5.88
+      },
+      "32": {
+        "prose": 1972.8,
+        "prose_step_ms": 36.67,
+        "prose_med_step_ms": 36.0,
+        "prose_est_acc": 2.25,
+        "code": 2829.4,
+        "code_step_ms": 47.44,
+        "code_med_step_ms": 49.03,
+        "code_est_acc": 4.19,
+        "counting": 5003.7,
+        "counting_step_ms": 36.93,
+        "counting_med_step_ms": 36.84,
+        "counting_est_acc": 5.82
       }
     }
   },
@@ -1653,6 +1809,116 @@
         "est_acc": 2.23,
         "max_ttft_s": 5.664,
         "per_req_tok_s": 52.6
+      }
+    }
+  },
+  "v081_120k_pure_concurrent_decode": {
+    "source_jsonl": "benchmarks/results/tp4-270w-1214-v081-longctx-120k.jsonl",
+    "active_unique_kv_tokens": 3835834,
+    "cache_hit_pct": "99.74-99.93",
+    "max_tokens": 500,
+    "preemptions": 0,
+    "host_kv_nvlink_decode": 0,
+    "lmcache_skip_local_max_gap_tokens": 960,
+    "c1_t1_p095": {
+      "counting": {
+        "full_batch_tok_s": 539.0,
+        "step_ms": 10.91,
+        "med_step_ms": 10.91,
+        "est_acc": 5.88,
+        "max_ttft_s": 0.551
+      },
+      "code": {
+        "full_batch_tok_s": 361.3,
+        "step_ms": 10.99,
+        "med_step_ms": 11.06,
+        "est_acc": 3.97,
+        "max_ttft_s": 0.525
+      },
+      "prose": {
+        "full_batch_tok_s": 239.8,
+        "step_ms": 10.58,
+        "med_step_ms": 10.64,
+        "est_acc": 2.54,
+        "max_ttft_s": 0.624
+      }
+    },
+    "c8_t1_p095": {
+      "counting": {
+        "full_batch_tok_s": 2183.3,
+        "step_ms": 21.28,
+        "med_step_ms": 21.3,
+        "est_acc": 5.88,
+        "max_ttft_s": 1.715,
+        "per_req_tok_s": 272.9
+      },
+      "code": {
+        "full_batch_tok_s": 1059.2,
+        "step_ms": 23.12,
+        "med_step_ms": 22.62,
+        "est_acc": 3.07,
+        "max_ttft_s": 1.688,
+        "per_req_tok_s": 132.4
+      },
+      "prose": {
+        "full_batch_tok_s": 842.1,
+        "step_ms": 23.68,
+        "med_step_ms": 23.5,
+        "est_acc": 2.49,
+        "max_ttft_s": 1.787,
+        "per_req_tok_s": 105.3
+      }
+    },
+    "c32_t0_p100": {
+      "counting": {
+        "full_batch_tok_s": 4074.8,
+        "step_ms": 45.74,
+        "med_step_ms": 45.64,
+        "est_acc": 5.9,
+        "max_ttft_s": 4.747,
+        "per_req_tok_s": 127.3
+      },
+      "code": {
+        "full_batch_tok_s": 2307.3,
+        "step_ms": 45.0,
+        "med_step_ms": 38.68,
+        "est_acc": 3.27,
+        "max_ttft_s": 5.012,
+        "per_req_tok_s": 72.1
+      },
+      "prose": {
+        "full_batch_tok_s": 1800.8,
+        "step_ms": 43.99,
+        "med_step_ms": 39.25,
+        "est_acc": 2.48,
+        "max_ttft_s": 5.006,
+        "per_req_tok_s": 56.3
+      }
+    },
+    "c32_t1_p095": {
+      "counting": {
+        "full_batch_tok_s": 4038.0,
+        "step_ms": 46.0,
+        "med_step_ms": 45.94,
+        "est_acc": 5.88,
+        "max_ttft_s": 4.616,
+        "per_req_tok_s": 126.2
+      },
+      "code": {
+        "full_batch_tok_s": 2117.5,
+        "step_ms": 46.58,
+        "med_step_ms": 40.27,
+        "est_acc": 3.09,
+        "max_ttft_s": 4.811,
+        "per_req_tok_s": 66.2
+      },
+      "prose": {
+        "full_batch_tok_s": 1695.6,
+        "step_ms": 42.05,
+        "med_step_ms": 39.5,
+        "est_acc": 2.23,
+        "max_ttft_s": 4.52,
+        "per_req_tok_s": 53.0
       }
     }
   }

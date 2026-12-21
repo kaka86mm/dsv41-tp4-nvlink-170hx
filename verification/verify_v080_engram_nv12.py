@@ -20,7 +20,8 @@ GPU test (torchrun --nproc_per_node=4):
   * loads the real patched overlays-1214/host_shm_all_reduce.py (HierNv12)
     and overlays-1214/cuda_communicator.py chunked AllGather;
   * verifies bit-exactness (max_abs == 0.0) + 4-GPU latency A/B at
-    M in {48,96,192,4096}:
+    M in {48,96,192,4096} by default (override with `--bench-ms`, e.g.
+    `--bench-ms 8,16,24,32,40,48,96,192,4096` for the SHARDED_MIN_M sweep):
       1. embed 3-D [M,6,256] NCCL AG vs 2-D [M,1536] HierNv12 AG/chunked AG;
       2. wkv full [M,6400] -> [M,25600] AG vs sharded stats [M,8] AR + V
          [M,5120] (NCCL broadcast vs HierNv12 H1/H2 exact BF16 vs H2_INT6);
@@ -788,12 +789,6 @@ def _run_post_wkv_dispatch(
         device_group=object(),
         device_communicator=dev_comm,
     )
-    if tp_rank == 3:
-        kv_shard = torch.full((m, 6400), 2.0, dtype=torch.bfloat16)
-    else:
-        kv_shard = torch.full((m, 6400), 7.0, dtype=torch.bfloat16)
-    stats = torch.zeros((m, 8), dtype=torch.float32)
-
     torch_obj = torch
     if simulate_capture:
         class _FakeCudaTensor:
@@ -806,6 +801,12 @@ def _run_post_wkv_dispatch(
                 self._t.zero_()
                 return self
 
+            def __getitem__(self, key):
+                return _FakeCudaTensor(self._t[key])
+
+            def contiguous(self):
+                return _FakeCudaTensor(self._t.contiguous())
+
             def __getattr__(self, name):
                 return getattr(self._t, name)
 
@@ -813,6 +814,14 @@ def _run_post_wkv_dispatch(
             empty=lambda *a, **kw: _FakeCudaTensor(torch.empty(*a, **kw)),
             cuda=types.SimpleNamespace(is_current_stream_capturing=lambda: True),
         )
+
+    if tp_rank == 3:
+        kv_shard = torch.full((m, 6400), 2.0, dtype=torch.bfloat16)
+    else:
+        kv_shard = torch.full((m, 6400), 7.0, dtype=torch.bfloat16)
+    if simulate_capture:
+        kv_shard = _FakeCudaTensor(kv_shard)
+    stats = torch.zeros((m, 8), dtype=torch.float32)
     env = {
         "VLLM_DSV41_ENGRAM_V_BCAST_MODE": None,
         "VLLM_DSV41_ENGRAM_V_EXACT_BF16": None,
@@ -1104,6 +1113,52 @@ def dispatch_checks(ck: Checker, pmod, patched_engram: str) -> None:
         "Capture guard failed: nccl_bcast without _ampere_ar did not fall back to hostshm exact BF16",
     )
 
+    # Capture guard tp_rank=3 (effective V shard): nccl_bcast + V_EXACT_BF16=0
+    # must still avoid dist.broadcast and force exact BF16 use_int8=False.
+    comm_cap3 = _FakeComm()
+    amp_cap3 = _FakeAmpere(True, is_hier=True, comm=comm_cap3)
+    res_cap3_a = _run_post_wkv_dispatch(
+        pmod,
+        patched_engram,
+        {
+            "VLLM_DSV41_ENGRAM_V_BCAST_MODE": "nccl_bcast",
+            "VLLM_DSV41_ENGRAM_V_EXACT_BF16": "0",
+        },
+        tp_rank=3,
+        m=48,
+        ampere_ar=amp_cap3,
+        hostshm=_FakeHostShm(),
+        simulate_capture=True,
+    )
+    ck.check(
+        len(res_cap3_a["dist"].broadcast_calls) == 0
+        and len(comm_cap3.calls) == 1
+        and comm_cap3.calls[0][0] == (48, 5120)
+        and comm_cap3.calls[0][1] is False,
+        "Capture guard tp_rank=3 failed: nccl_bcast with _ampere_ar did not route to exact BF16",
+    )
+    hs_cap3 = _FakeHostShm()
+    res_cap3_b = _run_post_wkv_dispatch(
+        pmod,
+        patched_engram,
+        {
+            "VLLM_DSV41_ENGRAM_V_BCAST_MODE": "nccl_bcast",
+            "VLLM_DSV41_ENGRAM_V_EXACT_BF16": "0",
+        },
+        tp_rank=3,
+        m=48,
+        ampere_ar=None,
+        hostshm=hs_cap3,
+        simulate_capture=True,
+    )
+    ck.check(
+        len(res_cap3_b["dist"].broadcast_calls) == 0
+        and len(hs_cap3.calls) == 1
+        and hs_cap3.calls[0][0] == (48, 5120)
+        and hs_cap3.calls[0][1] is False,
+        "Capture guard tp_rank=3 failed: nccl_bcast without _ampere_ar did not fall back to hostshm exact BF16",
+    )
+
     # Mode authority: hier_bf16 forces exact BF16 even if V_EXACT_BF16=0;
     # hier_ar forces legacy _ampere_ar even if V_EXACT_BF16=1.
     comm_bf = _FakeComm()
@@ -1283,7 +1338,7 @@ def _load_overlay_cuda_communicator(path: Path):
     return mod
 
 
-def gpu_test(overlays_dir: str | None) -> int:
+def gpu_test(overlays_dir: str | None, bench_ms: list[int] | None = None) -> int:
     base = resolve_overlays(overlays_dir)
     host_path = base / HOST_NAME
     comm_path = base / CUDA_COMM_NAME
@@ -1403,7 +1458,7 @@ def gpu_test(overlays_dir: str | None) -> int:
         return start.elapsed_time(end) * 1000.0 / iters
 
     # 1) embed: 3-D [M,6,256] NCCL AG vs 2-D [M,1536] HierNv12 AG/chunked AG.
-    EMBED_M_LIST = (48, 96, 192, 4096)
+    EMBED_M_LIST = tuple(bench_ms) if bench_ms else (48, 96, 192, 4096)
     for m in EMBED_M_LIST:
         torch.manual_seed(1000 + m + rank * 17)
         rows = (
@@ -1449,7 +1504,7 @@ def gpu_test(overlays_dir: str | None) -> int:
             )
 
     # 2) wkv: full [M,6400] -> [M,25600] AG vs sharded stats [M,8] AR + V [M,5120].
-    WKV_M_LIST = (48, 96, 192, 4096)
+    WKV_M_LIST = tuple(bench_ms) if bench_ms else (48, 96, 192, 4096)
     last = world - 1
     for m in WKV_M_LIST:
         torch.manual_seed(2000 + m + rank * 19)
@@ -1681,9 +1736,29 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="directory containing overlays-1214 files",
     )
+    parser.add_argument(
+        "--bench-ms",
+        default=None,
+        help=(
+            "comma-separated M values for GPU latency A/B sweep "
+            "(default: 48,96,192,4096)"
+        ),
+    )
     args = parser.parse_args(argv)
+    bench_ms = None
+    if args.bench_ms is not None:
+        try:
+            bench_ms = [
+                int(part.strip())
+                for part in args.bench_ms.split(",")
+                if part.strip()
+            ]
+        except ValueError:
+            parser.error("--bench-ms must be comma-separated integers")
+        if not bench_ms or any(m <= 0 for m in bench_ms):
+            parser.error("--bench-ms must contain positive integers")
     if args.gpu_test:
-        return gpu_test(args.overlays_dir)
+        return gpu_test(args.overlays_dir, bench_ms)
     return cpu_selftest(args.overlays_dir)
 
 

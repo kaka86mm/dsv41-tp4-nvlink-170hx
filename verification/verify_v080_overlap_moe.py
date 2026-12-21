@@ -17,6 +17,9 @@ CPU selftest runs strictly on temp copies of the real overlays-1214 sources
   * Hybrid cold-bucket W13 cfg override ("", c1, c11, c13, invalid fail-closed)
     and VLLM_OPT_TP4_HYBRID_E128_THRESH (0, 6, E=384 unaffected), with
     mul_topk_weights_in_gemm2=False.
+  * `_scales_ok` eager `(ptr, 254)` call populating both `(ptr, 254)` and
+    `ptr` cache entries, cached capture queries returning True/False, and
+    uncached capture-time `_scales_ok(128)` fallback warning.
   * PREFILL_AR_M0 parsing, validation, stock fallback at M=2048/1024, and
     malformed/negative/non-64-multiple fail-closed behavior.
 
@@ -115,6 +118,7 @@ def _apply_all_dsv4(text: str, dsv4mod) -> tuple[str, list[str]]:
         (dsv4mod.apply_c13_block, dsv4mod.render_c13_block),
         (dsv4mod.apply_will_use_block, dsv4mod.render_will_use_block),
         (dsv4mod.apply_defer_block, dsv4mod.render_defer_block),
+        (dsv4mod.apply_scales_ok_block, dsv4mod.render_scales_ok_block),
     ):
         out, status = fn(text, render())
         statuses.append(status)
@@ -126,6 +130,7 @@ def _apply_all_dsv4(text: str, dsv4mod) -> tuple[str, list[str]]:
 def _revert_all_dsv4(text: str, dsv4mod) -> tuple[str, list[str]]:
     statuses: list[str] = []
     for fn in (
+        dsv4mod.revert_scales_ok_block,
         dsv4mod.revert_defer_block,
         dsv4mod.revert_will_use_block,
         dsv4mod.revert_c13_block,
@@ -206,6 +211,8 @@ def test_patcher_mechanics(c: Checks, dsv4mod, m0mod, dsv4_real, model_real) -> 
             "# >>> OPT_TP4_W13_C13_MIN_M_END",
             "# <<< OPT_DEFER_COEFF_FIX_BEGIN",
             "# >>> OPT_DEFER_COEFF_FIX_END",
+            "# <<< OPT_TP4_HYBRID_SCALES_OK_BEGIN",
+            "# >>> OPT_TP4_HYBRID_SCALES_OK_END",
             "VLLM_OPT_TP4_HYBRID_E128_THRESH",
             "VLLM_OPT_TP4_HYBRID_COLD_W13_CFG",
             "VLLM_OPT_DEFER_COEFF_FIX",
@@ -311,6 +318,40 @@ def test_patcher_mechanics(c: Checks, dsv4mod, m0mod, dsv4_real, model_real) -> 
         _tmp_compile(src, "dsv4_revert")
         r = _run_cli(PATCH_TP4, "--src", str(src), "--revert", "--check")
         c.eq(r.returncode, 0, "dsv4 revert --check after restore")
+
+        # --output on an already-current source and on an already-clean revert
+        # must still materialize the output path (P2-2 skip bug).
+        patched_src = td / "dsv4_patched_out_src.py"
+        patched_src.write_text(dsv4_patched_expected, encoding="utf-8")
+        os.chmod(patched_src, 0o750)
+        out_patched = td / "dsv4_patched_output.py"
+        r = _run_cli(
+            PATCH_TP4, "--src", str(patched_src), "--output", str(out_patched)
+        )
+        c.eq(r.returncode, 0, f"dsv4 apply --output rc ({r.stderr.strip()})")
+        c.ok(out_patched.is_file(), "dsv4 apply --output must create output file")
+        if out_patched.is_file():
+            c.eq(out_patched.read_text(encoding="utf-8"), dsv4_patched_expected,
+                 "dsv4 apply --output must match patched bytes")
+            c.eq(stat.S_IMODE(os.stat(out_patched).st_mode), 0o750,
+                 "dsv4 apply --output must preserve source mode bits")
+
+        clean_src = td / "dsv4_clean_out_src.py"
+        clean_src.write_text(dsv4_clean, encoding="utf-8")
+        os.chmod(clean_src, 0o744)
+        out_reverted = td / "dsv4_reverted_output.py"
+        r = _run_cli(
+            PATCH_TP4, "--src", str(clean_src), "--revert",
+            "--output", str(out_reverted),
+        )
+        c.eq(r.returncode, 0, f"dsv4 revert --output rc ({r.stderr.strip()})")
+        c.ok(out_reverted.is_file(),
+             "dsv4 --revert --output must create output file")
+        if out_reverted.is_file():
+            c.eq(out_reverted.read_text(encoding="utf-8"), dsv4_clean,
+                 "dsv4 --revert --output must match clean bytes")
+            c.eq(stat.S_IMODE(os.stat(out_reverted).st_mode), 0o744,
+                 "dsv4 --revert --output must preserve source mode bits")
 
     # ---------------- model.py PREFILL_AR_M0 patcher ----------------
     with tempfile.TemporaryDirectory(prefix="v080_m0_mech_") as tds:
@@ -945,6 +986,110 @@ def test_hybrid_knobs_behavior(c: Checks, dsv4_patched: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Behavioral: _scales_ok dual cache population + capture warning
+# ---------------------------------------------------------------------------
+def test_scales_ok_behavior(c: Checks, dsv4_patched: str) -> None:
+    print("\n== 3b. _scales_ok eager dual-population + capture warning")
+    m = re.search(
+        re.escape("# <<< OPT_TP4_HYBRID_SCALES_OK_BEGIN")
+        + r".*?"
+        + re.escape("# >>> OPT_TP4_HYBRID_SCALES_OK_END"),
+        dsv4_patched,
+        re.S,
+    )
+    if not c.ok(m is not None, "could not extract _scales_ok block"):
+        return
+
+    class _ScaleTensor:
+        def __init__(self, ptr, max_val):
+            self._ptr = ptr
+            self._max_val = max_val
+            self.item_calls = 0
+
+        def data_ptr(self):
+            return self._ptr
+
+        def view(self, dtype):
+            return self
+
+        def max(self):
+            return self
+
+        def item(self):
+            self.item_calls += 1
+            return self._max_val
+
+    capturing = [False]
+    warn_once_calls = []
+    warn_calls = []
+    fake_torch = types.SimpleNamespace(
+        uint8="uint8",
+        cuda=types.SimpleNamespace(is_current_stream_capturing=lambda: capturing[0]),
+    )
+    fake_logger = types.SimpleNamespace(
+        warning=lambda *a, **k: warn_calls.append(a),
+        warning_once=lambda *a, **k: warn_once_calls.append(a),
+    )
+    ns = {
+        "torch": fake_torch,
+        "logger": fake_logger,
+        "os": os,
+        "_SCALE_OK": {},
+    }
+    exec(m.group(0), ns)
+    scales_ok = ns["_scales_ok"]
+
+    with _env_guard(("VLLM_OPT_TP4_HYBRID_MOE",)):
+        os.environ["VLLM_OPT_TP4_HYBRID_MOE"] = "1"
+        s127 = _ScaleTensor(0x1000, 127)
+        c.ok(scales_ok(s127, 254) is True,
+             "_scales_ok(max=127,254) eager must return True")
+        c.eq(s127.item_calls, 1,
+             "_scales_ok(max=127,254) must perform one max sync")
+        c.eq(ns["_SCALE_OK"].get((0x1000, 254)), True,
+             "_scales_ok(127,254) must populate (ptr,254)=(True)")
+        c.eq(ns["_SCALE_OK"].get(0x1000), True,
+             "_scales_ok(127,254) must populate ptr=True")
+        capturing[0] = True
+        c.ok(scales_ok(s127, 128) is True and s127.item_calls == 1,
+             "cached _scales_ok(127,128) under capture must return True")
+        c.eq(len(warn_once_calls), 0,
+             "cached _scales_ok under capture must not warn")
+
+        capturing[0] = False
+        s200 = _ScaleTensor(0x2000, 200)
+        c.ok(scales_ok(s200, 254) is True,
+             "_scales_ok(max=200,254) eager must return True")
+        c.eq(s200.item_calls, 1,
+             "_scales_ok(max=200,254) must perform one max sync")
+        c.eq(ns["_SCALE_OK"].get((0x2000, 254)), True,
+             "_scales_ok(200,254) must populate (ptr,254)=True")
+        c.eq(ns["_SCALE_OK"].get(0x2000), False,
+             "_scales_ok(200,254) must populate ptr=False")
+        capturing[0] = True
+        c.ok(scales_ok(s200, 128) is False and s200.item_calls == 1,
+             "cached _scales_ok(200,128) under capture must return False")
+
+        warn_once_calls.clear()
+        s_miss = _ScaleTensor(0x3000, 10)
+        c.ok(scales_ok(s_miss, 128) is None,
+             "uncached _scales_ok(128) under capture must return None")
+        c.eq(len(warn_once_calls), 1,
+             "uncached capture miss with hybrid=1 must warning_once")
+        if warn_once_calls:
+            c.ok("missed cache" in str(warn_once_calls[0]),
+                 "capture miss warning must mention missed cache")
+
+        capturing[0] = False
+        warn_calls.clear()
+        s_bad = _ScaleTensor(0x4000, 300)
+        c.ok(scales_ok(s_bad, 254) is False,
+             "_scales_ok(max=300,254) must return False")
+        c.ok(len(warn_calls) == 1 and "using fallback path" in str(warn_calls[0]),
+             "scales over limit must warn with fallback path wording")
+
+
+# ---------------------------------------------------------------------------
 # Behavioral: PREFILL_AR_M0
 # ---------------------------------------------------------------------------
 def test_prefill_m0_behavior(c: Checks, model_patched: str) -> None:
@@ -1034,7 +1179,8 @@ def run_cpu_selftest() -> None:
          "patched dsv4 must contain exactly one defer_coeff block")
     c.ok(dsv4_patched.count("# <<< OPT_TP4_HYBRID_MOE_BEGIN") == 1,
          "patched dsv4 must contain exactly one hybrid block")
-    c.eq(statuses[-1] in ("apply", "upgrade"), True, "defer block status")
+    c.eq(statuses[-1] in ("apply", "upgrade"), True, "scales_ok block status")
+    c.eq(statuses[-2] in ("apply", "upgrade"), True, "defer block status")
     ok_c, err_c = _tmp_compile_ok(dsv4_patched, "dsv4_patched_inmem")
     c.ok(ok_c, f"in-memory patched dsv4 compiles: {err_c}")
 
@@ -1045,6 +1191,7 @@ def run_cpu_selftest() -> None:
     c.ok(model_patched is not None, "in-memory patched model must not be None")
 
     test_defer_coeff_behavior(c, dsv4_patched)
+    test_scales_ok_behavior(c, dsv4_patched)
     test_hybrid_knobs_behavior(c, dsv4_patched)
     test_prefill_m0_behavior(c, model_patched)
 

@@ -39,6 +39,12 @@ Also injects an idempotent OPT_TP4_HYBRID_WILL_USE marker region into
 and an OPT_DEFER_COEFF_FIX marker region at the top of `try_run()` so
 `fire_pending_mhc_coeff(dev)` overlaps CoefficientsMmaBf16 behind MoE for
 all M <= 192 (both E=384 and E=128).
+
+Finally, injects an OPT_TP4_HYBRID_SCALES_OK marker region replacing
+`_scales_ok`: an eager `_scales_ok(s, 254)` call now populates both
+`(ptr, 254)` and `ptr` (`<= 128`) cache entries from a single host sync so
+CUDA-graph capture queries always hit cache, and an uncached capture-time
+`_scales_ok(s, 128)` miss logs a fallback warning when the hybrid flag is on.
 """
 
 from __future__ import annotations
@@ -95,6 +101,56 @@ DEFER_BLOCK = (
     "    ):\n"
     "        fire_pending_mhc_coeff(hidden_states.device)\n"
     "    # >>> OPT_DEFER_COEFF_FIX_END\n"
+)
+
+BEGIN_SCALES_OK = "# <<< OPT_TP4_HYBRID_SCALES_OK_BEGIN"
+END_SCALES_OK = "# >>> OPT_TP4_HYBRID_SCALES_OK_END"
+SCALES_OK_ANCHOR = (
+    "def _scales_ok(s: torch.Tensor, limit: int = 128) -> bool | None:\n"
+    "    key = s.data_ptr() if limit == 128 else (s.data_ptr(), limit)\n"
+    "    ok = _SCALE_OK.get(key)\n"
+    "    if ok is None:\n"
+    "        if torch.cuda.is_current_stream_capturing():\n"
+    "            return None\n"
+    "        ok = int(s.view(torch.uint8).max().item()) <= limit\n"
+    "        _SCALE_OK[key] = ok\n"
+    "        if not ok:\n"
+    "            logger.warning(\n"
+    '                "VLLM_DSV4_MXFP4_DECODE: a layer has e8m0 scales > %d; "\n'
+    '                "it keeps the Marlin path",\n'
+    "                limit,\n"
+    "            )\n"
+    "    return ok\n"
+)
+SCALES_OK_BODY = (
+    "def _scales_ok(s: torch.Tensor, limit: int = 128) -> bool | None:\n"
+    "    key = s.data_ptr() if limit == 128 else (s.data_ptr(), limit)\n"
+    "    ok = _SCALE_OK.get(key)\n"
+    "    if ok is None:\n"
+    "        if torch.cuda.is_current_stream_capturing():\n"
+    "            if (\n"
+    "                limit == 128\n"
+    '                and os.environ.get("VLLM_OPT_TP4_HYBRID_MOE", "0") == "1"\n'
+    "            ):\n"
+    "                logger.warning_once(\n"
+    '                    "VLLM_OPT_TP4_HYBRID_MOE: _scales_ok(..., 128) missed cache "\n'
+    '                    "during CUDA graph capture; falling back to dec2"\n'
+    "                )\n"
+    "            return None\n"
+    "        max_val = int(s.view(torch.uint8).max().item())\n"
+    "        ok = max_val <= limit\n"
+    "        _SCALE_OK[key] = ok\n"
+    "        if limit != 128 and s.data_ptr() not in _SCALE_OK:\n"
+    "            _SCALE_OK[s.data_ptr()] = max_val <= 128\n"
+    "        elif limit == 128 and (s.data_ptr(), 254) not in _SCALE_OK:\n"
+    "            _SCALE_OK[(s.data_ptr(), 254)] = max_val <= 254\n"
+    "        if not ok:\n"
+    "            logger.warning(\n"
+    '                "VLLM_DSV4_MXFP4_DECODE: a layer has e8m0 scales > %d; "\n'
+    '                "using fallback path",\n'
+    "                limit,\n"
+    "            )\n"
+    "    return ok\n"
 )
 
 ANCHOR = "    # Wave 35a Hybrid small/large MoE path for EP=6 NI=2304 (M >= 192):"
@@ -683,8 +739,59 @@ def render_defer_block() -> str:
     return DEFER_BLOCK
 
 
-def _write_atomic(path: str, text: str) -> None:
+def render_scales_ok_block() -> str:
+    return f"{BEGIN_SCALES_OK}\n{SCALES_OK_BODY}{END_SCALES_OK}\n"
+
+
+def apply_scales_ok_block(text: str, block: str) -> tuple[str | None, str]:
+    nb = text.count(BEGIN_SCALES_OK)
+    ne = text.count(END_SCALES_OK)
+    if nb == 0 and ne == 0:
+        n = text.count(SCALES_OK_ANCHOR)
+        if n != 1:
+            raise SystemExit(
+                f"[FAIL] _scales_ok anchor matched {n}x (expected 1)"
+            )
+        return text.replace(SCALES_OK_ANCHOR, block, 1), "apply"
+    if nb != 1 or ne != 1:
+        raise SystemExit("[FAIL] malformed OPT_TP4_HYBRID_SCALES_OK markers")
+    begin = text.find(BEGIN_SCALES_OK)
+    end = text.find(END_SCALES_OK)
+    if end < begin:
+        raise SystemExit("[FAIL] malformed OPT_TP4_HYBRID_SCALES_OK marker order")
+    end_eol = text.find("\n", end)
+    end_eol = len(text) if end_eol == -1 else end_eol + 1
+    line_start = text.rfind("\n", 0, begin) + 1
+    out = text[:line_start] + block + text[end_eol:]
+    return (None if out == text else out), "upgrade"
+
+
+def revert_scales_ok_block(text: str) -> tuple[str | None, str]:
+    nb = text.count(BEGIN_SCALES_OK)
+    ne = text.count(END_SCALES_OK)
+    if nb == 0 and ne == 0:
+        return None, "absent"
+    if nb != 1 or ne != 1:
+        raise SystemExit("[FAIL] malformed OPT_TP4_HYBRID_SCALES_OK markers")
+    begin = text.find(BEGIN_SCALES_OK)
+    end = text.find(END_SCALES_OK)
+    if end < begin:
+        raise SystemExit("[FAIL] malformed OPT_TP4_HYBRID_SCALES_OK marker order")
+    end_eol = text.find("\n", end)
+    end_eol = len(text) if end_eol == -1 else end_eol + 1
+    line_start = text.rfind("\n", 0, begin) + 1
+    return text[:line_start] + SCALES_OK_ANCHOR + text[end_eol:], "reverted"
+
+
+# Naming aliases for callers that prefer the shorter region name.
+apply_scales_block = apply_scales_ok_block
+revert_scales_block = revert_scales_ok_block
+render_scales_block = render_scales_ok_block
+
+
+def _write_atomic(path: str, text: str, mode_src: str | None = None) -> None:
     parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".tp4hyb_", dir=parent) as td:
         tmp = os.path.join(td, "dsv4_mxfp4_decode.py")
         with open(tmp, "w", encoding="utf-8") as f:
@@ -692,6 +799,8 @@ def _write_atomic(path: str, text: str) -> None:
         py_compile.compile(tmp, cfile=os.path.join(td, "x.pyc"), doraise=True)
         if os.path.exists(path):
             shutil.copymode(path, tmp)
+        elif mode_src is not None and os.path.exists(mode_src):
+            shutil.copymode(mode_src, tmp)
         os.replace(tmp, path)
 
 
@@ -771,11 +880,14 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
     rev_wu, _ = revert_will_use_block(base_c13)
     base_wu = rev_wu if rev_wu is not None else base_c13
     rev_defer, _ = revert_defer_block(base_wu)
-    orig = rev_defer if rev_defer is not None else base_wu
+    base_defer = rev_defer if rev_defer is not None else base_wu
+    rev_scales, _ = revert_scales_ok_block(base_defer)
+    orig = rev_scales if rev_scales is not None else base_defer
     block = render_block()
     c13_block = render_c13_block()
     wu_block = render_will_use_block()
     defer_block = render_defer_block()
+    scales_block = render_scales_ok_block()
     patched_full = None
 
     # 1. Apply / idempotent rerun / check semantics on a temp copy.
@@ -859,7 +971,29 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         df_rev, df_rstatus = revert_defer_block(df_new)
         check(df_rstatus == "reverted" and df_rev == wu_new,
               "defer_coeff revert not byte-identical")
-        patched_full = df_new
+        # Fifth marker region: _scales_ok dual cache population + warning.
+        sc_new, sc_status = apply_scales_ok_block(df_new, scales_block)
+        check(sc_status == "apply" and sc_new is not None,
+              "scales_ok block initial apply failed")
+        check(BEGIN_SCALES_OK in sc_new and END_SCALES_OK in sc_new,
+              "scales_ok markers missing")
+        check(SCALES_OK_ANCHOR not in sc_new,
+              "old _scales_ok anchor must be replaced")
+        check("VLLM_OPT_TP4_HYBRID_MOE: _scales_ok(..., 128) missed cache" in sc_new,
+              "scales_ok capture warning missing")
+        check("keeps the Marlin path" not in sc_new,
+              "misleading Marlin fallback warning still present")
+        check("using fallback path" in sc_new,
+              "scales_ok fallback warning missing")
+        sc_new2, sc_status2 = apply_scales_ok_block(sc_new, scales_block)
+        check(sc_new2 is None and sc_status2 == "upgrade",
+              "scales_ok second apply must be idempotent")
+        _write_atomic(path, sc_new)
+        py_compile.compile(path, cfile=os.path.join(td, "sc.pyc"), doraise=True)
+        sc_rev, sc_rstatus = revert_scales_ok_block(sc_new)
+        check(sc_rstatus == "reverted" and sc_rev == df_new,
+              "scales_ok revert not byte-identical")
+        patched_full = sc_new
 
     # 2. Guard / env checks inside injected block.
     for tok in (
@@ -973,6 +1107,8 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
               "cli apply did not insert will_use markers")
         check(BEGIN_DEFER in patched_cli and END_DEFER in patched_cli,
               "cli apply did not insert defer_coeff markers")
+        check(BEGIN_SCALES_OK in patched_cli and END_SCALES_OK in patched_cli,
+              "cli apply did not insert scales_ok markers")
         check("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M" in patched_cli,
               "cli apply missing c13 env knob")
         r = run_cli("--check")
@@ -980,10 +1116,32 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         r = run_cli()
         check(r.returncode == 0 and "skip" in r.stdout,
               "cli rerun should be idempotent")
+        # --output on an already-current source must still materialize it.
+        os.chmod(src_copy, 0o640)
+        out_patched = os.path.join(td, "patched_out.py")
+        r = run_cli("--output", out_patched)
+        check(r.returncode == 0 and os.path.isfile(out_patched) and
+              open(out_patched, encoding="utf-8").read() == patched_cli,
+              "cli apply --output on already-current source must write output")
+        check((os.stat(out_patched).st_mode & 0o777) == 0o640,
+              "cli apply --output must preserve source mode bits")
+        with open(out_patched, "w", encoding="utf-8") as f:
+            f.write("stale")
+        r = run_cli("--output", out_patched)
+        check(r.returncode == 0 and
+              open(out_patched, encoding="utf-8").read() == patched_cli,
+              "cli apply --output must overwrite differing stale output")
         r = run_cli("--revert")
         check(r.returncode == 0, f"cli --revert rc={r.returncode}")
         check(open(src_copy, encoding="utf-8").read() == orig,
               "cli --revert not byte-identical")
+        out_clean = os.path.join(td, "clean_out.py")
+        r = run_cli("--revert", "--output", out_clean)
+        check(r.returncode == 0 and os.path.isfile(out_clean) and
+              open(out_clean, encoding="utf-8").read() == orig,
+              "cli --revert --output on already-clean source must write output")
+        check((os.stat(out_clean).st_mode & 0o777) == 0o640,
+              "cli --revert --output must preserve source mode bits")
 
     # 4. Mid-M bucket selection + MID_MIN_M<=0 disable semantics.
     _REGIME_KEYS = (
@@ -1581,12 +1739,137 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
             except Exception as exc:
                 check(False, f"fallback align functional test failed: {exc}")
 
+        # 5f. _scales_ok dual cache population + capture warning path.
+        try:
+            m_scales = re.search(
+                re.escape(BEGIN_SCALES_OK) + r".*?" + re.escape(END_SCALES_OK),
+                patched_full, re.S,
+            )
+            check(m_scales is not None, "could not extract _scales_ok block")
+            if m_scales is not None:
+                class _ScaleTensor:
+                    def __init__(self, ptr, max_val):
+                        self._ptr = ptr
+                        self._max_val = max_val
+                        self.item_calls = 0
+
+                    def data_ptr(self):
+                        return self._ptr
+
+                    def view(self, dtype):
+                        return self
+
+                    def max(self):
+                        return self
+
+                    def item(self):
+                        self.item_calls += 1
+                        return self._max_val
+
+                capturing = [False]
+                warn_once_calls = []
+                warn_calls = []
+                fake_torch = types.SimpleNamespace(
+                    uint8="uint8",
+                    cuda=types.SimpleNamespace(
+                        is_current_stream_capturing=lambda: capturing[0]
+                    ),
+                )
+                fake_logger = types.SimpleNamespace(
+                    warning=lambda *a, **k: warn_calls.append(a),
+                    warning_once=lambda *a, **k: warn_once_calls.append(a),
+                )
+                sc_ns = {
+                    "torch": fake_torch,
+                    "logger": fake_logger,
+                    "os": os,
+                    "_SCALE_OK": {},
+                }
+                exec(m_scales.group(0), sc_ns)
+                scales_ok = sc_ns["_scales_ok"]
+                with _temp_env({"VLLM_OPT_TP4_HYBRID_MOE": "1"}):
+                    # max_val=127: one eager (ptr,254) call fills BOTH keys.
+                    s127 = _ScaleTensor(0x1000, 127)
+                    check(scales_ok(s127, 254) is True,
+                          "_scales_ok(max=127,254) eager must return True")
+                    check(s127.item_calls == 1,
+                          "_scales_ok(max=127,254) must perform one max sync")
+                    check(sc_ns["_SCALE_OK"].get((0x1000, 254)) is True and
+                          sc_ns["_SCALE_OK"].get(0x1000) is True,
+                          "_scales_ok(127,254) must populate (ptr,254) and ptr")
+                    capturing[0] = True
+                    check(scales_ok(s127, 128) is True and s127.item_calls == 1,
+                          "cached _scales_ok(127,128) under capture must return True")
+                    check(len(warn_once_calls) == 0,
+                          "cached _scales_ok under capture must not warn")
+
+                    # max_val=200: (ptr,254)=True, ptr(<=128)=False.
+                    capturing[0] = False
+                    s200 = _ScaleTensor(0x2000, 200)
+                    check(scales_ok(s200, 254) is True,
+                          "_scales_ok(max=200,254) eager must return True")
+                    check(s200.item_calls == 1,
+                          "_scales_ok(max=200,254) must perform one max sync")
+                    check(sc_ns["_SCALE_OK"].get((0x2000, 254)) is True and
+                          sc_ns["_SCALE_OK"].get(0x2000) is False,
+                          "_scales_ok(200,254) must populate (ptr,254)=True ptr=False")
+                    capturing[0] = True
+                    check(scales_ok(s200, 128) is False and s200.item_calls == 1,
+                          "cached _scales_ok(200,128) under capture must return False")
+
+                    # Uncached 128 under capture with hybrid enabled -> None + once.
+                    warn_once_calls.clear()
+                    s_miss = _ScaleTensor(0x3000, 10)
+                    check(scales_ok(s_miss, 128) is None,
+                          "uncached _scales_ok(128) under capture must return None")
+                    check(len(warn_once_calls) == 1,
+                          "uncached capture miss with hybrid=1 must warning_once")
+                    check("missed cache" in str(warn_once_calls[0]),
+                          "capture miss warning must mention missed cache")
+
+                    # Uncached 254 eager over limit still reports fallback path.
+                    capturing[0] = False
+                    warn_calls.clear()
+                    s_bad = _ScaleTensor(0x4000, 300)
+                    check(scales_ok(s_bad, 254) is False,
+                          "_scales_ok(max=300,254) must return False")
+                    check(len(warn_calls) == 1 and
+                          "using fallback path" in str(warn_calls[0]),
+                          "scales over limit must warn with fallback path wording")
+                    check(sc_ns["_SCALE_OK"].get(0x4000) is False,
+                          "_scales_ok(300,254) must cache ptr<=128 False")
+        except Exception as exc:
+            check(False, f"_scales_ok cache/capture test failed: {exc}")
+
     if errors:
         print("[cpu-selftest] FAIL")
         for e in errors:
             print("  - " + e)
         raise SystemExit(1)
     print(f"[cpu-selftest] PASS ({n_checks} checks)")
+
+def _copy_output_if_needed(args, text: str) -> bool:
+    """When patching is a no-op, still materialize a distinct --output path."""
+    if not args.output:
+        return False
+    if os.path.abspath(args.output) == os.path.abspath(args.src):
+        return False
+    same = False
+    if os.path.exists(args.output):
+        try:
+            with open(args.output, "r", encoding="utf-8") as f:
+                same = f.read() == text
+        except OSError:
+            same = False
+    if same:
+        return False
+    if args.dry_run:
+        print(f"   copy     {args.output} (dry-run)")
+        return True
+    _write_atomic(args.output, text, args.src)
+    print(f"   copy     {args.output}")
+    return True
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -1608,6 +1891,10 @@ def main() -> int:
     if args.revert:
         cur = text
         statuses = []
+        new_sc, s_sc = revert_scales_ok_block(cur)
+        if new_sc is not None:
+            cur = new_sc
+            statuses.append(s_sc)
         new_d, s_d = revert_defer_block(cur)
         if new_d is not None:
             cur = new_d
@@ -1630,13 +1917,15 @@ def main() -> int:
             print(f"state={status}")
             return 0 if status == "absent" else 1
         if new_text is None:
+            if _copy_output_if_needed(args, text):
+                return 0
             print("   skip   (no block present)")
             return 0
         if args.dry_run:
             print(f"   {status:<8} {args.src} (dry-run)")
             return 0
         out_path = args.output or args.src
-        _write_atomic(out_path, new_text)
+        _write_atomic(out_path, new_text, args.src)
         print(f"   {status:<8} {out_path}")
         return 0
 
@@ -1658,6 +1947,10 @@ def main() -> int:
     if new_d is not None:
         cur = new_d
         statuses.append(s_d)
+    new_sc, s_sc = apply_scales_ok_block(cur, render_scales_ok_block())
+    if new_sc is not None:
+        cur = new_sc
+        statuses.append(s_sc)
     new_text = cur if statuses else None
     status = "+".join(statuses) if statuses else s_d
     if args.check:
@@ -1665,13 +1958,15 @@ def main() -> int:
         print("OK" if ok else f"NEEDS-UPDATE ({status})")
         return 0 if ok else 1
     if new_text is None:
+        if _copy_output_if_needed(args, text):
+            return 0
         print("   skip   opt-tp4-hybrid-moe (already current)")
         return 0
     if args.dry_run:
         print(f"   {status:<8} {args.output or args.src} (dry-run)")
         return 0
     out_path = args.output or args.src
-    _write_atomic(out_path, new_text)
+    _write_atomic(out_path, new_text, args.src)
     print(f"   {status:<8} opt-tp4-hybrid-moe -> {out_path}")
     return 0
 

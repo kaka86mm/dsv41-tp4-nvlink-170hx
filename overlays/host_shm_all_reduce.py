@@ -5146,7 +5146,6 @@ hier_v9_h1_int6_t2_post_collapse(
   const int lane = tid & 31;
 
   const uint32_t gen = seq_h12[b] + 1u;
-  const uint32_t t2_gen = gen | 0x80000000u;
   const int p = static_cast<int>(gen & 1u);
   const int island = rank >> 1;
   const int is_ch0 = rank & 1;
@@ -5232,7 +5231,7 @@ hier_v9_h1_int6_t2_post_collapse(
   if (tid == 0) {
     Flag* mf0 = is_ch0 ? &mhh->h1_fd_ch0[p][b][0]
                        : &mhh->h1_fd_ch1[p][b][0];
-    st_rel(&mf0->v, t2_gen);
+    st_rel(&mf0->v, gen);
   }
 
   // Stage 3: Tile 1 compute + coalesced TX (overlaps Tile 0 PCIe TX).
@@ -5253,8 +5252,8 @@ hier_v9_h1_int6_t2_post_collapse(
                        : &mhh->h1_fd_ch1[p][b][1];
     Flag* pf0 = is_ch0 ? &phh->h1_fd_ch0[p][b][0]
                        : &phh->h1_fd_ch1[p][b][0];
-    st_rel(&mf1->v, t2_gen);
-    if (spin_eq(&pf0->v, t2_gen, spin_cycles)) aborted = 1;
+    st_rel(&mf1->v, gen);
+    if (spin_eq(&pf0->v, gen, spin_cycles)) aborted = 1;
   }
   __syncthreads();
   if (aborted) {
@@ -5288,7 +5287,7 @@ hier_v9_h1_int6_t2_post_collapse(
   if (tid == 0) {
     Flag* pf1 = is_ch0 ? &phh->h1_fd_ch0[p][b][1]
                        : &phh->h1_fd_ch1[p][b][1];
-    if (spin_eq(&pf1->v, t2_gen, spin_cycles)) aborted = 1;
+    if (spin_eq(&pf1->v, gen, spin_cycles)) aborted = 1;
   }
   __syncthreads();
   if (aborted) {
@@ -6224,23 +6223,25 @@ void hier_v9_launch(const void* sublayer, const void* route_w,
   if constexpr (kQMode == 4 || kQMode == 5) {
     TORCH_CHECK(rows <= hiernv12::V9_CAPACITY,
                 "hier v9 int6 coal/t2 rows exceed V9_CAPACITY: ", rows);
-    const int m_ch0_c = static_cast<int>((rows + 1) / 2);
-    const int m_ch1_c = static_cast<int>(rows) - m_ch0_c;
-    const int half_c = (m_ch0_c > m_ch1_c) ? m_ch0_c : m_ch1_c;
-    const int nb_c = (half_c < hiernv12::MAX_BLOCKS)
-                         ? half_c : hiernv12::MAX_BLOCKS;
-    TORCH_CHECK(rows * hiernv12::V9_Q6_COAL_ROW_BYTES <= h1_slot_bytes,
+    constexpr int64_t kRowQ =
+        (kQMode == 4 || kQMode == 5) ? hiernv12::V9_Q6_COAL_ROW_BYTES :
+        (kQMode == 1) ? hiernv12::V9_ROW_Q_BYTES :
+        (kQMode == 2) ? hiernv12::V9_ROW_Q6_BYTES :
+        (kQMode == 3) ? hiernv12::V9_ROW_Q4_BYTES :
+                        hiernv12::V9_ROW_Q4_BYTES;
+    TORCH_CHECK(rows * kRowQ <= h1_slot_bytes,
                 "hier v9 int6 coal/t2 rows exceed h1_slot_bytes: ", rows,
-                " (", rows * hiernv12::V9_Q6_COAL_ROW_BYTES, " > ",
-                h1_slot_bytes, ")");
+                " (", rows * kRowQ, " > ", h1_slot_bytes, ")");
+    TORCH_CHECK(rows * hiernv12::V9_Q6_COAL_ROW_BYTES <= h1_slot_bytes,
+                "hier v9 int6 coal/t2 rows exceed h1_slot_bytes: ", rows);
     TORCH_CHECK(rows * hiernv12::V9_ROW_Q6_BYTES <= h1_slot_bytes,
                 "hier v9 int6 coal/t2 rows exceed V9_ROW_Q6_BYTES h1 slot: ",
                 rows);
-    TORCH_CHECK(nb_c > 0 &&
-                    ((half_c + nb_c - 1) / nb_c <= hiernv12::V9_MAX_PER_BLOCK),
+    TORCH_CHECK(nb > 0 &&
+                    ((half + nb - 1) / nb <= hiernv12::V9_MAX_PER_BLOCK),
                 "hier v9 int6 coal/t2 rows per CTA exceed V9_MAX_PER_BLOCK: ",
-                nb_c > 0 ? ((half_c + nb_c - 1) / nb_c) : 0);
-  }
+                nb > 0 ? ((half + nb - 1) / nb) : 0);
+  } else
   // <<< HIER_V9_COAL:launch_checks END
   if constexpr (kQMode > 0) {
     constexpr int64_t kRowQ =
