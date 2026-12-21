@@ -1847,6 +1847,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             self.column_gathers = supports_column_gathers(vllm_config)
         if self.column_gathers:
             self._init_engram_column_gathers(vllm_config)
+        # >>> V080_ENGRAM_NV12:init_call v1 BEGIN
+        elif (
+            os.environ.get("VLLM_DSV41_ENGRAM_HIER_SHARDED", "0") == "1"
+            and not self.use_sequence_parallel
+        ):
+            self._init_engram_hier_sharded(vllm_config)
+        # <<< V080_ENGRAM_NV12:init_call v1 END
         # Decoder-side SWA bounded replay: in eager prefill steps the layers past
         # the last KV source run on each request's trailing window only
         # (decoder_replay_layers.py).
@@ -2323,7 +2330,25 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 dev_comm = getattr(get_tp_group(), "device_communicator", None)
                 cand = getattr(dev_comm, "pynccl_comm", None)
                 if cand is not None and not getattr(cand, "disabled", True):
+                    # <<< OPT_V080_PREFILL_M0_BEGIN
+                    _v080_m0_env = 0
+                    _v080_m0_raw = os.environ.get("VLLM_DSV41_PREFILL_AR_M0", "0")
+                    try:
+                        _v080_m0_env = int(_v080_m0_raw.strip())
+                    except Exception:
+                        _v080_m0_env = 0
                     m0 = ((full_num_tokens // 3) // 64) * 64
+                    if (
+                        _v080_m0_env > 0
+                        and _v080_m0_env % 64 == 0
+                        and 256 <= _v080_m0_env <= full_num_tokens - 256
+                    ):
+                        m0 = _v080_m0_env
+                        logger.info_once(
+                            "VLLM_DSV41_PREFILL_AR_M0: custom prefill AR split active (m0=%d)",
+                            m0,
+                        )
+                    # >>> OPT_V080_PREFILL_M0_END
                     if m0 >= 256 and (full_num_tokens - m0) >= 256:
                         return self._run_layers_prefill_ar_overlap(
                             layer_ids=layer_ids,
@@ -4048,6 +4073,38 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             init_column_gathers(row_sizes)
         for engram in engrams:
             engram.set_column_gather(all_gather_columns)
+
+    # >>> V080_ENGRAM_NV12:init_method v1 BEGIN
+    def _init_engram_hier_sharded(self, vllm_config: VllmConfig) -> None:
+        """All-gather TP-sharded Engram heads and wkv output through the
+        2-D hierarchical host path (HierNv12 host_all_gather or chunked AG)."""
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        engrams = [
+            layer.engram
+            for layer in islice(self.layers, self.start_layer, self.end_layer)
+            if getattr(layer, "engram", None) is not None
+            and layer.engram.embed_tokens.tp_size > 1
+            and layer.engram.embed_tokens.dp_size == 1
+            and layer.engram._batch is None
+            and not layer.engram.use_sequence_parallel
+        ]
+
+        def _hier_column_gather(x: torch.Tensor) -> torch.Tensor:
+            # set_column_gather contract: 2-D [M, C_part] -> [M, tp_size*C_part]
+            x = x.contiguous()
+            return tensor_model_parallel_all_gather(x, dim=-1)
+
+        for engram in engrams:
+            engram.set_column_gather(_hier_column_gather)
+        logger.info(
+            "DSV4.1 Engram hierarchical column gather enabled on %d layer(s) "
+            "(min_m=%s, v_bcast_mode=%s).",
+            len(engrams),
+            os.environ.get("VLLM_DSV41_ENGRAM_SHARDED_MIN_M", "48"),
+            os.environ.get("VLLM_DSV41_ENGRAM_V_BCAST_MODE", "auto"),
+        )
+    # <<< V080_ENGRAM_NV12:init_method v1 END
 
     def _decoder_replay_supported(self, vllm_config: VllmConfig, cut: int) -> bool:
         """Whether this rank may replay from layer `cut` on; warns when not."""

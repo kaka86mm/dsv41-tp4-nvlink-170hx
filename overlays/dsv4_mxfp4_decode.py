@@ -912,6 +912,14 @@ def try_run(
     summed=False: tensor is the [M*topk, K] w2 output (caller runs moe_sum);
     summed=True: tensor is the final [M, K] output (fused moe_sum, v2 only).
     """
+    # <<< OPT_DEFER_COEFF_FIX_BEGIN
+    if (
+        os.environ.get("VLLM_OPT_DEFER_COEFF_FIX", "1") == "1"
+        and hidden_states is not None
+        and hidden_states.is_cuda
+    ):
+        fire_pending_mhc_coeff(hidden_states.device)
+    # >>> OPT_DEFER_COEFF_FIX_END
     from vllm.scalar_type import scalar_types
 
     M, K = hidden_states.shape
@@ -1273,6 +1281,9 @@ def _try_run_v2(
             else:
                 _h_thresh = _h_env_int("VLLM_OPT_TP4_HYBRID_THRESH", 8)
                 _h_bm = _h_env_int("VLLM_OPT_TP4_HYBRID_BM", 16)
+            _h_e128_th = _h_env_int("VLLM_OPT_TP4_HYBRID_E128_THRESH", 0)
+            if _h_e == 128 and _h_e128_th > 0:
+                _h_thresh = _h_e128_th
             if _h_bm not in (16, 32):
                 _h_bm = 16
             _h_tid = (
@@ -1311,6 +1322,18 @@ def _try_run_v2(
                 _h_w1s = w1_scale.view(torch.uint8)
                 _h_w2s = w2_scale.view(torch.uint8)
                 _h_w13_cfg, _h_w13_ks = _tp4_w13_cfg(M, dq, True)
+                _h_cold_w13 = os.environ.get(
+                    "VLLM_OPT_TP4_HYBRID_COLD_W13_CFG", ""
+                ).strip().lower()
+                if _h_cold_w13 in ("c1", "c11", "c13"):
+                    # Exact native (cfg_id, part_ks) at fused_act=True per
+                    # _tp4_w13_cfg(): c1=(1,2), c11=(11,5), c13=(13,1).
+                    _h_w13_cfg, _h_w13_ks = {
+                        "c1": (1, 2),
+                        "c11": (11, 5),
+                        "c13": (13, 1),
+                    }[_h_cold_w13]
+                # Empty/unrecognized values fail closed to _tp4_w13_cfg().
                 _h_w2_cfg = _tp4_w2_cfg(M)
                 _h_part = (
                     torch.empty(1, dtype=torch.float32, device=dev)

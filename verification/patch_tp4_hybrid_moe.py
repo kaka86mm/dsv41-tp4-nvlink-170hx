@@ -27,12 +27,18 @@ Env knobs:
   VLLM_OPT_TP4_HYBRID_MID_MIN_M=128 (<=0 disables the Mid-M bucket)
   VLLM_OPT_TP4_HYBRID_MID_THRESH=8
   VLLM_OPT_TP4_HYBRID_MID_BM=16|32
+  VLLM_OPT_TP4_HYBRID_E128_THRESH=0 (if >0 overrides thresh for E=128)
+  VLLM_OPT_TP4_HYBRID_COLD_W13_CFG="" (c1|c11|c13 overrides cold W13 cfg/ks)
   VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M=128
   VLLM_OPT_TP4_HYBRID_LIB=/opt/opt20pct/libmxfp4_bf16tc.so
+  VLLM_OPT_DEFER_COEFF_FIX=1 (fires pending mhc coefficients at try_run top)
 
 Also injects an idempotent OPT_TP4_HYBRID_WILL_USE marker region into
 `will_use_hybrid()` so `marlin_moe.py` skips the redundant per-layer
-`moe_align_block_size` for eligible Pure TP=4 (expert_map is None) calls.
+`moe_align_block_size` for eligible Pure TP=4 (expert_map is None) calls,
+and an OPT_DEFER_COEFF_FIX marker region at the top of `try_run()` so
+`fire_pending_mhc_coeff(dev)` overlaps CoefficientsMmaBf16 behind MoE for
+all M <= 192 (both E=384 and E=128).
 """
 
 from __future__ import annotations
@@ -71,6 +77,24 @@ END_WILL_USE = "# >>> OPT_TP4_HYBRID_WILL_USE_END"
 WILL_USE_ANCHOR = (
     "    if not (enabled() and hybrid_marlin_enabled()):\n"
     "        return False\n"
+)
+
+BEGIN_DEFER = "# <<< OPT_DEFER_COEFF_FIX_BEGIN"
+END_DEFER = "# >>> OPT_DEFER_COEFF_FIX_END"
+DEFER_ANCHOR = (
+    "    summed=False: tensor is the [M*topk, K] w2 output (caller runs moe_sum);\n"
+    "    summed=True: tensor is the final [M, K] output (fused moe_sum, v2 only).\n"
+    '    """\n'
+)
+DEFER_BLOCK = (
+    "    # <<< OPT_DEFER_COEFF_FIX_BEGIN\n"
+    "    if (\n"
+    '        os.environ.get("VLLM_OPT_DEFER_COEFF_FIX", "1") == "1"\n'
+    "        and hidden_states is not None\n"
+    "        and hidden_states.is_cuda\n"
+    "    ):\n"
+    "        fire_pending_mhc_coeff(hidden_states.device)\n"
+    "    # >>> OPT_DEFER_COEFF_FIX_END\n"
 )
 
 ANCHOR = "    # Wave 35a Hybrid small/large MoE path for EP=6 NI=2304 (M >= 192):"
@@ -203,6 +227,9 @@ def render_block() -> str:
             else:
                 _h_thresh = _h_env_int("VLLM_OPT_TP4_HYBRID_THRESH", 8)
                 _h_bm = _h_env_int("VLLM_OPT_TP4_HYBRID_BM", 16)
+            _h_e128_th = _h_env_int("VLLM_OPT_TP4_HYBRID_E128_THRESH", 0)
+            if _h_e == 128 and _h_e128_th > 0:
+                _h_thresh = _h_e128_th
             if _h_bm not in (16, 32):
                 _h_bm = 16
             _h_tid = (
@@ -241,6 +268,18 @@ def render_block() -> str:
                 _h_w1s = w1_scale.view(torch.uint8)
                 _h_w2s = w2_scale.view(torch.uint8)
                 _h_w13_cfg, _h_w13_ks = _tp4_w13_cfg(M, dq, True)
+                _h_cold_w13 = os.environ.get(
+                    "VLLM_OPT_TP4_HYBRID_COLD_W13_CFG", ""
+                ).strip().lower()
+                if _h_cold_w13 in ("c1", "c11", "c13"):
+                    # Exact native (cfg_id, part_ks) at fused_act=True per
+                    # _tp4_w13_cfg(): c1=(1,2), c11=(11,5), c13=(13,1).
+                    _h_w13_cfg, _h_w13_ks = {
+                        "c1": (1, 2),
+                        "c11": (11, 5),
+                        "c13": (13, 1),
+                    }[_h_cold_w13]
+                # Empty/unrecognized values fail closed to _tp4_w13_cfg().
                 _h_w2_cfg = _tp4_w2_cfg(M)
                 _h_part = (
                     torch.empty(1, dtype=torch.float32, device=dev)
@@ -601,6 +640,49 @@ def revert_will_use_block(text: str) -> tuple[str | None, str]:
     line_start = text.rfind("\n", 0, begin) + 1
     return text[:line_start] + text[end_eol:], "reverted"
 
+
+def apply_defer_block(text: str, block: str) -> tuple[str | None, str]:
+    nb = text.count(BEGIN_DEFER)
+    ne = text.count(END_DEFER)
+    if nb == 0 and ne == 0:
+        n = text.count(DEFER_ANCHOR)
+        if n != 1:
+            raise SystemExit(f"[FAIL] defer_coeff anchor matched {n}x (expected 1)")
+        return text.replace(DEFER_ANCHOR, DEFER_ANCHOR + block, 1), "apply"
+    if nb != 1 or ne != 1:
+        raise SystemExit("[FAIL] malformed OPT_DEFER_COEFF_FIX markers")
+    begin = text.find(BEGIN_DEFER)
+    end = text.find(END_DEFER)
+    if end < begin:
+        raise SystemExit("[FAIL] malformed OPT_DEFER_COEFF_FIX marker order")
+    end_eol = text.find("\n", end)
+    end_eol = len(text) if end_eol == -1 else end_eol + 1
+    line_start = text.rfind("\n", 0, begin) + 1
+    out = text[:line_start] + block + text[end_eol:]
+    return (None if out == text else out), "upgrade"
+
+
+def revert_defer_block(text: str) -> tuple[str | None, str]:
+    nb = text.count(BEGIN_DEFER)
+    ne = text.count(END_DEFER)
+    if nb == 0 and ne == 0:
+        return None, "absent"
+    if nb != 1 or ne != 1:
+        raise SystemExit("[FAIL] malformed OPT_DEFER_COEFF_FIX markers")
+    begin = text.find(BEGIN_DEFER)
+    end = text.find(END_DEFER)
+    if end < begin:
+        raise SystemExit("[FAIL] malformed OPT_DEFER_COEFF_FIX marker order")
+    end_eol = text.find("\n", end)
+    end_eol = len(text) if end_eol == -1 else end_eol + 1
+    line_start = text.rfind("\n", 0, begin) + 1
+    return text[:line_start] + text[end_eol:], "reverted"
+
+
+def render_defer_block() -> str:
+    return DEFER_BLOCK
+
+
 def _write_atomic(path: str, text: str) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     with tempfile.TemporaryDirectory(prefix=".tp4hyb_", dir=parent) as td:
@@ -687,10 +769,13 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
     rev_c13, _ = revert_c13_block(base_raw)
     base_c13 = rev_c13 if rev_c13 is not None else base_raw
     rev_wu, _ = revert_will_use_block(base_c13)
-    orig = rev_wu if rev_wu is not None else base_c13
+    base_wu = rev_wu if rev_wu is not None else base_c13
+    rev_defer, _ = revert_defer_block(base_wu)
+    orig = rev_defer if rev_defer is not None else base_wu
     block = render_block()
     c13_block = render_c13_block()
     wu_block = render_will_use_block()
+    defer_block = render_defer_block()
     patched_full = None
 
     # 1. Apply / idempotent rerun / check semantics on a temp copy.
@@ -750,7 +835,31 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         wu_rev, wu_rstatus = revert_will_use_block(wu_new)
         check(wu_rstatus == "reverted" and wu_rev == c13_new,
               "will_use revert not byte-identical")
-        patched_full = wu_new
+        # Fourth marker region: defer_coeff anti-overlap fix at try_run top.
+        df_new, df_status = apply_defer_block(wu_new, defer_block)
+        check(df_status == "apply" and df_new is not None,
+              "defer_coeff block initial apply failed")
+        check(BEGIN_DEFER in df_new and END_DEFER in df_new,
+              "defer_coeff markers missing")
+        idx_df = df_new.find(BEGIN_DEFER)
+        idx_tr = df_new.find("def try_run(")
+        idx_v2 = df_new.find("def _try_run_v2(")
+        idx_sc = df_new.find(
+            "    from vllm.scalar_type import scalar_types", idx_df
+        )
+        check(0 <= idx_tr < idx_df < idx_v2,
+              "defer_coeff block must be inside try_run before _try_run_v2")
+        check(idx_sc != -1 and idx_df < idx_sc < idx_v2,
+              "defer_coeff block must precede try_run early returns")
+        df_new2, df_status2 = apply_defer_block(df_new, defer_block)
+        check(df_new2 is None and df_status2 == "upgrade",
+              "defer_coeff second apply must be idempotent")
+        _write_atomic(path, df_new)
+        py_compile.compile(path, cfile=os.path.join(td, "df.pyc"), doraise=True)
+        df_rev, df_rstatus = revert_defer_block(df_new)
+        check(df_rstatus == "reverted" and df_rev == wu_new,
+              "defer_coeff revert not byte-identical")
+        patched_full = df_new
 
     # 2. Guard / env checks inside injected block.
     for tok in (
@@ -785,6 +894,12 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         "topk_weights.is_contiguous()",
         "_h_max_lg_e = min(_h_e, slots // max(_h_thresh + 1, 1))",
         "_h_max_lg = (slots + _h_max_lg_e * (_h_bm - 1)) // _h_bm + 2",
+        '_h_env_int("VLLM_OPT_TP4_HYBRID_E128_THRESH", 0)',
+        "if _h_e == 128 and _h_e128_th > 0:",
+        '"VLLM_OPT_TP4_HYBRID_COLD_W13_CFG", ""',
+        '"c1": (1, 2),',
+        '"c11": (11, 5),',
+        '"c13": (13, 1),',
         "with torch.cuda.device(dev):",
         "sm80_align_hybrid_tp4(",
         "opt_mxfp4_bf16tc_w13_swiglu(",
@@ -856,6 +971,8 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
               "cli apply did not insert c13 markers")
         check(BEGIN_WILL_USE in patched_cli and END_WILL_USE in patched_cli,
               "cli apply did not insert will_use markers")
+        check(BEGIN_DEFER in patched_cli and END_DEFER in patched_cli,
+              "cli apply did not insert defer_coeff markers")
         check("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M" in patched_cli,
               "cli apply missing c13 env knob")
         r = run_cli("--check")
@@ -1491,6 +1608,10 @@ def main() -> int:
     if args.revert:
         cur = text
         statuses = []
+        new_d, s_d = revert_defer_block(cur)
+        if new_d is not None:
+            cur = new_d
+            statuses.append(s_d)
         new_w, s_w = revert_will_use_block(cur)
         if new_w is not None:
             cur = new_w
@@ -1533,8 +1654,12 @@ def main() -> int:
     if new_w is not None:
         cur = new_w
         statuses.append(s_w)
+    new_d, s_d = apply_defer_block(cur, render_defer_block())
+    if new_d is not None:
+        cur = new_d
+        statuses.append(s_d)
     new_text = cur if statuses else None
-    status = "+".join(statuses) if statuses else s_w
+    status = "+".join(statuses) if statuses else s_d
     if args.check:
         ok = new_text is None
         print("OK" if ok else f"NEEDS-UPDATE ({status})")

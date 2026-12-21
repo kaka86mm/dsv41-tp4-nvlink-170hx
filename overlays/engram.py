@@ -3648,12 +3648,25 @@ class Engram(nn.Module):
             kv = self.wkv(self.embed(hash_ids).flatten(-2))
         num_kv_tokens = hash_ids.shape[0]
         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
+        # >>> V080_ENGRAM_NV12:forward_min_m v1 BEGIN
+        _sharded_min_m_env = os.environ.get(
+            "VLLM_DSV41_ENGRAM_SHARDED_MIN_M", "48"
+        )
+        try:
+            _sharded_min_m = int(str(_sharded_min_m_env).strip())
+        except (TypeError, ValueError):
+            _sharded_min_m = 48
+        _sharded_enabled = _sharded_min_m > 0
+        if not _sharded_enabled:
+            _sharded_min_m = 48
         if (
             self._gather_columns is not None
             and not self.use_sequence_parallel
-            and num_kv_tokens >= 48
+            and _sharded_enabled
+            and num_kv_tokens >= _sharded_min_m
             and os.environ.get("VLLM_DSV41_ENGRAM_LOCAL_DOT", "1") == "1"
         ):
+        # <<< V080_ENGRAM_NV12:forward_min_m v1 END
             tp_size = get_tensor_model_parallel_world_size()
             c_part = kv.shape[1]
             if (
@@ -3741,6 +3754,7 @@ class Engram(nn.Module):
             BLOCK_SIZE=block_size,
             num_warps=num_warps,
         )
+        # >>> V080_ENGRAM_NV12:post_wkv_sharded v1 BEGIN
         # P2P Lamport all-gather of tiny [M, 8] FP32 stats (32B/row) -> local sum
         from vllm.models.deepseek_v41.nvidia.specialized_decode.ampere.columns import (
             _gathers as _ampere_col_gathers,
@@ -3753,7 +3767,15 @@ class Engram(nn.Module):
                 .sum(dim=1)
             )
         else:
-            dist.all_reduce(stats, group=tp_group.device_group)
+            from vllm.distributed import tensor_model_parallel_all_reduce
+
+            stats = tensor_model_parallel_all_reduce(stats)
+
+        _v_mode = (
+            os.environ.get("VLLM_DSV41_ENGRAM_V_BCAST_MODE", "auto").strip().lower()
+        )
+        if _v_mode not in ("auto", "nccl_bcast", "hier_bf16", "hier_ar"):
+            _v_mode = "auto"
 
         from vllm.models.deepseek_v41.nvidia.ops.mhc import (
             _ampere_all_reduce as _ampere_ar,
@@ -3764,17 +3786,70 @@ class Engram(nn.Module):
             v_buf = torch.empty(
                 (num_kv_tokens, dim), dtype=kv_shard.dtype, device=kv_shard.device
             )
-        if _ampere_ar is not None and _ampere_ar.supports(v_buf):
-            if v_buf.shape[0] >= 16 and getattr(_ampere_ar, "ring_broadcast_kernel", None) is not None:
+        _allow_nccl_bcast = (
+            _v_mode == "nccl_bcast"
+            and not (v_buf.is_cuda and torch.cuda.is_current_stream_capturing())
+        )
+        if (
+            not _allow_nccl_bcast
+            and _ampere_ar is not None
+            and _ampere_ar.supports(v_buf)
+        ):
+            if (
+                v_buf.shape[0] >= 16
+                and getattr(_ampere_ar, "ring_broadcast_kernel", None) is not None
+            ):
                 v_buf = _ampere_ar.broadcast(v_buf, tp_size - 1)
+            elif (
+                getattr(_ampere_ar, "is_hier_v9", False)
+                and getattr(_ampere_ar, "_comm", None) is not None
+            ):
+                if tp_rank != tp_size - 1:
+                    v_buf.zero_()
+                _exact_v = (
+                    True
+                    if _v_mode == "hier_bf16"
+                    else False
+                    if _v_mode == "hier_ar"
+                    else (
+                        os.environ.get("VLLM_DSV41_ENGRAM_V_EXACT_BF16", "1").strip()
+                        != "0"
+                    )
+                )
+                if _exact_v:
+                    v_buf = _ampere_ar._comm.host_all_reduce(v_buf, use_int8=False)
+                else:
+                    v_buf = _ampere_ar(v_buf)
             else:
                 if tp_rank != tp_size - 1:
                     v_buf.zero_()
                 v_buf = _ampere_ar(v_buf)
         else:
-            dist.broadcast(
-                v_buf, src=tp_group.ranks[tp_size - 1], group=tp_group.device_group
-            )
+            hostshm_comm = None
+            if _v_mode in ("hier_bf16", "hier_ar") or (
+                _v_mode == "nccl_bcast" and not _allow_nccl_bcast
+            ):
+                hostshm_comm = getattr(
+                    getattr(tp_group, "device_communicator", None),
+                    "hostshm_comm",
+                    None,
+                )
+            if (
+                hostshm_comm is not None
+                and not hostshm_comm.disabled
+                and hostshm_comm.should_host_ar(v_buf)
+            ):
+                if tp_rank != tp_size - 1:
+                    v_buf.zero_()
+                v_buf = hostshm_comm.host_all_reduce(
+                    v_buf,
+                    use_int8=(False if _v_mode in ("hier_bf16", "nccl_bcast") else None),
+                )
+            else:
+                dist.broadcast(
+                    v_buf, src=tp_group.ranks[tp_size - 1], group=tp_group.device_group
+                )
+        # <<< V080_ENGRAM_NV12:post_wkv_sharded v1 END
 
         mask = token_mask if token_mask is not None else hidden_states
         _engram_apply_gate_v_kernel[(num_tokens * hc_mult,)](
