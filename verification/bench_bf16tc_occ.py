@@ -29,12 +29,14 @@ from pathlib import Path
 import torch
 
 HERE = Path(__file__).resolve().parent
-CU_PATH = (
-    HERE / "mxfp4_bf16tc_sm80.cu"
-    if (HERE / "mxfp4_bf16tc_sm80.cu").is_file()
-    else HERE.parent / "kernels" / "mxfp4_bf16tc_sm80.cu"
-)
+_LOCAL_CU = HERE / "mxfp4_bf16tc_sm80.cu"
+CU_PATH = _LOCAL_CU if _LOCAL_CU.is_file() else HERE.parent / "kernels" / "mxfp4_bf16tc_sm80.cu"
 PATCH_PATH = HERE / "patch_track_b_v2.py"
+
+
+def _default_overlays_dir() -> Path:
+    cand = HERE.parent / "overlays-1214"
+    return cand if cand.is_dir() else HERE.parent / "overlays"
 
 DENSE_SHAPES = (
     (5120, 1792),
@@ -575,13 +577,66 @@ def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PA
     ):
         check(tok in patch, f"patch_track_b_v2 missing w2-reduce token: {tok}")
 
+    # 8b. P0-2 CUDA/CU overlap guards + P1-5/P2 Track B hygiene.
+    for tok in (
+        "static inline bool ranges_overlap(const void* a, size_t a_bytes,",
+        "reinterpret_cast<uintptr_t>(a)",
+        "!(ua + a_bytes <= ub || ub + b_bytes <= ua)",
+        "opt_bf16tc::ranges_overlap(Out_bf16, out_bytes, Mid, mid_bytes)",
+        "opt_bf16tc::ranges_overlap(Scratch_f32, f32_bytes, Mid, mid_bytes)",
+        "opt_bf16tc::ranges_overlap(Scratch_f32, f32_bytes, Out_bf16, out_bytes)",
+        "const size_t mid_bytes = static_cast<size_t>(size_m) *",
+        "sizeof(__nv_bfloat16)",
+        "ensure_bf16tc_attrs<32, false, true, 1>(dev, capturing)",
+        "ensure_bf16tc_attrs<64, false, false, 2>(dev, capturing)",
+        "all 20 MoE kernel instantiations",
+        "__shared__ int32_t s_buf[2 * 512 + 2]",
+        "cross-warp atomicAdd",
+    ):
+        check(tok in cu, f"P0-2/P2 CUDA source missing token: {tok}")
+    for bad in ("s_off_sm", "s_off_lg", "all 12 kernel", "s_buf[4 * 512 + 2]"):
+        check(bad not in cu, f"stale P2 CUDA artifact present: {bad}")
+    try:
+        body = _extract_extern_c_body(cu)
+        m_red = re.search(
+            r"int opt_mxfp4_bf16tc_w2_reduce\(.*?(?=\nint sm80_align_hybrid_tp4\()",
+            body, re.S,
+        )
+        check(m_red is not None, "could not isolate opt_mxfp4_bf16tc_w2_reduce body")
+        if m_red is not None:
+            red_src = m_red.group(0)
+            check(red_src.find("ranges_overlap(Out_bf16") < red_src.find("cudaMemsetAsync("),
+                  "w2_reduce overlap checks must run before cudaMemsetAsync")
+            check(red_src.find("ensure_bf16tc_attrs") < red_src.find("cudaMemsetAsync("),
+                  "w2_reduce SMEM attrs must be configured before cudaMemsetAsync")
+    except Exception as exc:
+        check(False, f"w2_reduce order parse failed: {exc}")
+
+    for tok in (
+        "def _ob_overlaps(_a, _b):",
+        "and _a.device == _b.device",
+        "and _a.data_ptr() < _b.data_ptr() + _b.numel() * _b.element_size()",
+        "and _b.data_ptr() < _a.data_ptr() + _a.numel() * _a.element_size()",
+        "not _ob_overlaps(output, _hs)",
+        "(_w2_rmode != 1 or not _ob_overlaps(output, _ic2))",
+        "not _ob_overlaps(_c13, output)",
+        "not _ob_overlaps(_c13, _ic2)",
+        "_opt_bf16tc_failed_devs",
+        "tuple(torch.cuda.get_device_capability(_hs.device)) >= (8, 0)",
+        "if _blib and _ob_dev in _dir_inited:",
+        '_ob_en = os.environ.get("VLLM_OPT_BF16TC_MOE", "0") == "1"',
+        "_ob_scope = locals() if _ob_pre else {}",
+        "moe_sum is None or moe_sum is ops.moe_sum",
+        "overlays-1214",
+        "os.path.dirname(os.path.abspath(path))",
+    ):
+        check(tok in patch, f"patch_track_b_v2 missing P0-2/P1/P2 token: {tok}")
+    check("/home/" not in patch,
+          "patch_track_b_v2 must not hardcode user home paths")
+
     # 9. Patchers on temp copies of overlays-1214 (never touch overlays in place).
     import subprocess
-    overlays_dir = (
-        HERE.parent / "overlays"
-        if (HERE.parent / "overlays").is_dir()
-        else HERE.parent / "overlays-1214"
-    )
+    overlays_dir = _default_overlays_dir()
     marlin_src = overlays_dir / "marlin_moe.py"
     dsv4_src = overlays_dir / "dsv4_mxfp4_decode.py"
     patch_track_b = HERE / "patch_track_b_v2.py"
@@ -650,9 +705,14 @@ def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PA
             for tok in (
                 "# <<< OPT_TP4_HYBRID_MOE_BEGIN",
                 "# >>> OPT_TP4_HYBRID_MOE_END",
+                "# <<< OPT_TP4_HYBRID_WILL_USE_BEGIN",
+                "# >>> OPT_TP4_HYBRID_WILL_USE_END",
                 "# <<< OPT_TP4_W13_C13_MIN_M_BEGIN",
                 "# >>> OPT_TP4_W13_C13_MIN_M_END",
-                'VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128"',
+                'VLLM_OPT_TP4_HYBRID_MID_MIN_M", 128',
+                '_h_eff_min = min(_h_min_m, _h_mid_raw) if _h_mid_raw > 0 else _h_min_m',
+                "_h_mid_raw > 0 and _h_mid_raw <= M < _h_min_m",
+                "_h_vops.moe_sum(_h_ms, _h_y)",
                 'VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M", "128"',
             ):
                 check(tok in patched_d, f"hybrid apply missing token: {tok}")
@@ -682,6 +742,13 @@ def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PA
         "VLLM_OPT_TP4_HYBRID_MID_THRESH", "VLLM_OPT_TP4_HYBRID_MID_BM",
     )
 
+    def _env_int(name, default):
+        try:
+            raw = os.environ.get(name, "")
+            return int(raw) if raw.strip() != "" else int(default)
+        except Exception:
+            return int(default)
+
     def _simulate_regime(M, env):
         saved = {k: os.environ.get(k) for k in _REGIME_KEYS}
         try:
@@ -689,16 +756,17 @@ def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PA
                 os.environ.pop(k, None)
             for k, v in env.items():
                 os.environ[k] = str(v)
-            mid_min = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128"))
-            min_m = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128"))
-            if M < min(mid_min, min_m):
+            min_m = _env_int("VLLM_OPT_TP4_HYBRID_MIN_M", 128)
+            mid_raw = _env_int("VLLM_OPT_TP4_HYBRID_MID_MIN_M", 128)
+            eff_min = min(min_m, mid_raw) if mid_raw > 0 else min_m
+            if M < eff_min:
                 return None
-            if mid_min <= M < min_m:
-                th = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_THRESH", "8"))
-                bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_BM", "16"))
+            if mid_raw > 0 and mid_raw <= M < min_m:
+                th = _env_int("VLLM_OPT_TP4_HYBRID_MID_THRESH", 8)
+                bm = _env_int("VLLM_OPT_TP4_HYBRID_MID_BM", 16)
             else:
-                th = int(os.environ.get("VLLM_OPT_TP4_HYBRID_THRESH", "8"))
-                bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_BM", "16"))
+                th = _env_int("VLLM_OPT_TP4_HYBRID_THRESH", 8)
+                bm = _env_int("VLLM_OPT_TP4_HYBRID_BM", 16)
             if bm not in (16, 32):
                 bm = 16
             return (th, bm)
@@ -739,14 +807,37 @@ def run_cpu_selftest(cu_path: str = str(CU_PATH), patch_path: str = str(PATCH_PA
               "mid-M boundary M=80 should be active")
         check(_simulate_regime(64, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 80}) is None,
               "M=64 should be inactive when MID_MIN_M=80")
+        check(_simulate_regime(80, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 0}) is None,
+              "MID_MIN_M=0 must disable Mid-M at M=80")
+        check(_simulate_regime(96, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 0}) is None,
+              "MID_MIN_M=0 must disable Mid-M at M=96")
+        check(_simulate_regime(128, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 0}) == (8, 16),
+              "MID_MIN_M=0 must still allow M=128 high-M regime")
+        check(_simulate_regime(96, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": ""}) is None,
+              "empty MID_MIN_M must fall back to default 128")
+        check(_simulate_regime(96, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": "  "}) is None,
+              "whitespace MID_MIN_M must fall back to default 128")
+        check(_simulate_regime(128, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": "0"}) == (8, 16),
+              "MID_MIN_M=0 must still allow M=128 high-M regime")
     except Exception as exc:
         check(False, f"mid-M regime simulation failed: {exc}")
     for tok in (
-        'M >= min(',
-        'VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128"',
-        'VLLM_OPT_TP4_HYBRID_MID_THRESH", "8"',
-        'VLLM_OPT_TP4_HYBRID_MID_BM", "16"',
-        "_h_mid_min <= M < _h_min_m",
+        "def _h_env_int(_name, _default):",
+        "_h_eff_min = min(_h_min_m, _h_mid_raw) if _h_mid_raw > 0 else _h_min_m",
+        "M >= _h_eff_min",
+        "_h_mid_raw > 0 and _h_mid_raw <= M < _h_min_m",
+        'VLLM_OPT_TP4_HYBRID_MID_MIN_M", 128',
+        'VLLM_OPT_TP4_HYBRID_MID_THRESH", 8',
+        'VLLM_OPT_TP4_HYBRID_MID_BM", 16',
+        "_h_vops.moe_sum(_h_ms, _h_y)",
+        "with torch.cuda.device(dev):",
+        "torch.empty(1, dtype=torch.float32, device=dev)",
+        "OPT_BF16TC_MOE_LIB",
+        "VLLM_OPT_BF16TC_MOE_LIB",
+        "render_will_use_block",
+        "apply_will_use_block",
+        "revert_will_use_block",
+        "OPT_TP4_HYBRID_WILL_USE_BEGIN",
     ):
         check(tok in patch_tp4_text, f"hybrid patcher missing mid-M token: {tok}")
 
@@ -1488,6 +1579,7 @@ def run_mid_m_bench(args):
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(0)
+    flush = torch.empty(64 * 1024 * 1024, dtype=torch.uint8, device=device)
     E, topk, H, INTER = args.e, args.topk, args.hidden, args.inter
     if INTER != 576:
         raise SystemExit(f"[FAIL] --mid-m-bench expects --inter 576 (TP4 NI), got {INTER}")
@@ -1525,8 +1617,8 @@ def run_mid_m_bench(args):
     part_buf = torch.empty((5 * max_slots * 2 * INTER,), dtype=torch.float32, device=device)
     main_stream = torch.cuda.current_stream(device)
 
-    print(f"\n=== Mid-M M sweep: native dec2 (c1 vs c13) vs hybrid TP4 MoE "
-          f"(Zipf alpha=1.1, E={E} topk={topk} H={H} NI={INTER}) ===")
+    print(f"\n=== Mid-M cold-L2 M sweep (align+W13+W2+moe_sum): native dec2 (c1 vs c13) "
+          f"vs hybrid TP4 MoE (Zipf alpha=1.1, E={E} topk={topk} H={H} NI={INTER}) ===")
     print(f"{'M':>4} {'slots':>5} | {'nat c1':>8} {'nat c13':>8} | "
           f"{'BM':>2} {'th':>2} {'con':>3} {'hybrid':>8} | {'best':>28}")
     summary = []
@@ -1543,14 +1635,14 @@ def run_mid_m_bench(args):
         sum_out = sum_buf[:M]
         w2_cfg = ov._tp4_w2_cfg(M)
 
-        s_nat, e_nat, npad_nat = moe_align_block_size(
-            topk_ids, 8, E, None, ignore_invalid_experts=True,
-        )
         native_times = {}
         for name, (cfg, ks) in (("c1", (1, 2)), ("c13", (13, 1))):
             part = part_buf[: max(int(ks), 1) * slots * 2 * INTER]
 
             def fn_native(cfg=cfg, part=part):
+                s_nat, e_nat, npad_nat = moe_align_block_size(
+                    topk_ids, 8, E, None, ignore_invalid_experts=True,
+                )
                 ops2.gemm(
                     x, w1, w1s, s_nat, e_nat, npad_nat, tw_flat,
                     topk, slots, H, 2 * INTER, True, cfg, 0, True,
@@ -1568,7 +1660,7 @@ def run_mid_m_bench(args):
             assert torch.isfinite(sum_out).all() and not torch.isnan(sum_out).any(), (
                 f"native {name} non-finite at M={M}"
             )
-            native_times[name] = median_ms(fn_native, args.warmup, args.iters)
+            native_times[name] = median_ms_cold(fn_native, flush, args.warmup, args.iters)
 
         hyb_rows = []
         for bm in bms:
@@ -1657,7 +1749,7 @@ def run_mid_m_bench(args):
                     assert torch.isfinite(sum_out).all() and not torch.isnan(sum_out).any(), (
                         f"hybrid non-finite at M={M} bm={bm} th={th} conc={conc}"
                     )
-                    t_ms = median_ms(fn_hybrid, args.warmup, args.iters)
+                    t_ms = median_ms_cold(fn_hybrid, flush, args.warmup, args.iters)
                     hyb_rows.append((t_ms, bm, th, int(use_conc)))
                     print(f"{M:4d} {slots:5d} | {native_times['c1']:8.3f} "
                           f"{native_times['c13']:8.3f} | {bm:2d} {th:2d} "
@@ -1786,8 +1878,7 @@ def main():
     ap.add_argument("--mid-m-limit", type=float, default=10.0)
     ap.add_argument("--bench-dense-sel", action="store_true",
                     help="also A/B dense dsv41_dense_mxfp8.try_apply SEL 0 vs 1")
-    _def_ovr = HERE.parent / "overlays" if (HERE.parent / "overlays").is_dir() else HERE.parent / "overlays-1214"
-    ap.add_argument("--overlays-dir", default=str(_def_ovr.resolve()))
+    ap.add_argument("--overlays-dir", default=str(_default_overlays_dir().resolve()))
     ap.add_argument("--e", type=int, default=384)
     ap.add_argument("--topk", type=int, default=6)
     ap.add_argument("--hidden", type=int, default=5120)

@@ -762,9 +762,12 @@ void f32_to_bf16_vec_kernel(
     }
 }
 
-// Track #7: single-CTA deterministic CUDA-Graph-safe hybrid align for Pure TP=4.
+// Track #7: single-CTA CUDA-Graph-safe hybrid align for Pure TP=4.
 // Splits slots per expert into `sm` (0 < cnt <= thresh, block size sm_bs) and
-// `lg` (cnt > thresh, block size lg_bs). Shared: 4*512+2 int32 = 8200 B.
+// `lg` (cnt > thresh, block size lg_bs). Intra-expert slot order is
+// non-deterministic because Pass 3 scatters with cross-warp atomicAdd; the
+// slot-major REDUCE_MODE=0 output is still bit-exact. Shared: 2*512+2 int32
+// = 4104 B.
 __global__ __launch_bounds__(512, 1)
 void sm80_align_hybrid_tp4_kernel(
     const int32_t* __restrict__ topk_ids,
@@ -779,12 +782,10 @@ void sm80_align_hybrid_tp4_kernel(
     int32_t* __restrict__ sorted_lg,
     int32_t* __restrict__ eids_lg,
     int32_t* __restrict__ ntpp_lg) {
-    __shared__ int32_t s_buf[4 * 512 + 2];
+    __shared__ int32_t s_buf[2 * 512 + 2];
     int32_t* s_cnt = s_buf;
-    int32_t* s_off_sm = s_buf + 512;
-    int32_t* s_off_lg = s_buf + 1024;
-    int32_t* s_cur = s_buf + 1536;
-    int32_t* s_tot = s_buf + 2048;
+    int32_t* s_cur = s_buf + 512;
+    int32_t* s_tot = s_buf + 1024;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int wid = tid >> 5;
@@ -834,8 +835,6 @@ void sm80_align_hybrid_tp4_kernel(
     __syncthreads();
 
     if (tid < num_experts) {
-        s_off_sm[tid] = sm_excl;
-        s_off_lg[tid] = lg_excl;
         if (c > 0 && c <= thresh) {
             const int blks = (c + sm_bs - 1) / sm_bs;
             const int b0 = sm_excl / sm_bs;
@@ -876,14 +875,21 @@ void sm80_align_hybrid_tp4_kernel(
     }
 }
 
+// Half-open byte-range overlap test with uintptr_t overflow-safe arithmetic.
+static inline bool ranges_overlap(const void* a, size_t a_bytes,
+                                  const void* b, size_t b_bytes) {
+    const uintptr_t ua = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t ub = reinterpret_cast<uintptr_t>(b);
+    return !(ua + a_bytes <= ub || ub + b_bytes <= ua);
+}
+
 }  // namespace opt_bf16tc
 
 extern "C" {
 
-// Eagerly configures the dynamic-SMEM attributes of all 12 kernel
-// instantiations on the *current* CUDA device. Call this once per device
-// outside graph capture (see patch_track_b_v2.py) so that no
-// cudaFuncSetAttribute call is ever needed inside a captured region.
+// Eagerly configures the dynamic-SMEM attributes of all 20 MoE kernel instantiations
+// on the *current* CUDA device. Call this once per device outside graph capture
+// (see patch_track_b_v2.py) so no cudaFuncSetAttribute call happens inside capture.
 int opt_mxfp4_bf16tc_init(void) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return -3;
@@ -1003,11 +1009,63 @@ int opt_mxfp4_bf16tc_w2_reduce(
         ((reinterpret_cast<uintptr_t>(S_marlin)) & 15u) != 0u) {
         return -1;
     }
+    // Byte-range overlap validation must happen before any cudaMemsetAsync /
+    // kernel launch mutates caller buffers.
+    const size_t out_bytes = static_cast<size_t>(size_m) *
+                             static_cast<size_t>(size_n) *
+                             sizeof(__nv_bfloat16);
+    const size_t mid_bytes = static_cast<size_t>(size_m) *
+                             static_cast<size_t>(top_k) *
+                             static_cast<size_t>(size_k) *
+                             sizeof(__nv_bfloat16);
+    const size_t f32_bytes = static_cast<size_t>(size_m) *
+                             static_cast<size_t>(size_n) * sizeof(float);
+    if (reduce_mode == 1) {
+        if (opt_bf16tc::ranges_overlap(Out_bf16, out_bytes, Mid, mid_bytes)) {
+            return -1;
+        }
+    } else {
+        // REDUCE_MODE=2: w2 writes Scratch_f32, then the cast writes Out_bf16
+        // after w2 finishes reading Mid, so Out_bf16 == Mid is safe on the
+        // same stream; only reject Scratch_f32 overlapping Mid or Out_bf16.
+        if (opt_bf16tc::ranges_overlap(Scratch_f32, f32_bytes, Mid, mid_bytes) ||
+            opt_bf16tc::ranges_overlap(Scratch_f32, f32_bytes, Out_bf16, out_bytes)) {
+            return -1;
+        }
+    }
     auto stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return -3;
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess) {
+        cap_status = cudaStreamCaptureStatusNone;
+    }
+    const bool capturing = cap_status != cudaStreamCaptureStatusNone;
+    int attr_rc = 0;
+    if (prescaled) {
+        if (reduce_mode == 1) {
+            attr_rc = (bm == 32)
+                ? opt_bf16tc::ensure_bf16tc_attrs<32, false, true, 1>(dev, capturing)
+                : opt_bf16tc::ensure_bf16tc_attrs<64, false, true, 1>(dev, capturing);
+        } else {
+            attr_rc = (bm == 32)
+                ? opt_bf16tc::ensure_bf16tc_attrs<32, false, true, 2>(dev, capturing)
+                : opt_bf16tc::ensure_bf16tc_attrs<64, false, true, 2>(dev, capturing);
+        }
+    } else {
+        if (reduce_mode == 1) {
+            attr_rc = (bm == 32)
+                ? opt_bf16tc::ensure_bf16tc_attrs<32, false, false, 1>(dev, capturing)
+                : opt_bf16tc::ensure_bf16tc_attrs<64, false, false, 1>(dev, capturing);
+        } else {
+            attr_rc = (bm == 32)
+                ? opt_bf16tc::ensure_bf16tc_attrs<32, false, false, 2>(dev, capturing)
+                : opt_bf16tc::ensure_bf16tc_attrs<64, false, false, 2>(dev, capturing);
+        }
+    }
+    if (attr_rc != 0) return attr_rc;
     auto run_kernel = [&]() -> int {
         if (reduce_mode == 1) {
-            const size_t out_bytes = static_cast<size_t>(size_m) *
-                                     static_cast<size_t>(size_n) * 2u;
             if (cudaMemsetAsync(Out_bf16, 0, out_bytes, stream) != cudaSuccess) return -2;
             if (prescaled) {
                 if (bm == 32)
@@ -1034,9 +1092,7 @@ int opt_mxfp4_bf16tc_w2_reduce(
                 topk_weights, size_m, size_n, size_k, top_k,
                 mul_topk_weights, max_m_blocks, num_experts, stream);
         }
-        const size_t scratch_bytes = static_cast<size_t>(size_m) *
-                                     static_cast<size_t>(size_n) * 4u;
-        if (cudaMemsetAsync(Scratch_f32, 0, scratch_bytes, stream) != cudaSuccess) return -2;
+        if (cudaMemsetAsync(Scratch_f32, 0, f32_bytes, stream) != cudaSuccess) return -2;
         if (prescaled) {
             if (bm == 32)
                 return opt_bf16tc::launch_bf16tc_w2_reduce_impl<32, true>(

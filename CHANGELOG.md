@@ -2,6 +2,36 @@
 
 All notable changes to this project are documented in this file.
 
+## [v0.7.1] — 2026-12-21
+
+### Unlocked — 40-Layer Deferred-Finalize Backbone Hybrid MoE (`+4.1% to +13.4%` Live `C=32`)
+- **Deferred-Finalize Backbone Hybrid MoE Unlock ([`overlays/dsv4_mxfp4_decode.py`](overlays/dsv4_mxfp4_decode.py), [`verification/patch_tp4_hybrid_moe.py`](verification/patch_tp4_hybrid_moe.py))**:
+  - Root-caused why `v0.6.0–v0.7.0` Hybrid TP=4 MoE had never activated on the 40 backbone `E=384` layers at `M <= 192`: `DeferringMarlinExperts.apply()` invokes `fused_marlin_moe(..., mul_topk_weights_in_gemm2=False)` so `AllReduceMHC.finalize` (`HierNv12 v9`) fuses router-weight scaling + `moe_sum` + `shared_add` + `INT6` pack, while `OPT_TP4_HYBRID_MOE` previously required `mul_topk_weights_in_gemm2=True`.
+  - Wired unweighted route-major support (`_h_tw_w2 = empty(0)`, `_h_mul_tw = 0, _h_tw_ptr = 0`) into `ops2.gemm` W2 and `opt_mxfp4_bf16tc_w2`, enabled `will_use_hybrid()` skip-align across all 40 backbone layers (`M=80..192`), logged per-`(E, mul_tw)` `ACTIVE` lines (`E=128 mul_tw=True`, `E=384 mul_tw=True`, `E=384 mul_tw=False` confirmed live on all 4 ranks), and added a fail-closed `_h_fallback_align` guard so declined hybrid calls always fall back to native `dec2` (never slow Marlin).
+  - Verified on GPU-0 across `M=80..192` × `zipf/hot/cold/padded(-1)` × `mul_tw ∈ {False, True}` (`cos = 0.999996–0.999997`), fail-closed fallback PASS, and CUDA Graph capture + 10× replay PASS (`cos = 0.999998`).
+
+### Fixed — Deep-Review P0 / P1 / P2 Hardening
+- **P0-1 (`patch_tp4_hybrid_moe.py`, `overlays/dsv4_mxfp4_decode.py`)**: Safe `_h_env_int` parsing (`VLLM_OPT_TP4_HYBRID_MID_MIN_M <= 0` cleanly disables Mid-M instead of clamping to `0`), `fsum` calls `_custom_ops.moe_sum` (3-arg), capture-time no-poison on `_opt_tp4_hybrid_lib`, `with torch.cuda.device(dev):`, `_h_part = torch.empty(1)` for `ks <= 1`, `OPT_BF16TC_MOE_LIB` fallback env (`157/157` CPU selftest PASS).
+- **P0-2 (`kernels/mxfp4_bf16tc_sm80.cu`, `overlays/marlin_moe.py`, `verification/patch_track_b_v2.py`)**: Added pre-`cudaMemsetAsync` `uintptr_t` byte-range `ranges_overlap` guards in `REDUCE_MODE=1/2` (GPU-0 verified `rc1=-1`, `Mid` untouched, `rc2=-1`) + Python `_ob_overlaps`; added SM80 capability check, `_dir_failed` init caching, `moe_sum is ops.moe_sum` 2-arg branch, and removed 4 KiB unused `s_off_sm`/`s_off_lg` from `sm80_align_hybrid_tp4_kernel` (`8208 → 4112 B` smem; **22/22 `0 B stack / 0 B spill`**).
+- **P0-3 & P0-4 (`overlays/mqa_logits.py`, `overlays/ampere_indexer.py`, `verification/patch_indexer_v070.py`)**: Bound `row_starts_c`/`row_ends_c`/`lens_c` locals across all 3 `mqa_logits` wrappers to eliminate CUDA UAF dangling `.contiguous().data_ptr()` temporaries; flipped `VLLM_DSV41_INDEXER_FUSED_BLKMAX` code default `"1" → "0"` and idempotently stripped the orphaned `V060 END` marker; changed `block_max_out` CuTe alignment `16 → 4` and guarded `block_size > 0`. Expanded `verify_indexer_v070.py` (`152/152` CPU PASS) with GPU-0 mixed-request `group=6` (`same_req=0` + `req=-1`, `max_abs=0.0`) & extreme UE8M0 `[0,1,127,128,253,254]` bit-exact tests (`1.25×` @ 120K / `1.29×` @ 256K decode, `1.08×` @ 256K prefill).
+- **P0-5 & P1-3/P1-4 (`verify_hier_v9_ext.py`, `verify_v060_ttft_indexer.py`, `verify_dense_wide_m192.py`, `bench_bf16tc_occ.py`, `stress_32way_longctx.py`)**: All 15 standalone host CPU selftests now PASS out of the box against `overlays/` (`verify_v060_ttft_indexer.py` `116/116`, `verify_dense_wide_m192.py` `4,981` with async Cold-L2 flush + `--min-speedup 1.03` gate, `bench_bf16tc_occ.py` `243/243` with true Cold-L2 `--mid-m-bench` including native align confirming `M=80: 1.09×`, `M=96: 1.05×`, `M=112: 1.09×`, `stress_32way_longctx.py` portable tempdir).
+- **P1-2 Coalesced Track 1 (`VLLM_HIER_V9_INT6_FD=0`, `verification/patch_hier_v9_fd.py`, `verification/verify_hier_v9_fd.py`)**: Staged each 208B superblock in `__shared__ uint4 s_tx_pk[10][13]` for 13-lane coalesced `st_cg_16` + `spin_eq` backoff (`0 B spill`, `96/95` regs, `2,192 B` smem), cutting 4-GPU `M=192` latency **1.90×** (`221.32 → 116.78 µs`, Tier-1/Tier-2/40× stagger/40× Graph PASS, `bd=0`, `cos >= 0.99986`). Still edges half-duplex only `1.004× / 1.013×` (`-1.51 µs`) at `M=160/192` while trailing `0.944×–0.976×` at `M=48..128` — honestly kept OFF.
+- **P2 Accounting & Ops Hygiene**: Corrected kernel accounting to **`64/64` stack kernels (`50` active + `14` env-gated off** — including `v0.6.1`-disabled HostKV `hisparse_gather_nv12_split` — HostKV = `10 __global__ / 11 ptxas instantiations`) + `10` standalone verified = **`74/74` `0 B stack / 0 B spill`**; updated `ops/start-tp4.sh` banner, `ops/env.example`, and all 4 SVGs to `v0.7.1`.
+
+### Benchmarks (`v0.7.1`, `DeepSeek-V4.1-Flash-1214`, `270W`, `NVLINK_DECODE=0`, `running=0->0, ext_fin=0`)
+- **Short-Context Decode (`max_tokens=256`, `9/9` `C=32` all-time highs vs `v0.7.0`)**:
+  - `counting C=32`: **`4,657.6 (40.59 / med 38.22 ms, +8.76%)`** @ `T=0`, **`4,637.3 (+7.13%)`** @ `T=1,p=1`, **`4,606.5 (39.19 / med 39.26 ms, +7.99% / -4.34 ms — sub-40 ms!)`** @ `T=1,p=0.95`.
+  - `code C=32`: **`3,086.5 (42.62 ms, +3.15% / -6.33 ms)`** @ `T=0`, **`2,524.5 (49.39 ms, -4.08 ms)`** @ `T=1,p=1`, **`2,637.7 (47.16 ms, +4.15% / -6.13 ms)`** @ `T=1,p=0.95`.
+  - `prose C=32`: **`2,215.1 (35.35 / med 32.46 ms, +13.36%)`** @ `T=0`, **`1,938.8 (36.97 ms, +7.61% / -2.14 ms)`** @ `T=1,p=1`, **`2,033.3 (36.80 / med 35.19 ms, +12.36% / -3.23 ms)`** @ `T=1,p=0.95`.
+  - `C=8`: `counting T=0` **`2,624.9 (17.36 ms, +2.96% / -0.91 ms)`**, `prose` **`1,043.4 / 986.9 / 984.8 tok/s`** (`+3.32% to +8.83%`).
+- **120K Pure Concurrent Decode (`32 × 119.2K = 3.81M` unique KV, `99.7–99.8%` hit, `max_tokens=500`, `0` preempts — `6/6` `C=32` all-time highs)**:
+  - `counting C=32`: **`3,746.3 (50.14 / med 48.93 ms, +5.93%)`** @ `T=0`, **`3,747.4 (49.54 ms, +6.83% / -3.42 ms — sub-50 ms!)`** @ `T=1,p=0.95`.
+  - `code C=32`: **`2,179.1 (46.11 / med 39.13 ms, +6.87% / -5.86 ms)`** @ `T=0`, **`2,042.8 (50.23 ms, +4.68%)`** @ `T=1,p=0.95`.
+  - `prose C=32`: **`1,728.5 (51.13 ms, +4.12%)`** @ `T=0`, **`1,713.5 (43.15 / med 39.93 ms, +6.30%)`** @ `T=1,p=0.95`.
+  - `counting C=8`: **`2,175.0 (21.40 ms, +1.73%)`**; `code C=1`: **`10.47 ms`** (sub-10.5 ms step record).
+- **Cold Prefill (`M >= 193` unchanged from `v0.7.0`)**: Cool post-boot peak holds **`14,980.2 / 14,540.0 / 13,802.1 / 12,432.3 tok/s`**; post-decode warm zero-interference `v0.7.1` pass measured `14,092.0 / 13,726.5 / 13,273.1 / 12,131.7 tok/s`.
+- **Quality & Hardware Health**: **`8/8` live gates PASS** (147K warm reuse `1.00 s / 99.6%`, seeded `T=1.0` `exact_match=True`), idle free VRAM `1,085–1,157 MiB/GPU`, post-`333K + 2×(32×120K)` stress free VRAM **`465–537 MiB/GPU`** (`+92 MiB/GPU` vs `v0.7.0`), `0` OOM, `0` sticky NV12, `0` LMCache warnings, `0` Xids, `0` preemptions, `48/48` NVLink active (`+2` link-0 recovery increments over 1.3h multi-restart + stress maintenance window, `0` drops).
+
 ## [v0.7.0] — 2026-12-21
 
 ### Added (Strictly Positive Tracks Deployed Live)

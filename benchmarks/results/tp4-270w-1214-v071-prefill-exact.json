@@ -1,0 +1,42 @@
+[
+  {
+    "label": "32K_44k",
+    "prompt_tokens": 44424,
+    "cached_tokens": 0,
+    "ttft_s": 3.1524,
+    "prefill_tok_s": 14091.95,
+    "running_before": 0,
+    "running_after": 0,
+    "ext_fin": 0
+  },
+  {
+    "label": "64K_86k",
+    "prompt_tokens": 86280,
+    "cached_tokens": 0,
+    "ttft_s": 6.2857,
+    "prefill_tok_s": 13726.46,
+    "running_before": 0,
+    "running_after": 0,
+    "ext_fin": 0
+  },
+  {
+    "label": "128K_173k",
+    "prompt_tokens": 172521,
+    "cached_tokens": 0,
+    "ttft_s": 12.9978,
+    "prefill_tok_s": 13273.1,
+    "running_before": 0,
+    "running_after": 0,
+    "ext_fin": 0
+  },
+  {
+    "label": "256K_333k",
+    "prompt_tokens": 332539,
+    "cached_tokens": 0,
+    "ttft_s": 27.4108,
+    "prefill_tok_s": 12131.66,
+    "running_before": 0,
+    "running_after": 0,
+    "ext_fin": 0
+  }
+]

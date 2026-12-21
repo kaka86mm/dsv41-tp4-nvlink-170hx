@@ -8,7 +8,7 @@ Patches:
     lookup per 64-key tile for page-aligned dense paged keys, plus optional
     fused per-8-key block maxima emitted from the write-out loop.
   * ampere_indexer.py -- fused block-max decode/prefill top-k path behind
-    VLLM_DSV41_INDEXER_FUSED_BLKMAX (default "1"), failing closed when the
+    VLLM_DSV41_INDEXER_FUSED_BLKMAX (default "0"), failing closed when the
     overlaid mqa_logits does not accept block_max_out.
 
 Usage:
@@ -77,7 +77,7 @@ MQA_CODECS_IMPORT_BODY = '''from .codecs import (
 
 MQA_DECODE_HELPERS_BODY = '''def _fast_decode_enabled() -> bool:
     """Whether MXFP4 keys and queries decode with the exact BF16x2 path."""
-    return os.environ.get("VLLM_DSV41_MQA_FAST_DECODE", "1") != "0"
+    return os.environ.get("VLLM_DSV41_MQA_FAST_DECODE", "1").strip() != "0"
 
 
 @cute.jit
@@ -420,7 +420,7 @@ MQA_KERNEL_BODY = '''    @cute.kernel
                                 tile_page = Int32(0)
                                 tile_page_offset = Int64(0)
                                 if cutlass.const_expr(self.paged and block == 0):
-                                    if block_size % KEYS == 0:
+                                    if block_size > 0 and block_size % KEYS == 0:
                                         tile_page_ok = Int32(1)
                                         tile_page = issue_s32(
                                             block_table
@@ -687,7 +687,7 @@ MQA_KERNEL_BODY = '''    @cute.kernel
                                         tile_page = Int32(0)
                                         tile_page_offset = Int64(0)
                                         if cutlass.const_expr(self.paged and block == 0):
-                                            if block_size % KEYS == 0:
+                                            if block_size > 0 and block_size % KEYS == 0:
                                                 tile_page_ok = Int32(1)
                                                 tile_page = issue_s32(
                                                     block_table
@@ -1084,7 +1084,7 @@ MQA_KERNEL_BODY = '''    @cute.kernel
                         tile_page = Int32(0)
                         tile_page_offset = Int64(0)
                         if cutlass.const_expr(self.paged and block == 0):
-                            if block_size % KEYS == 0:
+                            if block_size > 0 and block_size % KEYS == 0:
                                 tile_page_ok = Int32(1)
                                 tile_page = issue_s32(
                                     block_table
@@ -1348,7 +1348,7 @@ def _kernel(
             *(Int32(1),) * 5,
             Int64(1),
             *(Int32(1),) * 3,
-            _fake(Float32, 16),
+            _fake(Float32, 4),
             Int32(1),
             make_fake_stream(),
         )'''
@@ -1403,6 +1403,8 @@ MQA_RAGGED_BODY = '''def mqa_logits(
     if rows == 0 or splits == 0:
         return out
     fast_decode = _fast_decode_enabled()
+    row_starts_c = row_starts.contiguous()
+    row_ends_c = row_ends.contiguous()
     _kernel(
         q_values.device.index,
         False,
@@ -1420,8 +1422,8 @@ MQA_RAGGED_BODY = '''def mqa_logits(
         _pointer(Float32, out, 4),
         Int64(k_values.data_ptr()),
         Int64(k_scales.data_ptr()),
-        Int64(row_starts.contiguous().data_ptr()),
-        Int64(row_ends.contiguous().data_ptr()),
+        Int64(row_starts_c.data_ptr()),
+        Int64(row_ends_c.data_ptr()),
         Int64(0),
         Int64(0),
         Int64(0),
@@ -1434,7 +1436,7 @@ MQA_RAGGED_BODY = '''def mqa_logits(
         Int32(1),
         Int32(0),
         Int32(0),
-        _pointer(Float32, block_max_out if emit_block_max else out, 16),
+        _pointer(Float32, block_max_out if emit_block_max else out, 4),
         Int32(block_max_out.stride(0) if emit_block_max else 0),
         current_cu_stream(),
     )
@@ -1505,6 +1507,7 @@ MQA_PAGED_BODY = '''def paged_mqa_logits(
         target = _decode_splits_target(q_values.device.index, group)
         splits = min(tiles, max(1, (target + groups - 1) // groups))
     fast_decode = _fast_decode_enabled()
+    lens_c = lens.contiguous()
     _kernel(
         q_values.device.index,
         True,
@@ -1523,7 +1526,7 @@ MQA_PAGED_BODY = '''def paged_mqa_logits(
         Int64(k_cache.data_ptr()),
         Int64(0),
         Int64(row_req_ids.data_ptr() if row_req_ids is not None else 0),
-        Int64(lens.contiguous().data_ptr()),
+        Int64(lens_c.data_ptr()),
         Int64(block_table.data_ptr()),
         Int64(0),
         Int64(0),
@@ -1536,7 +1539,7 @@ MQA_PAGED_BODY = '''def paged_mqa_logits(
         Int32(next_n),
         Int32(0),
         Int32(0),
-        _pointer(Float32, block_max_out if emit_block_max else out, 16),
+        _pointer(Float32, block_max_out if emit_block_max else out, 4),
         Int32(block_max_out.stride(0) if emit_block_max else 0),
         current_cu_stream(),
     )
@@ -1620,6 +1623,7 @@ MQA_CANDIDATE_BODY = '''def candidate_mqa_logits(
         target = _decode_splits_target(q_values.device.index, 1)
         splits = min(tiles, max(1, (target + rows - 1) // rows))
     fast_decode = _fast_decode_enabled()
+    lens_c = lens.contiguous()
     _kernel(
         q_values.device.index,
         True,
@@ -1638,7 +1642,7 @@ MQA_CANDIDATE_BODY = '''def candidate_mqa_logits(
         Int64(k_cache.data_ptr()),
         Int64(0),
         Int64(row_req_ids.data_ptr() if row_req_ids is not None else 0),
-        Int64(lens.contiguous().data_ptr()),
+        Int64(lens_c.data_ptr()),
         Int64(block_table.data_ptr()),
         Int64(candidates.data_ptr()),
         Int64(compact_lens.data_ptr()),
@@ -1651,7 +1655,7 @@ MQA_CANDIDATE_BODY = '''def candidate_mqa_logits(
         Int32(next_n),
         Int32(candidates.stride(0)),
         Int32(candidates.shape[1]),
-        _pointer(Float32, out, 16),
+        _pointer(Float32, out, 4),
         Int32(0),
         current_cu_stream(),
     )
@@ -1675,7 +1679,7 @@ def _indexer_logits_supports_block_max() -> bool:
     return _INDEXER_BLOCK_MAX_SUPPORT'''
 
 AMP_PREFILL_FLAGS_BODY = '''    fused_blkmax = (
-        os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "1") == "1"
+        os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "0") == "1"
         and _indexer_logits_supports_block_max()
     )'''
 
@@ -1725,7 +1729,7 @@ AMP_PREFILL_WRITER_BODY = '''                if candidate_blocks is not None and
                         )'''
 
 AMP_DECODE_FLAGS_BODY = '''    fused_blkmax = (
-        os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "1") == "1"
+        os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "0") == "1"
         and _indexer_logits_supports_block_max()
     )'''
 
@@ -1929,7 +1933,7 @@ def patch_mqa_text(text: str) -> str:
 
 
 def patch_ampere_text(text: str) -> str:
-    return _apply_specs(text, AMP_TAG, AMP_REGIONS, [
+    text = _apply_specs(text, AMP_TAG, AMP_REGIONS, [
         dict(name="indexer_block_max_helper", body=AMP_HELPER_BODY,
              kind="insert_after",
              anchor="# <<< AMPERE_INDEXER_V060_PATCH:indexer_row_req_helper v1 END"),
@@ -1965,12 +1969,20 @@ def patch_ampere_text(text: str) -> str:
         dict(name="indexer_decode_paged_call", body=AMP_DECODE_PAGED_CALL_BODY,
              kind="replace_span",
              start="# >>> AMPERE_INDEXER_V060_PATCH:indexer_paged_call v1 BEGIN",
-             end="\n# <<< AMPERE_INDEXER_V060_PATCH:indexer_paged_call v1 END\n"),
+             end="\n        if not own:\n"),
         dict(name="indexer_decode_candidate_topk",
              body=AMP_DECODE_CANDIDATE_TOPK_BODY, kind="replace",
              old="""        if sub_cands is not None and candidate_write:
             decode_topk(logits, row_lens[r0:r1], sub_cands, candidate_block_size)"""),
     ])
+    # Older v0.7.0 patches consumed the V060 BEGIN marker but left its END
+    # line orphaned right after the V070 block; clean it up idempotently.
+    text = text.replace(
+        "# <<< AMPERE_INDEXER_V070_PATCH:indexer_decode_paged_call v1 END\n"
+        "# <<< AMPERE_INDEXER_V060_PATCH:indexer_paged_call v1 END\n",
+        "# <<< AMPERE_INDEXER_V070_PATCH:indexer_decode_paged_call v1 END\n",
+    )
+    return text
 
 
 def _compile_text(text: str, filename: str) -> None:

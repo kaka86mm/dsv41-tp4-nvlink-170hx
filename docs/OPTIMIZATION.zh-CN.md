@@ -1,4 +1,4 @@
-# 优化账本、显存预算、物理天花板与排坑详解（`v0.1.0 – v0.7.0`）
+# 优化账本、显存预算、物理天花板与排坑详解（`v0.1.0 – v0.7.1`）
 
 [English](OPTIMIZATION.md) · 简体中文
 
@@ -6,7 +6,7 @@
 
 ---
 
-## 1. 精确显存账本（单卡可用 `79.30 GiB`，`v0.3.0 – v0.6.0`）
+## 1. 精确显存账本（单卡可用 `79.30 GiB`，`v0.3.0 – v0.7.1`）
 
 80 GB CMP 170HX（标称 `81,920 MiB`）扣除 ECC/驱动开销后，CUDA 可用上限为 **`79.30 GiB`（`81,201 MiB`）**。`v0.2.0` 中 `MAX_NUM_BATCHED_TOKENS=4096` 会触发 OOM；`v0.3.0` 通过三项结构性瘦身合计腾出 **`~504 MiB/GPU`**，在保住 `>= 1.06M` GPU KV 的前提下无 OOM 解锁 `4096` 预填块；`v0.4.0 – v0.6.0` 通过 Dual-NV12 HostKV 将活跃 KV 扩至 **`3.46M–7.64M`**，并以原地 Engram（`-160 MiB`）+ `model.py` 已死张量提前释放（`-200 MiB`）彻底封死 32 路 120K 并发峰值 OOM：
 
@@ -14,7 +14,7 @@
 |---|---:|---|
 | 模型权重（`DeepSeek-V4.1-Flash` TP4） | `72.35 GiB` | `VLLM_DSV41_OFFLOAD_VISION_EMBED=1`（`0.904 GiB` ViT 卸载）+ **共享 `INT8-g128` Marlin `lm_head`**（相对 BF16 省 `155.3 MiB`，相对 BF16+FP8 草稿头省 **`313.2 MiB`**） |
 | GPU L0 KV 池（`v0.3.0`: `1.22 GB` → `v0.4.0+`: `1.60 GB`） | `1.14 → 1.49 GiB` | `v0.3.0`: `1.06M–1.32M` GPU KV → `v0.4.0+` 叠加 Dual-NV12 HostKV 达 **`3,459,085–7,643,462` 活跃 tokens**（1M 的 `3.30×–7.29×`） |
-| CUDA Graphs（`FULL_AND_PIECEWISE` 解码 + 预填） | `~1.30 → 1.32 GiB` | 稠密解码桶 `1,2,3,4,6,8,12,16,24,32:2-5` + 混合宽度 `16..192` + 5 张分段预填图（`v0.6.0` 开启 `HYBRID_MOE=1` 仅增 `+20 MiB`） |
+| CUDA Graphs（`FULL_AND_PIECEWISE` 解码 + 预填） | `~1.30 → 1.36 GiB` | 稠密解码桶 `1,2,3,4,6,8,12,16,24,32:2-5` + 混合宽度 `16..192` + 5 张分段预填图（`v0.6.0` 开启 `HYBRID_MOE=1` 增 `+20 MiB`，`v0.7.1` 捕获 40 层延迟混合图再增 `+40 MiB`） |
 | `HierNv12 v8.1 / v9 / H2_INT6 / AG_H1` 工作区（`<= 40 MiB`） | `0.14 GiB` | `147.6 MiB/GPU`（按 50/50 精确缩槽省 `108.8 MiB/GPU`；`v0.6.0` `ag_h1` 独立 `4 × 128 KiB` 乒乓槽仅增 `+0.5 MiB/GPU`；`H2_INT6` `0 B`） |
 | Track D-v2 `_FN_BF16_CACHE`（`80 × 0.9375 MiB`） | `+0.07 GiB` | `+75.0 MiB/GPU`（保持 `VLLM_OPT_DENSE_HDLAB_SEL=0` 省 `34 MiB/GPU` 抵消约 45%） |
 | 零显存 HDLAB `_ext` cuBLAS/cuBLASLt 句柄复用 | **`0.00 GiB`** | 复用 PyTorch `current_blas_handle()` + `0.94 MiB` 共享暂存（相对独立句柄省 **`82 MiB/GPU`**，`0` 预填 OOM 告警） |
@@ -24,10 +24,11 @@
 | **`v0.4.0 / v0.5.0`（`1214` + `HostKV=1` + `KV=1.60 GB` + 原地 Engram）** | **`1,131–1,189` → `319–365 MiB`** | **`3.46M–7.64M` 活跃 KV**；原地 Engram 省 `160 MiB/GPU` 峰值；`LMCACHE_L2_MAX_GB=120` LRU 封顶；**`0` OOM / `0` Xid / `0` 抢占** |
 | **`v0.6.0`（`HYBRID_MOE=1` + `AG_H1` + `model.py` 提前释放）** | **`1,119–1,171` → `473–523 MiB`（短解码）/ `33–83 MiB` 未映射 NVML（333K+32×120K）** | 混合 MoE 图池 **`+20 MiB`** + `ag_h1` **`+0.5 MiB`**；`model.py` 在 `engram.wkv` 前提前释放 **`~200 MiB/GPU`** 消除 LMCache 短路突发 `M=4096` OOM；**`0` OOM / `0` `expandable_segments` 告警 / `0` Xid** |
 | **`v0.7.0`（`MQA_FAST_DECODE=1` + `HYBRID_MID_MIN_M=80` + `NVLINK_DECODE=0`）** | **`1,117–1,189` → `373–445 MiB`（`333K + 2×[32×120K]` 重压后）** | Track 2A/4B 零额外静态显存（负向 Track 1/3 不入线上 overlay）；`NVLINK_DECODE=0` 跳过对端 `gpu_slab` IPC 映射，双轮 `32×120K` 压测后仍余 **`373–445 MiB/GPU`**；**`0` OOM / `0` 粘性 NV12 / `0` Xid** |
+| **`v0.7.1`（40 层延迟融合混合 MoE 解锁 + 深度审查全量加固）** | **`1,085–1,157` → `465–537 MiB`（`333K + 2×[32×120K]` 重压后）** | 捕获 40 层延迟混合图使 `Graph capturing` 升 `+40 MiB`（`1.34–1.36 GiB`），但重压后剩余显存反增 **`+92 MiB/GPU`**（`465–537 MiB/GPU`）；**`0` OOM / `0` 粘性 NV12 / `0` Xid** |
 
 ---
 
-## 2. 全栈工程演进（`v0.3.0 – v0.7.0`）
+## 2. 全栈工程演进（`v0.3.0 – v0.7.1`）
 
 ### 2.1 分段预填图与共享 `INT8-g128` `lm_head`（`opt123`）
 1. **`FULL_AND_PIECEWISE` 分段预填图**：从 `FULL_DECODE_ONLY` 切到 `prefill_cudagraph_capture_token_sizes=[16,32,64,128,192]`，消除 Broadwell-EP 上 43 层 eager Python 调度开销，短提示 TTFT 从 **`170–188 ms → 52–83 ms`（`-51% ~ -72%`, `3.3×`）**，16K 热预填从 `159 ms → 62 ms`（`2.6×`）。
@@ -87,7 +88,16 @@
    - 用 `e2m1x2_bf16`/`ue8m0_bf16x2` 向量化转换、批量 `issue_u32`/`issue_s32` 预取及 `block_size % 64 == 0` 单页外提替代标量逐键解码与逐键查表。
    - GPU-0 100% 位级一致（`max_abs = 0.0`, `137/137` CPU 全过）；2×2 消融实测 120K 解码 **`-16.6%`（`1.20×`）**、256K 解码 **`-21.0%`（`1.27×`）**、120K/256K 预填 **`-6.7% ~ -7.2%`（`1.07–1.08×`）**，将线上冷预填推至 **`14,540 / 13,802 / 12,432 tok/s`**（`64K/128K/256K` 全线历史新高），120K `C=1` 升至 **`532.3 / 320.6 / 265.0 tok/s`**。
 2. **Track 4B — 中等批量（`M=80..127`）混合 TP=4 MoE（`VLLM_OPT_TP4_HYBRID_MID_MIN_M=80`, `MID_BM=32`, `MID_THRESH=8`, `overlays/dsv4_mxfp4_decode.py`）**：
-   - 将混合 TP=4 MoE 扩展至 `M=80..127`（`M=80: 1.04×`, `M=96: 1.02×`, `M=112: 1.17× / -2.08 ms/步`；`M=48/64` 保持原生 `c1`；`W13_C13_MIN_M=128`），将 `prose C=32`（`M=96`）步耗时缩短 **`-3.01 ms`**（短上下文 `36.76 ms`）与 **`-1.86 ~ -3.19 ms`**（120K `43.05–49.05 ms`）。
+   - 将混合 TP=4 MoE 扩展至 `M=80..127`（`v0.7.1` 含原生对齐的真冷 L2 扫描：`M=80: 1.09×`, `M=96: 1.05×`, `M=112: 1.09×`；`M=48/64` 保持原生 `c1`；`W13_C13_MIN_M=128`），在 `v0.7.0` 即已将 `prose C=32` 步耗时缩短 `-3.01 ms`（短）与 `-1.86 ~ -3.19 ms`（120K）。
+
+### 2.12 `v0.7.1` 升级 —— 40 层骨干延迟融合混合 MoE 解锁与深度审查加固
+1. **40 层骨干延迟融合混合 MoE 解锁（`overlays/dsv4_mxfp4_decode.py`, `verification/patch_tp4_hybrid_moe.py`）**：
+   - `DeferringMarlinExperts.apply()`（`quantization.py:333`）在 `M <= 192` 的全部 40 层骨干 `E=384` MoE 中以 `mul_topk_weights_in_gemm2=False` 调用 `fused_marlin_moe`，以配合 `HierNv12 v9` 的 `AllReduceMHC.finalize`。放开 `mul_topk_weights_in_gemm2=False`、为 `ops2.gemm` W2 与 `opt_mxfp4_bf16tc_w2` 接通未加权输出、启用 `will_use_hybrid()` 跳过冗余对齐并加装 `_h_fallback_align` fail-closed 守卫后，一举拿下 **`15/15` 项 `C=32` 全线历史新高**（短上下文 `+4.1% ~ +13.4%`，`counting C=32` 达 **`4,657.6`** / **`4,606.5（39.19 ms）`** @ `p=0.95`，120K `counting C=32` 达 **`3,747.4（49.54 ms）`** @ `p=0.95`，`prose C=32` 达 **`2,215.1（35.35 ms）`**）。
+2. **全部 5 项 P0 / 7 项 P1 / P2 深度审查修复**：
+   - 消除 `overlays/mqa_logits.py` 中 3 处 `.contiguous().data_ptr()` 临时对象 CUDA UAF（P0-3），将 `VLLM_DSV41_INDEXER_FUSED_BLKMAX` 代码默认改回 `"0"`、清理孤立 `V060 END` 标记并修复 `block_max_out` CuTe 对齐 `16 → 4`（P0-4/P1-8）。
+   - 在 `mxfp4_bf16tc_sm80.cu`（`REDUCE_MODE=1/2`）增加 `cudaMemsetAsync` 前置 `uintptr_t` 字节区间重叠守卫（GPU-0 验证 `rc1=-1, rc2=-1`），清理 `sm80_align_hybrid_tp4_kernel` 4 KiB 冗余 smem（`8208 → 4112 B`），修复 `MID_MIN_M <= 0` 关闭逻辑、`_custom_ops.moe_sum` 3 参调用与捕获期禁毒化（P0-1/P0-2/P1-3）。
+   - 用 `__shared__ uint4 s_tx_pk[10][13]` 合并写重构 Track 1（`patch_hier_v9_fd.py`）+ `spin_eq` 退避，4 卡 `M=192` 延迟降 **1.90×**（`221.32 → 116.78 µs`），因仅在 `M=160/192` 小胜 `1.004×/1.013×` 且 `M=48..128` 仍 `0.944×–0.976×` 继续保持关闭。
+   - 修复全部 15 项宿主机 CPU 自检开箱即跑、修正 `verify_dense_wide_m192.py` 异步冷 L2 冲刷与 `--min-speedup 1.03` 门禁，并将核数账本精确校正为 `64/64` 栈核（`50` 启用 + `14` 关闭）+ `10` 独立验证 = `74/74` 全 0-spill。
 
 ---
 
@@ -95,9 +105,9 @@
 
 DeepSeek-V4.1-Flash 共 **40 层**（`0..20` 共 **21 层 YOCO 编码层**产出 KV + `21..39` 共 **19 层跨层 KV 解码层**，`sliding_window=128`）：长分块预填执行 `21L`，全深度解码执行 `40L`。
 
-1. **Prefill（`270 W` 下 32K `14.8–15.1K tok/s`、256K `12.1–12.3K tok/s`）**：`4096` 分块下四卡贴满 `270.00 W` TDP（SM 利用率 `95–99%`），耗时分布在 21 层混合占用 BF16-TC MoE、Dense MXFP8 + `cublasLt`、Attention/DSpark、42 次跨岛 `H2_INT6` AllReduce（约 `1.40 ms/次`）及 HostKV NV12 拆分 gather + `17.6 µs` 岛内发布屏障。
-2. **Decode `C=32`（短上下文 `4,334–4,433 tok/s`、120K `3,541–3,577 tok/s`）**：由 384 专家 MXFP4 MoE 的 HBM2e 带宽（经 `HYBRID_MOE=1` 冷热拆分压缩至短上下文 `41.89–42.72 ms/步`、120K `51.96–52.43 ms/步`）+ 80 次跨岛 PCIe Gen3 `INT6` AllReduce（`~8.5 ms/步` 硬地板）+ `mHC`/Dense/Indexer/Attn 主导。
-3. **Decode `C=1`（开启 `HostKV=1` 下 `9.30–9.92 ms/步`）**：距 `~6.3 ms` 纯 HBM 读权重物理地板仅 ~3 ms（`~6.3 ms` 权重 + `~1.8 ms` 80× AR + `~1.2 ms` mHC/Dense/Attn/DSpark）。
+1. **Prefill（`270 W` 下冷机 32K–64K `14.5–15.0K tok/s`、256K `12.4K tok/s`）**：`4096` 分块下四卡贴满 `270.00 W` TDP（SM 利用率 `95–99%`），耗时分布在 21 层混合占用 BF16-TC MoE、Dense MXFP8 + `cublasLt`、位级精确 `BF16x2` Indexer `MqaLogits`、Attention/DSpark、42 次跨岛 `H2_INT6` AllReduce（约 `1.40 ms/次`）及 HostKV NV12 拆分 gather + `17.6 µs` 岛内发布屏障。
+2. **Decode `C=32`（短上下文 `4,607–4,658 tok/s`、120K `3,746–3,747 tok/s`）**：由 384 专家 MXFP4 MoE 的 HBM2e 带宽（经 `v0.7.1` 全 40 层延迟骨干混合 MoE 压缩至短上下文 **`39.19–40.59 ms/步`**、120K **`49.54–50.14 ms/步`**）+ 80 次跨岛 PCIe Gen3 `INT6` AllReduce（`~8.5 ms/步` 硬地板）+ `mHC`/Dense/Indexer/Attn 主导。
+3. **Decode `C=1`（开启 `HostKV=1` 下短上下文 `9.60–10.21 ms/步`、120K `10.47–11.29 ms/步`）**：距 `~6.3 ms` 纯 HBM 读权重物理地板仅 ~3.3 ms（`~6.3 ms` 权重 + `~1.8 ms` 80× AR + `~1.5 ms` mHC/Dense/Attn/DSpark/HostKV）。
 
 ---
 
@@ -117,6 +127,7 @@ DeepSeek-V4.1-Flash 共 **40 层**（`0..20` 共 **21 层 YOCO 编码层**产出
 12. **LMCache `end_session` 闭环**：本地覆盖短路掉 `lookup` 时必须同步跳过 `end_session`，防止服务端持续刷出 `Session ... not found, skipping touch` 告警。
 13. **`ksplit_nobarrier_split` 合法配置集合**：仅有无锁子集 `cfg ∈ {32, 38, 42, 48, 62, 82}` 适用于 `ksplit_nobarrier_split`，扫描器严禁混入带自旋表 ID。
 14. **`hisparse_resolve_residency` 跨卡非确定性（`v0.6.1` 热修）**：上游 `torch.ops._C_cache_ops.hisparse_resolve_residency` 使用多 warp 并行 LRU 原子操作，即便在两张同为 128-SM 的 GPU 上输入位级一致也会分叉（`T=1`: `ddgi=28/40, dsc=2/40`；`T=192`: `dsc=19/20, dsh=19/20, dsd=19/20`）。务必保持 **`VLLM_DSV41_HOST_KV_NVLINK_DECODE=0`**，解码走本卡 `hisparse_gather_compact` 直读 NUMA 本地镜像（0-miss `~9 µs`、零跨卡 `gpu_slab` 错写与死锁），预填保留 `local_idx == 0` 单主控确定性 `sm80_prefill_dedup_nv12_split` + `gather_dev` + `nv12_island_barrier`。
+15. **延迟融合 `mul_topk_weights_in_gemm2=False` 与 `will_use_hybrid()` 跳过对齐失配（`v0.7.1`）**：`DeferringMarlinExperts.apply()` 在 `M <= 192` 的全部 40 层骨干 `E=384` 上均传入 `mul_topk_weights_in_gemm2=False`。若 `will_use_hybrid()` 不校验 `mul_topk_weights_in_gemm2` 而下层分发仍要求 `True`，将使 `sorted_token_ids=None` 并把全部 40 层跌入慢速 `_fused_marlin_moe`（`+3.4 ms/步`）。必须保证上下游判定完全同源、原生支持未加权 W2，并配 `_h_fallback_align` fail-closed 回退原生 `dec2`。
 
 ---
 
@@ -137,7 +148,7 @@ DeepSeek-V4.1-Flash 共 **40 层**（`0..20` 共 **21 层 YOCO 编码层**产出
 | `LMCACHE_L1_SIZE_GB=128` | **淘汰** | `cudaHostRegister` 页表占用 `~536 MiB/GPU`，与稠密图并存易 OOM；`64 GiB` 零 OOM 最稳。 |
 | 单卡降压/超频（`+225/1590`, `+150/1560`） | **淘汰** | 合成烤机全过但在真实 vLLM 混合核瞬态下有一张 128-SM 卡触发 `Xid 172/48`；默认 V/F + `270 W` 零 Xid。 |
 | HierNv12 跨 QPI 零拷贝读用 `ld.global.cg` | **淘汰** | 绕过 L1 将 128B 合并 PCIe 读打碎为 32B sector（`M=144..192` 慢 `+5–6 µs`）。*（注：HostKV 非时间局部性读场景下 `HOSTKV_HOST_LD_CG=1` 实测胜出并保持开启。）* |
-| `VLLM_HIER_V9_INT6_FD=1`（`v0.7.0` Track 1 全双工 PCIe INT6） | **保持 `0`** | 2 个 0-spill 核（`96/95 regs`, 4 卡 `bd=0`），但 `M=48..192` 下仅为半双工的 `0.548×–0.950×`：20 warp 拆成 10 TX + 10 RX 加 HBM `local_q_scratch` 往返代价超过 `<= 33 µs` PCIe 重叠收益。 |
+| `VLLM_HIER_V9_INT6_FD=1`（`v0.7.0 / v0.7.1` Track 1 全双工 PCIe INT6） | **保持 `0`** | 2 个 0-spill 核（`96/95 regs`, 4 卡 `bd=0`）。`v0.7.1` 改用 SMEM 暂存 13-lane 合并 `st_cg_16` + `spin_eq` 退避后，`M=192` 延迟大降 **1.90×**（`221.32 → 116.78 µs`），但仅在 `M=160/192` 微弱领先半双工 `1.004× / 1.013×`（`-1.51 µs`），`M=48..128` 仍为 `0.944×–0.976×`。 |
 | `VLLM_DSV41_INDEXER_FUSED_BLKMAX=1`（`v0.7.0` Track 2B） | **保持 `0`** | 位级一致（`max_abs=0.0`），120K 预填小胜 `+8%`，但 120K 解码 `-4%`（`0.762 → 0.797 ms`）、256K 解码 `-17%`（`1.344 → 1.612 ms`），因内循环 `mqa_logits` 占用率下降。 |
-| `VLLM_OPT_DENSE_WIDE_M192=1`（`v0.7.0` Track 3 `S=1` 稠密 MXFP8） | **保持 `0`** | 8 个 0-spill 核（`1,152/1,152` 精度全过、`worst cos=0.999998`），冷 L2 扫描 **`0/108` 胜率（`0.42×–0.98×`）**，`S=1` 仅发射 `27–84` CTA 导致 122 SM 尾波饥饿。 |
-| `VLLM_OPT_BF16TC_W2_FUSED_SUM=bf16/fp32`（`v0.7.0` Track 4A） | **保持 `0`** | 9 个 0-spill 核（`libmxfp4_bf16tc.so` `22/22` 全 0 spill，`12/12` 精度全过），但 SM80 跨 CTA L2 原子写（`bf16` CAS `0.855–0.889×`、`fp32` RED `0.923–0.951×`）慢于 `STG.128` + `1.6 TB/s` `ops.moe_sum`。 |
+| `VLLM_OPT_DENSE_WIDE_M192=1`（`v0.7.0` Track 3 `S=1` 稠密 MXFP8） | **保持 `0`** | 8 个 0-spill 核（`1,152/1,152` 精度全过、`worst cos=0.999998`），冷 L2 扫描 **`0/108` 胜率（`0.42×–0.98×`）**，受冗余 M 分块（`BM=32/64`）、`STG.32` 写出及 `S=1` 仅发射 `27–84` CTA 导致 122 SM 尾波饥饿拖累。 |
+| `VLLM_OPT_BF16TC_W2_FUSED_SUM=bf16/fp32`（`v0.7.0` Track 4A） | **保持 `0`** | 9 个 0-spill 核（`libmxfp4_bf16tc.so` `22/22` 全 0 spill，`12/12` 精度全过），但全层（`w13 + w2 + moe_sum`）SM80 跨 CTA L2 原子写（`bf16` CAS `0.855–0.889×`、`fp32` RED `0.923–0.951×`）慢于 `STG.128` + `1.6 TB/s` `ops.moe_sum`。 |

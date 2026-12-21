@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="100%" role="img" aria-label="dsv41-tp4-nvlink-170hx v0.6.0 hero banner">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="100%" role="img" aria-label="dsv41-tp4-nvlink-170hx v0.7.1 hero banner">
   <defs>
     <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0b101b"/>
@@ -33,40 +33,40 @@
 
   <rect x="44" y="34" width="470" height="28" rx="14" fill="#0f2922" stroke="#10b981" stroke-opacity="0.55" stroke-width="1"/>
   <circle cx="62" cy="48" r="4.5" fill="#10b981"/>
-  <text x="76" y="53" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600">DUAL-NV12 TP=4 · 4x CMP 170HX 80GB · 270W · v0.6.0</text>
+  <text x="76" y="53" fill="#6ee7b7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="600">DUAL-NV12 TP=4 · 4x CMP 170HX 80GB · 270W · v0.7.1</text>
 
   <text x="44" y="114" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="42" font-weight="800" letter-spacing="-0.6">dsv41-tp4-nvlink-170hx</text>
   <rect x="44" y="128" width="220" height="4" rx="2" fill="url(#tealGrad)"/>
 
   <text x="44" y="160" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="17">DeepSeek-V4.1-Flash-1214 (Official Unmodified MXFP4/FP8 · 1M Context · DSpark k=5 · Native Vision)</text>
-  <text x="44" y="186" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14.5">55/55 Zero-Spill SM80 Kernels (51 Active) · Hybrid TP4 MoE · HierNv12 v9/H2_INT6/AG_H1 · Varlen Indexer · LMCache SC</text>
+  <text x="44" y="186" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="14.5">64/64 Zero-Spill SM80 Stack Kernels (50 Active) · 40L Deferred Hybrid TP4 MoE · BF16x2 MqaLogits · HierNv12 v9/H2_INT6/AG_H1</text>
 
   <!-- 4 Metric Cards -->
   <g transform="translate(44, 214)">
     <rect x="0" y="0" width="266" height="96" rx="12" fill="url(#cardGrad)" stroke="#1e293b" stroke-width="1.2"/>
     <text x="18" y="26" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">SHORT C=32 (T=0 / p=0.95)</text>
-    <text x="18" y="61" fill="#10b981" font-family="-apple-system, sans-serif" font-size="29" font-weight="800">4,433 tok/s</text>
-    <text x="18" y="82" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">41.9ms · p=0.95 4,334 · code 2,990</text>
+    <text x="18" y="61" fill="#10b981" font-family="-apple-system, sans-serif" font-size="29" font-weight="800">4,658 tok/s</text>
+    <text x="18" y="82" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.3">p=0.95 4,607 (39.2ms) · prose 2,215</text>
   </g>
 
   <g transform="translate(326, 214)">
     <rect x="0" y="0" width="266" height="96" rx="12" fill="url(#cardGrad)" stroke="#1e293b" stroke-width="1.2"/>
     <text x="18" y="26" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">120K PURE C=32 DECODE</text>
-    <text x="18" y="61" fill="#38bdf8" font-family="-apple-system, sans-serif" font-size="29" font-weight="800">3,577 tok/s</text>
-    <text x="18" y="82" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">52.0ms · p=0.95 3,541 · 0 preempt</text>
+    <text x="18" y="61" fill="#38bdf8" font-family="-apple-system, sans-serif" font-size="29" font-weight="800">3,747 tok/s</text>
+    <text x="18" y="82" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.3">49.5ms @ p=0.95 · code 2,179 · 0 preempt</text>
   </g>
 
   <g transform="translate(608, 214)">
     <rect x="0" y="0" width="266" height="96" rx="12" fill="url(#cardGrad)" stroke="#1e293b" stroke-width="1.2"/>
-    <text x="18" y="26" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">120K WARM TTFT (LMCache SC)</text>
-    <text x="18" y="61" fill="#a78bfa" font-family="-apple-system, sans-serif" font-size="29" font-weight="800">4.20–4.65 s</text>
-    <text x="18" y="82" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">C=32 -34% · C=8 1.5s · C=1 0.56s</text>
+    <text x="18" y="26" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">COLD PREFILL (BF16x2 MQA)</text>
+    <text x="18" y="61" fill="#a78bfa" font-family="-apple-system, sans-serif" font-size="29" font-weight="800">14,980 tok/s</text>
+    <text x="18" y="82" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.3">64K 14.5K · 128K 13.8K · 256K 12.4K</text>
   </g>
 
   <g transform="translate(890, 214)">
     <rect x="0" y="0" width="266" height="96" rx="12" fill="url(#cardGrad)" stroke="#1e293b" stroke-width="1.2"/>
     <text x="18" y="26" fill="#94a3b8" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">ACTIVE KV POOL (0 OOM)</text>
     <text x="18" y="61" fill="#f59e0b" font-family="-apple-system, sans-serif" font-size="29" font-weight="800">3.46M–7.64M</text>
-    <text x="18" y="82" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.5">NUMA 2x HostKV + 64G L1 + 120G L2</text>
+    <text x="18" y="82" fill="#cbd5e1" font-family="ui-monospace, monospace" font-size="11.3">NUMA 2x HostKV + 64G L1 + 120G L2</text>
   </g>
 </svg>

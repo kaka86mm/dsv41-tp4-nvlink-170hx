@@ -126,7 +126,7 @@ def _decode_mxfp4_chunk(
 # >>> MQA_LOGITS_V070_PATCH:mqa_decode_helpers v1 BEGIN
 def _fast_decode_enabled() -> bool:
     """Whether MXFP4 keys and queries decode with the exact BF16x2 path."""
-    return os.environ.get("VLLM_DSV41_MQA_FAST_DECODE", "1") != "0"
+    return os.environ.get("VLLM_DSV41_MQA_FAST_DECODE", "1").strip() != "0"
 
 
 @cute.jit
@@ -476,7 +476,7 @@ class MqaLogits:
                                 tile_page = Int32(0)
                                 tile_page_offset = Int64(0)
                                 if cutlass.const_expr(self.paged and block == 0):
-                                    if block_size % KEYS == 0:
+                                    if block_size > 0 and block_size % KEYS == 0:
                                         tile_page_ok = Int32(1)
                                         tile_page = issue_s32(
                                             block_table
@@ -743,7 +743,7 @@ class MqaLogits:
                                         tile_page = Int32(0)
                                         tile_page_offset = Int64(0)
                                         if cutlass.const_expr(self.paged and block == 0):
-                                            if block_size % KEYS == 0:
+                                            if block_size > 0 and block_size % KEYS == 0:
                                                 tile_page_ok = Int32(1)
                                                 tile_page = issue_s32(
                                                     block_table
@@ -1140,7 +1140,7 @@ class MqaLogits:
                         tile_page = Int32(0)
                         tile_page_offset = Int64(0)
                         if cutlass.const_expr(self.paged and block == 0):
-                            if block_size % KEYS == 0:
+                            if block_size > 0 and block_size % KEYS == 0:
                                 tile_page_ok = Int32(1)
                                 tile_page = issue_s32(
                                     block_table
@@ -1419,7 +1419,7 @@ def _kernel(
             *(Int32(1),) * 5,
             Int64(1),
             *(Int32(1),) * 3,
-            _fake(Float32, 16),
+            _fake(Float32, 4),
             Int32(1),
             make_fake_stream(),
         )
@@ -1497,6 +1497,8 @@ def mqa_logits(
     if rows == 0 or splits == 0:
         return out
     fast_decode = _fast_decode_enabled()
+    row_starts_c = row_starts.contiguous()
+    row_ends_c = row_ends.contiguous()
     _kernel(
         q_values.device.index,
         False,
@@ -1514,8 +1516,8 @@ def mqa_logits(
         _pointer(Float32, out, 4),
         Int64(k_values.data_ptr()),
         Int64(k_scales.data_ptr()),
-        Int64(row_starts.contiguous().data_ptr()),
-        Int64(row_ends.contiguous().data_ptr()),
+        Int64(row_starts_c.data_ptr()),
+        Int64(row_ends_c.data_ptr()),
         Int64(0),
         Int64(0),
         Int64(0),
@@ -1528,7 +1530,7 @@ def mqa_logits(
         Int32(1),
         Int32(0),
         Int32(0),
-        _pointer(Float32, block_max_out if emit_block_max else out, 16),
+        _pointer(Float32, block_max_out if emit_block_max else out, 4),
         Int32(block_max_out.stride(0) if emit_block_max else 0),
         current_cu_stream(),
     )
@@ -1602,6 +1604,7 @@ def paged_mqa_logits(
         target = _decode_splits_target(q_values.device.index, group)
         splits = min(tiles, max(1, (target + groups - 1) // groups))
     fast_decode = _fast_decode_enabled()
+    lens_c = lens.contiguous()
     _kernel(
         q_values.device.index,
         True,
@@ -1620,7 +1623,7 @@ def paged_mqa_logits(
         Int64(k_cache.data_ptr()),
         Int64(0),
         Int64(row_req_ids.data_ptr() if row_req_ids is not None else 0),
-        Int64(lens.contiguous().data_ptr()),
+        Int64(lens_c.data_ptr()),
         Int64(block_table.data_ptr()),
         Int64(0),
         Int64(0),
@@ -1633,7 +1636,7 @@ def paged_mqa_logits(
         Int32(next_n),
         Int32(0),
         Int32(0),
-        _pointer(Float32, block_max_out if emit_block_max else out, 16),
+        _pointer(Float32, block_max_out if emit_block_max else out, 4),
         Int32(block_max_out.stride(0) if emit_block_max else 0),
         current_cu_stream(),
     )
@@ -1720,6 +1723,7 @@ def candidate_mqa_logits(
         target = _decode_splits_target(q_values.device.index, 1)
         splits = min(tiles, max(1, (target + rows - 1) // rows))
     fast_decode = _fast_decode_enabled()
+    lens_c = lens.contiguous()
     _kernel(
         q_values.device.index,
         True,
@@ -1738,7 +1742,7 @@ def candidate_mqa_logits(
         Int64(k_cache.data_ptr()),
         Int64(0),
         Int64(row_req_ids.data_ptr() if row_req_ids is not None else 0),
-        Int64(lens.contiguous().data_ptr()),
+        Int64(lens_c.data_ptr()),
         Int64(block_table.data_ptr()),
         Int64(candidates.data_ptr()),
         Int64(compact_lens.data_ptr()),
@@ -1751,7 +1755,7 @@ def candidate_mqa_logits(
         Int32(next_n),
         Int32(candidates.stride(0)),
         Int32(candidates.shape[1]),
-        _pointer(Float32, out, 16),
+        _pointer(Float32, out, 4),
         Int32(0),
         current_cu_stream(),
     )

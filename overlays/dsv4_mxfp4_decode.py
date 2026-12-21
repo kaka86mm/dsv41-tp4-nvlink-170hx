@@ -795,6 +795,64 @@ def will_use_hybrid(
     workspace=None,
 ) -> bool:
     """Fast pre-check so marlin_moe.py can skip redundant moe_align_block_size."""
+    # <<< OPT_TP4_HYBRID_WILL_USE_BEGIN
+    # Pure TP=4 (expert_map is None) fast pre-check: lets marlin_moe.py skip
+    # the redundant moe_align_block_size before the hybrid dec2 path.
+    if (
+        enabled()
+        and expert_map is None
+        and os.environ.get("VLLM_OPT_TP4_HYBRID_MOE", "0") == "1"
+    ):
+        def _h_env_int(_n, _d):
+            try:
+                _v = os.environ.get(_n, "")
+                return int(_v) if _v.strip() != "" else int(_d)
+            except Exception:
+                return int(_d)
+        _h_min_m = _h_env_int("VLLM_OPT_TP4_HYBRID_MIN_M", 128)
+        _h_mid_raw = _h_env_int("VLLM_OPT_TP4_HYBRID_MID_MIN_M", 128)
+        _h_eff_min = min(_h_min_m, _h_mid_raw) if _h_mid_raw > 0 else _h_min_m
+        _h_M, _h_K = hidden_states.shape
+        _h_ni = w2.size(1) * 16
+        _h_slots = _h_M * topk_ids.size(1)
+        _h_E = int(w1.size(0))
+        _h_lib = getattr(_try_run_v2, "_opt_tp4_hybrid_lib", None)
+        _h_path = (
+            os.environ.get("VLLM_OPT_TP4_HYBRID_LIB")
+            or os.environ.get("OPT_BF16TC_MOE_LIB")
+            or os.environ.get("VLLM_OPT_BF16TC_MOE_LIB")
+            or "/opt/opt20pct/libmxfp4_bf16tc.so"
+        )
+        _h_lib_ok = (
+            _h_lib is not False
+            and (_h_lib is not None or os.path.isfile(_h_path))
+        )
+        _h_stypes = None
+        try:
+            from vllm.scalar_type import scalar_types as _h_stypes
+        except Exception:
+            _h_stypes = None
+        if (
+            _h_lib_ok
+            and _h_K == _K
+            and _h_ni == 576
+            and _h_M >= _h_eff_min
+            and _h_M <= _max_tokens()
+            and _h_slots <= 4096
+            and 1 <= _h_E <= 512
+            and w1.dtype == torch.int32
+            and w2.dtype == torch.int32
+            and tuple(w1.shape) == (_h_E, _K // 16, 4 * _h_ni)
+            and tuple(w2.shape) == (_h_E, _h_ni // 16, 2 * _K)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_cuda
+            and _h_stypes is not None
+            and quant_type == _h_stypes.float4_e2m1f
+            and torch.cuda.get_device_capability(hidden_states.device) == (8, 0)
+            and _ops2() is not None
+        ):
+            return True
+    # >>> OPT_TP4_HYBRID_WILL_USE_END
     if not (enabled() and hybrid_marlin_enabled()):
         return False
     if expert_map is None:
@@ -1121,17 +1179,22 @@ def _try_run_v2(
     # <<< OPT_TP4_HYBRID_MOE_BEGIN
     # Track #7: Pure TP=4 hybrid hot/cold MoE (fail-closed to native dec2).
     # bias1/bias2 are already guaranteed None by try_run() before _try_run_v2.
+    def _h_env_int(_name, _default):
+        try:
+            _raw = os.environ.get(_name, "")
+            return int(_raw) if _raw.strip() != "" else int(_default)
+        except Exception:
+            return int(_default)
+    _h_min_m = _h_env_int("VLLM_OPT_TP4_HYBRID_MIN_M", 128)
+    _h_mid_raw = _h_env_int("VLLM_OPT_TP4_HYBRID_MID_MIN_M", 128)
+    _h_eff_min = min(_h_min_m, _h_mid_raw) if _h_mid_raw > 0 else _h_min_m
     if (
         os.environ.get("VLLM_OPT_TP4_HYBRID_MOE", "0") == "1"
         and ni == 576
         and expert_map is None
         and limit is not None
-        and mul_topk_weights_in_gemm2
         and dq in (0, 3)
-        and M >= min(
-            int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128")),
-            int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128")),
-        )
+        and M >= _h_eff_min
         and M <= _max_tokens()
         and slots <= 4096
         and 1 <= int(w1.size(0)) <= 512
@@ -1156,6 +1219,7 @@ def _try_run_v2(
                 import ctypes as _hct
                 _h_path = (
                     os.environ.get("VLLM_OPT_TP4_HYBRID_LIB")
+                    or os.environ.get("OPT_BF16TC_MOE_LIB")
                     or os.environ.get("VLLM_OPT_BF16TC_MOE_LIB")
                     or "/opt/opt20pct/libmxfp4_bf16tc.so"
                 )
@@ -1183,7 +1247,7 @@ def _try_run_v2(
                             _h_lib = _h_cdll
                 except Exception:
                     _h_lib = False
-            _try_run_v2._opt_tp4_hybrid_lib = _h_lib
+                _try_run_v2._opt_tp4_hybrid_lib = _h_lib
         if (
             _h_lib
             and dev.index not in _h_devs
@@ -1203,14 +1267,12 @@ def _try_run_v2(
             and _scales_ok(w2_scale, 128) is True
         ):
             _h_e = int(w1.size(0))
-            _h_mid_min = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128"))
-            _h_min_m = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128"))
-            if _h_mid_min <= M < _h_min_m:
-                _h_thresh = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_THRESH", "8"))
-                _h_bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_BM", "16"))
+            if _h_mid_raw > 0 and _h_mid_raw <= M < _h_min_m:
+                _h_thresh = _h_env_int("VLLM_OPT_TP4_HYBRID_MID_THRESH", 8)
+                _h_bm = _h_env_int("VLLM_OPT_TP4_HYBRID_MID_BM", 16)
             else:
-                _h_thresh = int(os.environ.get("VLLM_OPT_TP4_HYBRID_THRESH", "8"))
-                _h_bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_BM", "16"))
+                _h_thresh = _h_env_int("VLLM_OPT_TP4_HYBRID_THRESH", 8)
+                _h_bm = _h_env_int("VLLM_OPT_TP4_HYBRID_BM", 16)
             if _h_bm not in (16, 32):
                 _h_bm = 16
             _h_tid = (
@@ -1229,23 +1291,34 @@ def _try_run_v2(
             _h_e_lg = torch.empty(_h_max_lg, dtype=torch.int32, device=dev)
             _h_n_lg = torch.empty(1, dtype=torch.int32, device=dev)
             _h_main = torch.cuda.current_stream(dev)
-            _h_rc = int(_h_lib.sm80_align_hybrid_tp4(
-                _h_tid.data_ptr(), int(slots), _h_e, _h_thresh, 8, _h_bm,
-                _h_s_sm.data_ptr(), _h_e_sm.data_ptr(), _h_n_sm.data_ptr(),
-                _h_s_lg.data_ptr(), _h_e_lg.data_ptr(), _h_n_lg.data_ptr(),
-                _h_main.cuda_stream,
-            ))
+            with torch.cuda.device(dev):
+                _h_rc = int(_h_lib.sm80_align_hybrid_tp4(
+                    _h_tid.data_ptr(), int(slots), _h_e, _h_thresh, 8, _h_bm,
+                    _h_s_sm.data_ptr(), _h_e_sm.data_ptr(), _h_n_sm.data_ptr(),
+                    _h_s_lg.data_ptr(), _h_e_lg.data_ptr(), _h_n_lg.data_ptr(),
+                    _h_main.cuda_stream,
+                ))
             if _h_rc == 0:
                 _h_mid = intermediate_cache2.reshape(-1)[: slots * ni].view(slots, ni)
                 _h_out = intermediate_cache13.reshape(-1)[: slots * _K].view(slots, _K)
                 _h_tw = topk_weights.view(-1)
+                _h_tw_w2 = (
+                    _h_tw if mul_topk_weights_in_gemm2
+                    else torch.empty(0, dtype=torch.float32, device=dev)
+                )
+                _h_mul_tw = 1 if mul_topk_weights_in_gemm2 else 0
+                _h_tw_ptr = _h_tw.data_ptr() if mul_topk_weights_in_gemm2 else 0
                 _h_w1s = w1_scale.view(torch.uint8)
                 _h_w2s = w2_scale.view(torch.uint8)
                 _h_w13_cfg, _h_w13_ks = _tp4_w13_cfg(M, dq, True)
                 _h_w2_cfg = _tp4_w2_cfg(M)
-                _h_part = torch.empty(
-                    max(int(_h_w13_ks), 1) * slots * 2 * ni,
-                    dtype=torch.float32, device=dev,
+                _h_part = (
+                    torch.empty(1, dtype=torch.float32, device=dev)
+                    if _h_w13_ks <= 1
+                    else torch.empty(
+                        max(int(_h_w13_ks), 1) * slots * 2 * ni,
+                        dtype=torch.float32, device=dev,
+                    )
                 )
                 _h_dummy = torch.empty(0, dtype=torch.bfloat16, device=dev)
                 _h_use_conc = (
@@ -1288,7 +1361,7 @@ def _try_run_v2(
                     _h_s_sm,
                     _h_e_sm,
                     _h_n_sm,
-                    _h_tw,
+                    _h_tw_w2,
                     topk,
                     slots,
                     ni,
@@ -1336,12 +1409,12 @@ def _try_run_v2(
                                 _h_s_lg.data_ptr(),
                                 _h_e_lg.data_ptr(),
                                 _h_n_lg.data_ptr(),
-                                _h_tw.data_ptr(),
+                                _h_tw_ptr,
                                 int(M),
                                 int(_K),
                                 int(ni),
                                 int(topk),
-                                1,
+                                _h_mul_tw,
                                 int(_h_bm),
                                 int(_h_max_lg),
                                 int(_h_e),
@@ -1357,70 +1430,82 @@ def _try_run_v2(
                         ):
                             _t.record_stream(_h_aux)
                 else:
-                    _h_rc = int(_h_lib.opt_mxfp4_bf16tc_w13_swiglu(
-                        hidden_states.data_ptr(),
-                        w1.data_ptr(),
-                        _h_w1s.data_ptr(),
-                        _h_mid.data_ptr(),
-                        _h_s_lg.data_ptr(),
-                        _h_e_lg.data_ptr(),
-                        _h_n_lg.data_ptr(),
-                        int(M),
-                        int(2 * ni),
-                        int(_K),
-                        int(topk),
-                        int(_h_bm),
-                        int(_h_max_lg),
-                        int(_h_e),
-                        1,
-                        float(limit),
-                        _h_main.cuda_stream,
-                    ))
-                    if _h_rc == 0:
-                        _h_rc = int(_h_lib.opt_mxfp4_bf16tc_w2(
+                    with torch.cuda.device(dev):
+                        _h_rc = int(_h_lib.opt_mxfp4_bf16tc_w13_swiglu(
+                            hidden_states.data_ptr(),
+                            w1.data_ptr(),
+                            _h_w1s.data_ptr(),
                             _h_mid.data_ptr(),
-                            w2.data_ptr(),
-                            _h_w2s.data_ptr(),
-                            _h_out.data_ptr(),
                             _h_s_lg.data_ptr(),
                             _h_e_lg.data_ptr(),
                             _h_n_lg.data_ptr(),
-                            _h_tw.data_ptr(),
                             int(M),
+                            int(2 * ni),
                             int(_K),
-                            int(ni),
                             int(topk),
-                            1,
                             int(_h_bm),
                             int(_h_max_lg),
                             int(_h_e),
                             1,
+                            float(limit),
                             _h_main.cuda_stream,
                         ))
+                        if _h_rc == 0:
+                            _h_rc = int(_h_lib.opt_mxfp4_bf16tc_w2(
+                                _h_mid.data_ptr(),
+                                w2.data_ptr(),
+                                _h_w2s.data_ptr(),
+                                _h_out.data_ptr(),
+                                _h_s_lg.data_ptr(),
+                                _h_e_lg.data_ptr(),
+                                _h_n_lg.data_ptr(),
+                                _h_tw_ptr,
+                                int(M),
+                                int(_K),
+                                int(ni),
+                                int(topk),
+                                _h_mul_tw,
+                                int(_h_bm),
+                                int(_h_max_lg),
+                                int(_h_e),
+                                1,
+                                _h_main.cuda_stream,
+                            ))
                 if _h_rc == 0:
-                    if not getattr(_try_run_v2, "_opt_tp4_hybrid_logged", False):
-                        _try_run_v2._opt_tp4_hybrid_logged = True
+                    _h_log_set = getattr(_try_run_v2, "_opt_tp4_hybrid_logged", None)
+                    if not isinstance(_h_log_set, set):
+                        _h_log_set = set()
+                        _try_run_v2._opt_tp4_hybrid_logged = _h_log_set
+                    _h_log_key = (_h_e, bool(mul_topk_weights_in_gemm2))
+                    if _h_log_key not in _h_log_set:
+                        _h_log_set.add(_h_log_key)
                         logger.info(
                             "VLLM_OPT_TP4_HYBRID_MOE ACTIVE: M=%d slots=%d E=%d "
-                            "thresh=%d bm=%d concurrent=%s",
-                            M, slots, _h_e, _h_thresh, _h_bm, _h_use_conc,
+                            "mul_tw=%s thresh=%d bm=%d concurrent=%s",
+                            M, slots, _h_e, bool(mul_topk_weights_in_gemm2),
+                            _h_thresh, _h_bm, _h_use_conc,
                         )
                     # 4. Finalize (fsum) or defer to caller's moe_sum path.
-                    if fsum:
+                    if fsum and mul_topk_weights_in_gemm2:
                         _h_y = (
                             output if output is not None
                             else torch.empty_like(hidden_states)
                         )
                         _h_ms = _h_out.view(M, topk, _K)
-                        if moe_sum is None:
-                            from vllm import _custom_ops as _h_vops
-                            _h_vops.moe_sum(_h_ms, _h_y)
-                        else:
-                            _h_res = moe_sum(_h_ms, _h_y)
-                            if _h_res is not None:
-                                _h_y = _h_res
+                        from vllm import _custom_ops as _h_vops
+                        _h_vops.moe_sum(_h_ms, _h_y)
                         return _h_y, True
                     return _h_out, False
+    # Fail-closed guard: if will_use_hybrid() skipped moe_align_block_size
+    # (sorted_token_ids is None) but the hybrid path declined, build the
+    # block-8 alignment here so execution falls back to native dec2 (NOT Marlin).
+    if sorted_token_ids is None and expert_map is None and ni == 576:
+        from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+            moe_align_block_size as _h_fallback_align,
+        )
+        sorted_token_ids, expert_ids, num_tokens_post_padded = _h_fallback_align(
+            topk_ids, 8, global_e, expert_map, ignore_invalid_experts=True,
+        )
     # >>> OPT_TP4_HYBRID_MOE_END
     # Wave 35a Hybrid small/large MoE path for EP=6 NI=2304 (M >= 192):
     #   - M <= 160 stays on 100% pure native dec2 BM=8 (zero Marlin, zero

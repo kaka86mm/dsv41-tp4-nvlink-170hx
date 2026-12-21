@@ -24,7 +24,15 @@ Env knobs:
   VLLM_OPT_TP4_HYBRID_THRESH=8
   VLLM_OPT_TP4_HYBRID_BM=16|32
   VLLM_OPT_TP4_HYBRID_CONCURRENT=1
+  VLLM_OPT_TP4_HYBRID_MID_MIN_M=128 (<=0 disables the Mid-M bucket)
+  VLLM_OPT_TP4_HYBRID_MID_THRESH=8
+  VLLM_OPT_TP4_HYBRID_MID_BM=16|32
+  VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M=128
   VLLM_OPT_TP4_HYBRID_LIB=/opt/opt20pct/libmxfp4_bf16tc.so
+
+Also injects an idempotent OPT_TP4_HYBRID_WILL_USE marker region into
+`will_use_hybrid()` so `marlin_moe.py` skips the redundant per-layer
+`moe_align_block_size` for eligible Pure TP=4 (expert_map is None) calls.
 """
 
 from __future__ import annotations
@@ -46,11 +54,9 @@ DEFAULT_SRC = str(
         else Path(__file__).resolve().parent.parent / "overlays" / "dsv4_mxfp4_decode.py"
     )
 )
-CU_PATH = (
-    os.path.join(HERE, "mxfp4_bf16tc_sm80.cu")
-    if os.path.isfile(os.path.join(HERE, "mxfp4_bf16tc_sm80.cu"))
-    else os.path.join(os.path.dirname(HERE), "kernels", "mxfp4_bf16tc_sm80.cu")
-)
+CU_PATH = os.path.join(HERE, "mxfp4_bf16tc_sm80.cu")
+if not os.path.isfile(CU_PATH):
+    CU_PATH = os.path.join(HERE, "..", "kernels", "mxfp4_bf16tc_sm80.cu")
 
 BEGIN_MARK = "# <<< OPT_TP4_HYBRID_MOE_BEGIN"
 END_MARK = "# >>> OPT_TP4_HYBRID_MOE_END"
@@ -59,6 +65,13 @@ BEGIN_C13 = "# <<< OPT_TP4_W13_C13_MIN_M_BEGIN"
 END_C13 = "# >>> OPT_TP4_W13_C13_MIN_M_END"
 C13_ANCHOR = "    if M <= 127:\n"
 C13_REPLACEMENT = '    if M < int(os.environ.get("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M", "128")):\n'
+
+BEGIN_WILL_USE = "# <<< OPT_TP4_HYBRID_WILL_USE_BEGIN"
+END_WILL_USE = "# >>> OPT_TP4_HYBRID_WILL_USE_END"
+WILL_USE_ANCHOR = (
+    "    if not (enabled() and hybrid_marlin_enabled()):\n"
+    "        return False\n"
+)
 
 ANCHOR = "    # Wave 35a Hybrid small/large MoE path for EP=6 NI=2304 (M >= 192):"
 
@@ -96,17 +109,22 @@ def render_block() -> str:
     block = r'''    # <<< OPT_TP4_HYBRID_MOE_BEGIN
     # Track #7: Pure TP=4 hybrid hot/cold MoE (fail-closed to native dec2).
     # bias1/bias2 are already guaranteed None by try_run() before _try_run_v2.
+    def _h_env_int(_name, _default):
+        try:
+            _raw = os.environ.get(_name, "")
+            return int(_raw) if _raw.strip() != "" else int(_default)
+        except Exception:
+            return int(_default)
+    _h_min_m = _h_env_int("VLLM_OPT_TP4_HYBRID_MIN_M", 128)
+    _h_mid_raw = _h_env_int("VLLM_OPT_TP4_HYBRID_MID_MIN_M", 128)
+    _h_eff_min = min(_h_min_m, _h_mid_raw) if _h_mid_raw > 0 else _h_min_m
     if (
         os.environ.get("VLLM_OPT_TP4_HYBRID_MOE", "0") == "1"
         and ni == 576
         and expert_map is None
         and limit is not None
-        and mul_topk_weights_in_gemm2
         and dq in (0, 3)
-        and M >= min(
-            int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128")),
-            int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128")),
-        )
+        and M >= _h_eff_min
         and M <= _max_tokens()
         and slots <= 4096
         and 1 <= int(w1.size(0)) <= 512
@@ -131,6 +149,7 @@ def render_block() -> str:
                 import ctypes as _hct
                 _h_path = (
                     os.environ.get("VLLM_OPT_TP4_HYBRID_LIB")
+                    or os.environ.get("OPT_BF16TC_MOE_LIB")
                     or os.environ.get("VLLM_OPT_BF16TC_MOE_LIB")
                     or "/opt/opt20pct/libmxfp4_bf16tc.so"
                 )
@@ -158,7 +177,7 @@ def render_block() -> str:
                             _h_lib = _h_cdll
                 except Exception:
                     _h_lib = False
-            _try_run_v2._opt_tp4_hybrid_lib = _h_lib
+                _try_run_v2._opt_tp4_hybrid_lib = _h_lib
         if (
             _h_lib
             and dev.index not in _h_devs
@@ -178,14 +197,12 @@ def render_block() -> str:
             and _scales_ok(w2_scale, 128) is True
         ):
             _h_e = int(w1.size(0))
-            _h_mid_min = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128"))
-            _h_min_m = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128"))
-            if _h_mid_min <= M < _h_min_m:
-                _h_thresh = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_THRESH", "8"))
-                _h_bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_MID_BM", "16"))
+            if _h_mid_raw > 0 and _h_mid_raw <= M < _h_min_m:
+                _h_thresh = _h_env_int("VLLM_OPT_TP4_HYBRID_MID_THRESH", 8)
+                _h_bm = _h_env_int("VLLM_OPT_TP4_HYBRID_MID_BM", 16)
             else:
-                _h_thresh = int(os.environ.get("VLLM_OPT_TP4_HYBRID_THRESH", "8"))
-                _h_bm = int(os.environ.get("VLLM_OPT_TP4_HYBRID_BM", "16"))
+                _h_thresh = _h_env_int("VLLM_OPT_TP4_HYBRID_THRESH", 8)
+                _h_bm = _h_env_int("VLLM_OPT_TP4_HYBRID_BM", 16)
             if _h_bm not in (16, 32):
                 _h_bm = 16
             _h_tid = (
@@ -204,23 +221,34 @@ def render_block() -> str:
             _h_e_lg = torch.empty(_h_max_lg, dtype=torch.int32, device=dev)
             _h_n_lg = torch.empty(1, dtype=torch.int32, device=dev)
             _h_main = torch.cuda.current_stream(dev)
-            _h_rc = int(_h_lib.sm80_align_hybrid_tp4(
-                _h_tid.data_ptr(), int(slots), _h_e, _h_thresh, 8, _h_bm,
-                _h_s_sm.data_ptr(), _h_e_sm.data_ptr(), _h_n_sm.data_ptr(),
-                _h_s_lg.data_ptr(), _h_e_lg.data_ptr(), _h_n_lg.data_ptr(),
-                _h_main.cuda_stream,
-            ))
+            with torch.cuda.device(dev):
+                _h_rc = int(_h_lib.sm80_align_hybrid_tp4(
+                    _h_tid.data_ptr(), int(slots), _h_e, _h_thresh, 8, _h_bm,
+                    _h_s_sm.data_ptr(), _h_e_sm.data_ptr(), _h_n_sm.data_ptr(),
+                    _h_s_lg.data_ptr(), _h_e_lg.data_ptr(), _h_n_lg.data_ptr(),
+                    _h_main.cuda_stream,
+                ))
             if _h_rc == 0:
                 _h_mid = intermediate_cache2.reshape(-1)[: slots * ni].view(slots, ni)
                 _h_out = intermediate_cache13.reshape(-1)[: slots * _K].view(slots, _K)
                 _h_tw = topk_weights.view(-1)
+                _h_tw_w2 = (
+                    _h_tw if mul_topk_weights_in_gemm2
+                    else torch.empty(0, dtype=torch.float32, device=dev)
+                )
+                _h_mul_tw = 1 if mul_topk_weights_in_gemm2 else 0
+                _h_tw_ptr = _h_tw.data_ptr() if mul_topk_weights_in_gemm2 else 0
                 _h_w1s = w1_scale.view(torch.uint8)
                 _h_w2s = w2_scale.view(torch.uint8)
                 _h_w13_cfg, _h_w13_ks = _tp4_w13_cfg(M, dq, True)
                 _h_w2_cfg = _tp4_w2_cfg(M)
-                _h_part = torch.empty(
-                    max(int(_h_w13_ks), 1) * slots * 2 * ni,
-                    dtype=torch.float32, device=dev,
+                _h_part = (
+                    torch.empty(1, dtype=torch.float32, device=dev)
+                    if _h_w13_ks <= 1
+                    else torch.empty(
+                        max(int(_h_w13_ks), 1) * slots * 2 * ni,
+                        dtype=torch.float32, device=dev,
+                    )
                 )
                 _h_dummy = torch.empty(0, dtype=torch.bfloat16, device=dev)
                 _h_use_conc = (
@@ -263,7 +291,7 @@ def render_block() -> str:
                     _h_s_sm,
                     _h_e_sm,
                     _h_n_sm,
-                    _h_tw,
+                    _h_tw_w2,
                     topk,
                     slots,
                     ni,
@@ -311,12 +339,12 @@ def render_block() -> str:
                                 _h_s_lg.data_ptr(),
                                 _h_e_lg.data_ptr(),
                                 _h_n_lg.data_ptr(),
-                                _h_tw.data_ptr(),
+                                _h_tw_ptr,
                                 int(M),
                                 int(_K),
                                 int(ni),
                                 int(topk),
-                                1,
+                                _h_mul_tw,
                                 int(_h_bm),
                                 int(_h_max_lg),
                                 int(_h_e),
@@ -332,70 +360,82 @@ def render_block() -> str:
                         ):
                             _t.record_stream(_h_aux)
                 else:
-                    _h_rc = int(_h_lib.opt_mxfp4_bf16tc_w13_swiglu(
-                        hidden_states.data_ptr(),
-                        w1.data_ptr(),
-                        _h_w1s.data_ptr(),
-                        _h_mid.data_ptr(),
-                        _h_s_lg.data_ptr(),
-                        _h_e_lg.data_ptr(),
-                        _h_n_lg.data_ptr(),
-                        int(M),
-                        int(2 * ni),
-                        int(_K),
-                        int(topk),
-                        int(_h_bm),
-                        int(_h_max_lg),
-                        int(_h_e),
-                        1,
-                        float(limit),
-                        _h_main.cuda_stream,
-                    ))
-                    if _h_rc == 0:
-                        _h_rc = int(_h_lib.opt_mxfp4_bf16tc_w2(
+                    with torch.cuda.device(dev):
+                        _h_rc = int(_h_lib.opt_mxfp4_bf16tc_w13_swiglu(
+                            hidden_states.data_ptr(),
+                            w1.data_ptr(),
+                            _h_w1s.data_ptr(),
                             _h_mid.data_ptr(),
-                            w2.data_ptr(),
-                            _h_w2s.data_ptr(),
-                            _h_out.data_ptr(),
                             _h_s_lg.data_ptr(),
                             _h_e_lg.data_ptr(),
                             _h_n_lg.data_ptr(),
-                            _h_tw.data_ptr(),
                             int(M),
+                            int(2 * ni),
                             int(_K),
-                            int(ni),
                             int(topk),
-                            1,
                             int(_h_bm),
                             int(_h_max_lg),
                             int(_h_e),
                             1,
+                            float(limit),
                             _h_main.cuda_stream,
                         ))
+                        if _h_rc == 0:
+                            _h_rc = int(_h_lib.opt_mxfp4_bf16tc_w2(
+                                _h_mid.data_ptr(),
+                                w2.data_ptr(),
+                                _h_w2s.data_ptr(),
+                                _h_out.data_ptr(),
+                                _h_s_lg.data_ptr(),
+                                _h_e_lg.data_ptr(),
+                                _h_n_lg.data_ptr(),
+                                _h_tw_ptr,
+                                int(M),
+                                int(_K),
+                                int(ni),
+                                int(topk),
+                                _h_mul_tw,
+                                int(_h_bm),
+                                int(_h_max_lg),
+                                int(_h_e),
+                                1,
+                                _h_main.cuda_stream,
+                            ))
                 if _h_rc == 0:
-                    if not getattr(_try_run_v2, "_opt_tp4_hybrid_logged", False):
-                        _try_run_v2._opt_tp4_hybrid_logged = True
+                    _h_log_set = getattr(_try_run_v2, "_opt_tp4_hybrid_logged", None)
+                    if not isinstance(_h_log_set, set):
+                        _h_log_set = set()
+                        _try_run_v2._opt_tp4_hybrid_logged = _h_log_set
+                    _h_log_key = (_h_e, bool(mul_topk_weights_in_gemm2))
+                    if _h_log_key not in _h_log_set:
+                        _h_log_set.add(_h_log_key)
                         logger.info(
                             "VLLM_OPT_TP4_HYBRID_MOE ACTIVE: M=%d slots=%d E=%d "
-                            "thresh=%d bm=%d concurrent=%s",
-                            M, slots, _h_e, _h_thresh, _h_bm, _h_use_conc,
+                            "mul_tw=%s thresh=%d bm=%d concurrent=%s",
+                            M, slots, _h_e, bool(mul_topk_weights_in_gemm2),
+                            _h_thresh, _h_bm, _h_use_conc,
                         )
                     # 4. Finalize (fsum) or defer to caller's moe_sum path.
-                    if fsum:
+                    if fsum and mul_topk_weights_in_gemm2:
                         _h_y = (
                             output if output is not None
                             else torch.empty_like(hidden_states)
                         )
                         _h_ms = _h_out.view(M, topk, _K)
-                        if moe_sum is None:
-                            from vllm import _custom_ops as _h_vops
-                            _h_vops.moe_sum(_h_ms, _h_y)
-                        else:
-                            _h_res = moe_sum(_h_ms, _h_y)
-                            if _h_res is not None:
-                                _h_y = _h_res
+                        from vllm import _custom_ops as _h_vops
+                        _h_vops.moe_sum(_h_ms, _h_y)
                         return _h_y, True
                     return _h_out, False
+    # Fail-closed guard: if will_use_hybrid() skipped moe_align_block_size
+    # (sorted_token_ids is None) but the hybrid path declined, build the
+    # block-8 alignment here so execution falls back to native dec2 (NOT Marlin).
+    if sorted_token_ids is None and expert_map is None and ni == 576:
+        from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+            moe_align_block_size as _h_fallback_align,
+        )
+        sorted_token_ids, expert_ids, num_tokens_post_padded = _h_fallback_align(
+            topk_ids, 8, global_e, expert_map, ignore_invalid_experts=True,
+        )
     # >>> OPT_TP4_HYBRID_MOE_END
 '''
     return (
@@ -468,6 +508,98 @@ def revert_c13_block(text: str) -> tuple[str | None, str]:
     end_eol = len(text) if end_eol == -1 else end_eol + 1
     line_start = text.rfind("\n", 0, begin) + 1
     return text[:line_start] + C13_ANCHOR + text[end_eol:], "reverted"
+
+def render_will_use_block() -> str:
+    block = r'''    # <<< OPT_TP4_HYBRID_WILL_USE_BEGIN
+    # Pure TP=4 (expert_map is None) fast pre-check: lets marlin_moe.py skip
+    # the redundant moe_align_block_size before the hybrid dec2 path.
+    if (
+        enabled()
+        and expert_map is None
+        and os.environ.get("VLLM_OPT_TP4_HYBRID_MOE", "0") == "1"
+    ):
+        def _h_env_int(_n, _d):
+            try:
+                _v = os.environ.get(_n, "")
+                return int(_v) if _v.strip() != "" else int(_d)
+            except Exception:
+                return int(_d)
+        _h_min_m = _h_env_int("VLLM_OPT_TP4_HYBRID_MIN_M", 128)
+        _h_mid_raw = _h_env_int("VLLM_OPT_TP4_HYBRID_MID_MIN_M", 128)
+        _h_eff_min = min(_h_min_m, _h_mid_raw) if _h_mid_raw > 0 else _h_min_m
+        _h_M, _h_K = hidden_states.shape
+        _h_ni = w2.size(1) * 16
+        _h_slots = _h_M * topk_ids.size(1)
+        _h_E = int(w1.size(0))
+        _h_lib = getattr(_try_run_v2, "_opt_tp4_hybrid_lib", None)
+        _h_path = (
+            os.environ.get("VLLM_OPT_TP4_HYBRID_LIB")
+            or os.environ.get("OPT_BF16TC_MOE_LIB")
+            or os.environ.get("VLLM_OPT_BF16TC_MOE_LIB")
+            or "/opt/opt20pct/libmxfp4_bf16tc.so"
+        )
+        _h_lib_ok = (
+            _h_lib is not False
+            and (_h_lib is not None or os.path.isfile(_h_path))
+        )
+        _h_stypes = None
+        try:
+            from vllm.scalar_type import scalar_types as _h_stypes
+        except Exception:
+            _h_stypes = None
+        if (
+            _h_lib_ok
+            and _h_K == _K
+            and _h_ni == 576
+            and _h_M >= _h_eff_min
+            and _h_M <= _max_tokens()
+            and _h_slots <= 4096
+            and 1 <= _h_E <= 512
+            and w1.dtype == torch.int32
+            and w2.dtype == torch.int32
+            and tuple(w1.shape) == (_h_E, _K // 16, 4 * _h_ni)
+            and tuple(w2.shape) == (_h_E, _h_ni // 16, 2 * _K)
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.is_cuda
+            and _h_stypes is not None
+            and quant_type == _h_stypes.float4_e2m1f
+            and torch.cuda.get_device_capability(hidden_states.device) == (8, 0)
+            and _ops2() is not None
+        ):
+            return True
+    # >>> OPT_TP4_HYBRID_WILL_USE_END
+'''
+    return block
+
+
+def apply_will_use_block(text: str, block: str) -> tuple[str | None, str]:
+    begin = text.find(BEGIN_WILL_USE)
+    if begin != -1:
+        end = text.find(END_WILL_USE, begin)
+        if end == -1:
+            raise SystemExit(f"[FAIL] {BEGIN_WILL_USE!r} without matching END marker")
+        end_eol = text.find("\n", end)
+        end_eol = len(text) if end_eol == -1 else end_eol + 1
+        line_start = text.rfind("\n", 0, begin) + 1
+        out = text[:line_start] + block + text[end_eol:]
+        return (None if out == text else out), "upgrade"
+    n = text.count(WILL_USE_ANCHOR)
+    if n != 1:
+        raise SystemExit(f"[FAIL] will_use_hybrid anchor matched {n}x (expected 1)")
+    return text.replace(WILL_USE_ANCHOR, block + WILL_USE_ANCHOR, 1), "apply"
+
+
+def revert_will_use_block(text: str) -> tuple[str | None, str]:
+    begin = text.find(BEGIN_WILL_USE)
+    if begin == -1:
+        return None, "absent"
+    end = text.find(END_WILL_USE, begin)
+    if end == -1:
+        raise SystemExit(f"[FAIL] {BEGIN_WILL_USE!r} without matching END marker")
+    end_eol = text.find("\n", end)
+    end_eol = len(text) if end_eol == -1 else end_eol + 1
+    line_start = text.rfind("\n", 0, begin) + 1
+    return text[:line_start] + text[end_eol:], "reverted"
 
 def _write_atomic(path: str, text: str) -> None:
     parent = os.path.dirname(os.path.abspath(path))
@@ -553,9 +685,13 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
     rev_init, _ = revert_block(orig_raw)
     base_raw = rev_init if rev_init is not None else orig_raw
     rev_c13, _ = revert_c13_block(base_raw)
-    orig = rev_c13 if rev_c13 is not None else base_raw
+    base_c13 = rev_c13 if rev_c13 is not None else base_raw
+    rev_wu, _ = revert_will_use_block(base_c13)
+    orig = rev_wu if rev_wu is not None else base_c13
     block = render_block()
     c13_block = render_c13_block()
+    wu_block = render_will_use_block()
+    patched_full = None
 
     # 1. Apply / idempotent rerun / check semantics on a temp copy.
     with tempfile.TemporaryDirectory(prefix="tp4hyb_test_") as td:
@@ -572,17 +708,12 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         new_text2, status2 = apply_block(patched, block)
         check(new_text2 is None and status2 == "upgrade",
               "second apply must be idempotent (no-op)")
-        # Applying to the already patched text is byte-identical.
         check(patched == new_text, "patched file drifted")
-        # py_compile of patched copy (also done by _write_atomic).
         py_compile.compile(path, cfile=os.path.join(td, "y.pyc"), doraise=True)
-        # Simulate --check: current block matches rendered block.
         check(block in patched, "--check block mismatch")
         check(patched.find(BEGIN_MARK) < patched.find(END_MARK), "marker order")
-        # Revert restores original bytes.
         rev, rstatus = revert_block(patched)
         check(rstatus == "reverted" and rev == orig, "revert not byte-identical")
-        # Dry-run path must not write.
         before = open(path, "r", encoding="utf-8").read()
         check(apply_block(before, block)[0] is None, "dry-run status mismatch")
         # Second marker region: c13 crossover env patch apply/idempotent/revert.
@@ -601,25 +732,52 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         c13_rev, c13_rstatus = revert_c13_block(c13_new)
         check(c13_rstatus == "reverted" and c13_rev == patched,
               "c13 revert not byte-identical")
+        # Third marker region: will_use_hybrid pure-TP4 skip-align pre-check.
+        wu_new, wu_status = apply_will_use_block(c13_new, wu_block)
+        check(wu_status == "apply" and wu_new is not None,
+              "will_use block initial apply failed")
+        check(BEGIN_WILL_USE in wu_new and END_WILL_USE in wu_new,
+              "will_use markers missing")
+        idx_wu = wu_new.find(BEGIN_WILL_USE)
+        idx_em = wu_new.find("    if expert_map is None:\n        return False\n")
+        check(0 <= idx_wu < idx_em,
+              "will_use block must be placed before expert_map check")
+        wu_new2, wu_status2 = apply_will_use_block(wu_new, wu_block)
+        check(wu_new2 is None and wu_status2 == "upgrade",
+              "will_use second apply must be idempotent")
+        _write_atomic(path, wu_new)
+        py_compile.compile(path, cfile=os.path.join(td, "wu.pyc"), doraise=True)
+        wu_rev, wu_rstatus = revert_will_use_block(wu_new)
+        check(wu_rstatus == "reverted" and wu_rev == c13_new,
+              "will_use revert not byte-identical")
+        patched_full = wu_new
 
     # 2. Guard / env checks inside injected block.
     for tok in (
         'os.environ.get("VLLM_OPT_TP4_HYBRID_MOE", "0") == "1"',
-        'os.environ.get("VLLM_OPT_TP4_HYBRID_MIN_M", "128")',
-        'os.environ.get("VLLM_OPT_TP4_HYBRID_THRESH", "8")',
-        'os.environ.get("VLLM_OPT_TP4_HYBRID_BM", "16")',
-        'os.environ.get("VLLM_OPT_TP4_HYBRID_MID_MIN_M", "128")',
-        'os.environ.get("VLLM_OPT_TP4_HYBRID_MID_THRESH", "8")',
-        'os.environ.get("VLLM_OPT_TP4_HYBRID_MID_BM", "16")',
-        "_h_mid_min <= M < _h_min_m",
+        "def _h_env_int(_name, _default):",
+        "_h_min_m = _h_env_int(\"VLLM_OPT_TP4_HYBRID_MIN_M\", 128)",
+        "_h_mid_raw = _h_env_int(\"VLLM_OPT_TP4_HYBRID_MID_MIN_M\", 128)",
+        "_h_eff_min = min(_h_min_m, _h_mid_raw) if _h_mid_raw > 0 else _h_min_m",
+        "_h_mid_raw > 0 and _h_mid_raw <= M < _h_min_m",
+        '_h_env_int("VLLM_OPT_TP4_HYBRID_THRESH", 8)',
+        '_h_env_int("VLLM_OPT_TP4_HYBRID_BM", 16)',
+        '_h_env_int("VLLM_OPT_TP4_HYBRID_MID_THRESH", 8)',
+        '_h_env_int("VLLM_OPT_TP4_HYBRID_MID_BM", 16)',
         'os.environ.get("VLLM_OPT_TP4_HYBRID_CONCURRENT", "1")',
+        'os.environ.get("OPT_BF16TC_MOE_LIB")',
+        'os.environ.get("VLLM_OPT_BF16TC_MOE_LIB")',
         "ni == 576",
         "expert_map is None",
         "limit is not None",
+        "M >= _h_eff_min",
         "slots <= 4096",
         "1 <= int(w1.size(0)) <= 512",
         "dq in (0, 3)",
         "mul_topk_weights_in_gemm2",
+        "_h_tw_w2",
+        "_h_mul_tw = 1 if mul_topk_weights_in_gemm2 else 0",
+        "_h_fallback_align",
         "M <= _max_tokens()",
         "_scales_ok(w1_scale, 128) is True",
         "_scales_ok(w2_scale, 128) is True",
@@ -627,18 +785,24 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         "topk_weights.is_contiguous()",
         "_h_max_lg_e = min(_h_e, slots // max(_h_thresh + 1, 1))",
         "_h_max_lg = (slots + _h_max_lg_e * (_h_bm - 1)) // _h_bm + 2",
+        "with torch.cuda.device(dev):",
         "sm80_align_hybrid_tp4(",
         "opt_mxfp4_bf16tc_w13_swiglu(",
         "opt_mxfp4_bf16tc_w2(",
         "opt_mxfp4_bf16tc_init()",
+        "torch.empty(1, dtype=torch.float32, device=dev)",
         "ev_start.record(",
         "ev_done.record(",
         "_h_main.wait_event(ev_done)",
+        "_h_vops.moe_sum(_h_ms, _h_y)",
         "return _h_y, True",
         "return _h_out, False",
     ):
         check(tok in block, f"missing guard/ABI token in block: {tok}")
-    # Zero host sync inside injected block (no GPU->CPU scalar reads).
+    check("if moe_sum is None:" not in block,
+          "fsum path must not branch on 4-arg moe_sum callable")
+    check("_h_res = moe_sum(_h_ms, _h_y)" not in block,
+          "fsum path must never call moe_sum with 2 args")
     for bad in (".item()", ".cpu()", ".tolist()", "synchronize("):
         check(bad not in block, f"host-sync token {bad!r} in block")
 
@@ -690,6 +854,8 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
               "cli apply did not insert markers")
         check(BEGIN_C13 in patched_cli and END_C13 in patched_cli,
               "cli apply did not insert c13 markers")
+        check(BEGIN_WILL_USE in patched_cli and END_WILL_USE in patched_cli,
+              "cli apply did not insert will_use markers")
         check("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M" in patched_cli,
               "cli apply missing c13 env knob")
         r = run_cli("--check")
@@ -702,13 +868,608 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         check(open(src_copy, encoding="utf-8").read() == orig,
               "cli --revert not byte-identical")
 
+    # 4. Mid-M bucket selection + MID_MIN_M<=0 disable semantics.
+    _REGIME_KEYS = (
+        "VLLM_OPT_TP4_HYBRID_MIN_M", "VLLM_OPT_TP4_HYBRID_THRESH",
+        "VLLM_OPT_TP4_HYBRID_BM", "VLLM_OPT_TP4_HYBRID_MID_MIN_M",
+        "VLLM_OPT_TP4_HYBRID_MID_THRESH", "VLLM_OPT_TP4_HYBRID_MID_BM",
+    )
+
+    def _env_int(name, default):
+        try:
+            raw = os.environ.get(name, "")
+            return int(raw) if raw.strip() != "" else int(default)
+        except Exception:
+            return int(default)
+
+    def _simulate_regime(M, env):
+        saved = {k: os.environ.get(k) for k in _REGIME_KEYS}
+        try:
+            for k in _REGIME_KEYS:
+                os.environ.pop(k, None)
+            for k, v in env.items():
+                os.environ[k] = str(v)
+            min_m = _env_int("VLLM_OPT_TP4_HYBRID_MIN_M", 128)
+            mid_raw = _env_int("VLLM_OPT_TP4_HYBRID_MID_MIN_M", 128)
+            eff_min = min(min_m, mid_raw) if mid_raw > 0 else min_m
+            if M < eff_min:
+                return None
+            if mid_raw > 0 and mid_raw <= M < min_m:
+                th = _env_int("VLLM_OPT_TP4_HYBRID_MID_THRESH", 8)
+                bm = _env_int("VLLM_OPT_TP4_HYBRID_MID_BM", 16)
+            else:
+                th = _env_int("VLLM_OPT_TP4_HYBRID_THRESH", 8)
+                bm = _env_int("VLLM_OPT_TP4_HYBRID_BM", 16)
+            if bm not in (16, 32):
+                bm = 16
+            return (th, bm)
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    try:
+        check(_simulate_regime(96, {}) is None,
+              "mid-M must be disabled by default (MID_MIN_M=128)")
+        check(_simulate_regime(128, {}) == (8, 16),
+              "high-M default regime mismatch")
+        check(_simulate_regime(48, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 64}) is None,
+              "M=48 must be below MID_MIN_M=64")
+        for M in (64, 80, 96, 112, 127):
+            check(_simulate_regime(M, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 64}) == (8, 16),
+                  f"mid-M default bucket mismatch at M={M}")
+            check(_simulate_regime(M, {
+                "VLLM_OPT_TP4_HYBRID_MID_MIN_M": 64,
+                "VLLM_OPT_TP4_HYBRID_MID_THRESH": 12,
+                "VLLM_OPT_TP4_HYBRID_MID_BM": 32,
+                "VLLM_OPT_TP4_HYBRID_THRESH": 16,
+                "VLLM_OPT_TP4_HYBRID_BM": 32,
+            }) == (12, 32), f"mid-M custom bucket mismatch at M={M}")
+        check(_simulate_regime(128, {
+            "VLLM_OPT_TP4_HYBRID_MID_MIN_M": 64,
+            "VLLM_OPT_TP4_HYBRID_THRESH": 16,
+            "VLLM_OPT_TP4_HYBRID_BM": 32,
+        }) == (16, 32), "high-M custom bucket mismatch")
+        check(_simulate_regime(96, {
+            "VLLM_OPT_TP4_HYBRID_MID_MIN_M": 80,
+            "VLLM_OPT_TP4_HYBRID_MID_BM": 64,
+        }) == (8, 16), "invalid mid-M BM must fall back to 16")
+        check(_simulate_regime(80, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 80}) == (8, 16),
+              "mid-M boundary M=80 should be active")
+        check(_simulate_regime(64, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 80}) is None,
+              "M=64 should be inactive when MID_MIN_M=80")
+        # MID_MIN_M <= 0 disables the Mid-M bucket (rollback toggle).
+        check(_simulate_regime(80, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 0}) is None,
+              "MID_MIN_M=0 must disable Mid-M at M=80")
+        check(_simulate_regime(96, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 0}) is None,
+              "MID_MIN_M=0 must disable Mid-M at M=96")
+        check(_simulate_regime(128, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": 0}) == (8, 16),
+              "MID_MIN_M=0 must still allow M=128 high-M regime")
+        check(_simulate_regime(96, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": ""}) is None,
+              "empty MID_MIN_M must fall back to default 128")
+        check(_simulate_regime(96, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": "   "}) is None,
+              "whitespace MID_MIN_M must fall back to default 128")
+        check(_simulate_regime(96, {"VLLM_OPT_TP4_HYBRID_MID_MIN_M": " 64 "}) == (8, 16),
+              "padded MID_MIN_M must parse cleanly")
+    except Exception as exc:
+        check(False, f"mid-M regime simulation failed: {exc}")
+    for tok in (
+        "_h_eff_min = min(_h_min_m, _h_mid_raw) if _h_mid_raw > 0 else _h_min_m",
+        "M >= _h_eff_min",
+        "_h_mid_raw > 0 and _h_mid_raw <= M < _h_min_m",
+    ):
+        check(tok in render_block(), f"hybrid block missing mid-M token: {tok}")
+
+    try:
+        check(patched_full is not None, "missing patched hybrid source for c13 test")
+        if patched_full is not None:
+            mf = re.search(
+                r"(?ms)^(def _tp4_w13_cfg\(.*?)(?=^def _tp4_w2_cfg\()",
+                patched_full,
+            )
+            check(mf is not None, "could not extract _tp4_w13_cfg from patched source")
+            if mf is not None:
+                func_src = mf.group(1)
+                check("if M <= 127:" not in func_src,
+                      "c13 patch did not replace literal M <= 127")
+                ns = {"os": os}
+                exec(func_src, ns)
+                w13_cfg = ns["_tp4_w13_cfg"]
+                saved = {k: os.environ.get(k) for k in (
+                    "VLLM_DSV4_MXFP4_TP4_W13_CFG",
+                    "VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M",
+                )}
+                try:
+                    os.environ.pop("VLLM_DSV4_MXFP4_TP4_W13_CFG", None)
+                    os.environ.pop("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M", None)
+                    for M in (64, 80, 96, 112):
+                        check(w13_cfg(M, 0, True) == (1, 2),
+                              f"default c13 crossover should keep c1 at M={M}")
+                    check(w13_cfg(128, 0, True) == (13, 1),
+                          "default c13 crossover should select c13 at M=128")
+                    os.environ["VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M"] = "64"
+                    for M in (64, 80, 96, 112, 128):
+                        check(w13_cfg(M, 0, True) == (13, 1),
+                              f"C13_MIN_M=64 should select c13 at M={M}")
+                    os.environ["VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M"] = "96"
+                    for M in (64, 80):
+                        check(w13_cfg(M, 0, True) == (1, 2),
+                              f"C13_MIN_M=96 should keep c1 at M={M}")
+                    for M in (96, 112, 128):
+                        check(w13_cfg(M, 0, True) == (13, 1),
+                              f"C13_MIN_M=96 should select c13 at M={M}")
+                finally:
+                    for k, v in saved.items():
+                        if v is None:
+                            os.environ.pop(k, None)
+                        else:
+                            os.environ[k] = v
+    except Exception as exc:
+        check(False, f"c13 crossover exec test failed: {exc}")
+
+    # 5. Functional will_use_hybrid / fsum / capture-poisoning tests.
+    if patched_full is not None:
+        import types
+        import contextlib
+
+        class _DType:
+            def __init__(self, name):
+                self.name = name
+
+            def __repr__(self):
+                return self.name
+
+        T_INT32 = _DType("int32")
+        T_BF16 = _DType("bfloat16")
+        T_F32 = _DType("float32")
+        T_U8 = _DType("uint8")
+
+        class _FakeTensor:
+            def __init__(self, shape, dtype, ptr=1000, contiguous=True):
+                self.shape = tuple(shape)
+                self.dtype = dtype
+                self._ptr = ptr
+                self._contiguous = contiguous
+
+            def size(self, dim=None):
+                return self.shape if dim is None else self.shape[dim]
+
+            def is_contiguous(self):
+                return self._contiguous
+
+            def data_ptr(self):
+                return self._ptr
+
+            def reshape(self, *shape):
+                sh = tuple(shape)
+                if sh == (-1,):
+                    n = 1
+                    for d in self.shape:
+                        n *= d
+                    sh = (n,)
+                return _FakeTensor(sh, self.dtype, self._ptr, self._contiguous)
+
+            def view(self, *shape):
+                if len(shape) == 1 and isinstance(shape[0], _DType):
+                    return _FakeTensor(self.shape, shape[0], self._ptr, self._contiguous)
+                return _FakeTensor(tuple(shape), self.dtype, self._ptr, self._contiguous)
+
+            def __getitem__(self, item):
+                return self
+
+        class _NullCtx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+        def _make_fake_torch(capturing, empty_calls=None):
+            def _empty(*args, **kw):
+                if len(args) == 1 and isinstance(args[0], int):
+                    shape = (args[0],)
+                else:
+                    shape = tuple(a for a in args if isinstance(a, int))
+                if empty_calls is not None:
+                    empty_calls.append(shape)
+                return _FakeTensor(shape, kw.get("dtype", T_BF16))
+            fake_cuda = types.SimpleNamespace(
+                is_current_stream_capturing=lambda: bool(capturing()),
+                device=lambda dev: _NullCtx(),
+                current_stream=lambda dev: types.SimpleNamespace(cuda_stream=777),
+                stream=lambda aux: _NullCtx(),
+                get_device_capability=lambda dev: (8, 0),
+            )
+            return types.SimpleNamespace(
+                int32=T_INT32, bfloat16=T_BF16, float32=T_F32, uint8=T_U8,
+                empty=_empty,
+                empty_like=lambda t: _FakeTensor(t.shape, t.dtype),
+                cuda=fake_cuda,
+            )
+
+        def _install_fake_vllm(custom_calls, align_calls=None):
+            mod_vllm = types.ModuleType("vllm")
+            mod_st = types.ModuleType("vllm.scalar_type")
+
+            class _ScalarTypes:
+                float4_e2m1f = object()
+
+            mod_st.scalar_types = _ScalarTypes
+            mod_ops = types.ModuleType("vllm._custom_ops")
+
+            def _moe_sum(a, b):
+                custom_calls.append((a, b))
+
+            mod_ops.moe_sum = _moe_sum
+            mod_me = types.ModuleType("vllm.model_executor")
+            mod_ly = types.ModuleType("vllm.model_executor.layers")
+            mod_fm = types.ModuleType("vllm.model_executor.layers.fused_moe")
+            mod_ma = types.ModuleType(
+                "vllm.model_executor.layers.fused_moe.moe_align_block_size"
+            )
+
+            def _fake_align(topk_ids, bs, global_e, expert_map, ignore_invalid_experts=True):
+                if align_calls is not None:
+                    align_calls.append((bs, global_e, ignore_invalid_experts))
+                return ("s_fb", "e_fb", "n_fb")
+
+            mod_ma.moe_align_block_size = _fake_align
+            mod_vllm.scalar_type = mod_st
+            mod_vllm._custom_ops = mod_ops
+            mod_names = (
+                "vllm",
+                "vllm.scalar_type",
+                "vllm._custom_ops",
+                "vllm.model_executor",
+                "vllm.model_executor.layers",
+                "vllm.model_executor.layers.fused_moe",
+                "vllm.model_executor.layers.fused_moe.moe_align_block_size",
+            )
+            saved = {k: sys.modules.get(k) for k in mod_names}
+            sys.modules["vllm"] = mod_vllm
+            sys.modules["vllm.scalar_type"] = mod_st
+            sys.modules["vllm._custom_ops"] = mod_ops
+            sys.modules["vllm.model_executor"] = mod_me
+            sys.modules["vllm.model_executor.layers"] = mod_ly
+            sys.modules["vllm.model_executor.layers.fused_moe"] = mod_fm
+            sys.modules[
+                "vllm.model_executor.layers.fused_moe.moe_align_block_size"
+            ] = mod_ma
+            return _ScalarTypes, saved
+
+        def _restore_modules(saved):
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+        _FUNC_ENV_KEYS = (
+            "VLLM_OPT_TP4_HYBRID_MOE", "VLLM_OPT_TP4_HYBRID_MIN_M",
+            "VLLM_OPT_TP4_HYBRID_MID_MIN_M", "VLLM_OPT_TP4_HYBRID_LIB",
+            "OPT_BF16TC_MOE_LIB", "VLLM_OPT_BF16TC_MOE_LIB",
+            "VLLM_OPT_TP4_HYBRID_CONCURRENT",
+            "VLLM_OPT_TP4_HYBRID_THRESH", "VLLM_OPT_TP4_HYBRID_BM",
+            "VLLM_OPT_TP4_HYBRID_MID_THRESH", "VLLM_OPT_TP4_HYBRID_MID_BM",
+        )
+
+        @contextlib.contextmanager
+        def _temp_env(env):
+            saved = {k: os.environ.get(k) for k in _FUNC_ENV_KEYS}
+            try:
+                for k in _FUNC_ENV_KEYS:
+                    os.environ.pop(k, None)
+                for k, v in env.items():
+                    os.environ[k] = str(v)
+                yield
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        # 5a. will_use_hybrid pure-TP4 behavior with mocked tensors.
+        try:
+            m_wu = re.search(
+                r"(?ms)^(def will_use_hybrid\(.*?)(?=^def try_run\()",
+                patched_full,
+            )
+            check(m_wu is not None, "could not extract will_use_hybrid")
+            if m_wu is not None:
+                _, saved_mods = _install_fake_vllm([])
+                try:
+                    wu_ns = {
+                        "os": os,
+                        "torch": _make_fake_torch(lambda: False),
+                        "enabled": lambda: True,
+                        "hybrid_marlin_enabled": lambda: False,
+                        "_K": 5120,
+                        "_max_tokens": lambda: 192,
+                        "_ops2": lambda: object(),
+                        "_try_run_v2": types.SimpleNamespace(_opt_tp4_hybrid_lib=None),
+                    }
+                    exec(m_wu.group(1), wu_ns)
+                    wu = wu_ns["will_use_hybrid"]
+                    qt = sys.modules["vllm.scalar_type"].scalar_types.float4_e2m1f
+                    E, topk = 384, 6
+
+                    def _mk_wu(M, quant_type=qt):
+                        x = _FakeTensor((M, 5120), T_BF16)
+                        x.is_cuda = True
+                        x.device = 0
+                        w1 = _FakeTensor((E, 5120 // 16, 4 * 576), T_INT32)
+                        w2 = _FakeTensor((E, 576 // 16, 2 * 5120), T_INT32)
+                        tids = _FakeTensor((M, topk), T_INT32)
+                        return wu(x, w1, w2, tids, quant_type, None, None)
+
+                    with _temp_env({
+                        "VLLM_OPT_TP4_HYBRID_MOE": "1",
+                        "VLLM_OPT_TP4_HYBRID_LIB": os.path.abspath(__file__),
+                        "VLLM_OPT_TP4_HYBRID_MID_MIN_M": "80",
+                    }):
+                        for M in (80, 96, 128, 192):
+                            check(_mk_wu(M) is True,
+                                  f"will_use_hybrid expected True for Pure TP=4 M={M}")
+                        check(_mk_wu(64) is False,
+                              "will_use_hybrid expected False for Pure TP=4 M=64")
+                        check(_mk_wu(193) is False,
+                              "will_use_hybrid expected False for M>max_tokens")
+                    with _temp_env({
+                        "VLLM_OPT_TP4_HYBRID_MOE": "1",
+                        "VLLM_OPT_TP4_HYBRID_LIB": os.path.abspath(__file__),
+                        "VLLM_OPT_TP4_HYBRID_MID_MIN_M": "0",
+                    }):
+                        check(_mk_wu(96) is False,
+                              "MID_MIN_M=0 must make will_use_hybrid False at M=96")
+                        check(_mk_wu(128) is True,
+                              "MID_MIN_M=0 must keep will_use_hybrid True at M=128")
+                finally:
+                    _restore_modules(saved_mods)
+        except Exception as exc:
+            check(False, f"will_use_hybrid functional test failed: {exc}")
+
+        # Extract the injected _try_run_v2 block for direct behavior tests.
+        m_blk = re.search(
+            re.escape(BEGIN_MARK) + r".*?" + re.escape(END_MARK),
+            patched_full, re.S,
+        )
+        check(m_blk is not None, "could not extract hybrid block source")
+        if m_blk is not None:
+            sim_src = (
+                "def _sim(sorted_token_ids=None, expert_ids=None, num_tokens_post_padded=None):\n"
+                + m_blk.group(0) + "\n"
+            )
+
+            def _sim_globals(torch_obj, try_run_obj, custom_calls,
+                             lib=None, extra=None):
+                gemm_calls = []
+                g = {
+                    "os": os,
+                    "torch": torch_obj,
+                    "logger": types.SimpleNamespace(info=lambda *a, **k: None),
+                    "M": 128,
+                    "topk": 6,
+                    "slots": 768,
+                    "ni": 576,
+                    "dev": types.SimpleNamespace(index=0),
+                    "dq": 0,
+                    "limit": 10.0,
+                    "expert_map": None,
+                    "global_e": 384,
+                    "mul_topk_weights_in_gemm2": True,
+                    "fsum": True,
+                    "moe_sum": None,
+                    "output": _FakeTensor((128, 5120), T_BF16),
+                    "hidden_states": _FakeTensor((128, 5120), T_BF16),
+                    "w1": _FakeTensor((384, 320, 2304), T_INT32),
+                    "w2": _FakeTensor((384, 36, 10240), T_INT32),
+                    "w1_scale": _FakeTensor((384, 160, 1152), T_U8),
+                    "w2_scale": _FakeTensor((384, 18, 5120), T_U8),
+                    "topk_ids": _FakeTensor((128, 6), T_INT32),
+                    "topk_weights": _FakeTensor((128, 6), T_F32),
+                    "intermediate_cache2": _FakeTensor((768 * 576,), T_BF16),
+                    "intermediate_cache13": _FakeTensor((768 * 5120,), T_BF16),
+                    "ctr": object(),
+                    "sync": object(),
+                    "_max_tokens": lambda: 192,
+                    "_K": 5120,
+                    "_scales_ok": lambda t, m: True,
+                    "_tp4_w13_cfg": lambda M, dq, fused: (13, 1),
+                    "_tp4_w2_cfg": lambda M: 12,
+                    "_hybrid_stream": lambda dev: None,
+                    "_try_run_v2": try_run_obj,
+                    "ops2": types.SimpleNamespace(
+                        gemm=lambda *a, **kw: gemm_calls.append(a)
+                    ),
+                }
+                if lib is not None:
+                    try_run_obj._opt_tp4_hybrid_lib = lib
+                    try_run_obj._opt_tp4_hybrid_devs = {0}
+                    try_run_obj._opt_tp4_hybrid_logged = True
+                if extra:
+                    g.update(extra)
+                return g, gemm_calls
+
+            class _FakeLib:
+                def __init__(self):
+                    self.calls = []
+
+                def sm80_align_hybrid_tp4(self, *a):
+                    self.calls.append(("align", a))
+                    return 0
+
+                def opt_mxfp4_bf16tc_w13_swiglu(self, *a):
+                    self.calls.append(("w13", a))
+                    return 0
+
+                def opt_mxfp4_bf16tc_w2(self, *a):
+                    self.calls.append(("w2", a))
+                    return 0
+
+            # 5b. fsum=True must ignore a 4-arg moe_sum callable and use custom_ops.
+            try:
+                custom_calls = []
+                _, saved_mods = _install_fake_vllm(custom_calls)
+                try:
+                    lib = _FakeLib()
+                    tr = types.SimpleNamespace()
+                    empty_calls = []
+                    moe_sum_2arg_calls = []
+
+                    def _moe_sum_4arg(*args, **kw):
+                        if len(args) == 2:
+                            moe_sum_2arg_calls.append(args)
+                        else:
+                            moe_sum_2arg_calls.append(args)
+                        return None
+
+                    torch_obj = _make_fake_torch(lambda: False, empty_calls)
+                    g, gemm_calls = _sim_globals(
+                        torch_obj, tr, custom_calls, lib=lib,
+                        extra={"moe_sum": _moe_sum_4arg},
+                    )
+                    exec(sim_src, g)
+                    with _temp_env({
+                        "VLLM_OPT_TP4_HYBRID_MOE": "1",
+                        "VLLM_OPT_TP4_HYBRID_CONCURRENT": "0",
+                        "VLLM_OPT_TP4_HYBRID_MID_MIN_M": "80",
+                    }):
+                        res = g["_sim"](object(), object(), object())
+                    check(isinstance(res, tuple) and len(res) == 2 and res[1] is True,
+                          "fsum functional sim did not return (y, True)")
+                    check(len(custom_calls) == 1,
+                          "fsum path must call _custom_ops.moe_sum once")
+                    check(len(moe_sum_2arg_calls) == 0,
+                          "fsum path must never invoke the 4-arg moe_sum callable")
+                    check(len(gemm_calls) == 2,
+                          "hybrid sim expected 2 cold ops2.gemm calls")
+                    check(len(lib.calls) == 3 and
+                          [c[0] for c in lib.calls] == ["align", "w13", "w2"],
+                          "hybrid sim expected align+w13+w2 calls")
+                    check((1,) in empty_calls,
+                          "_h_part at cfg13/KS=1 must allocate torch.empty(1, ...)")
+                finally:
+                    _restore_modules(saved_mods)
+            except Exception as exc:
+                check(False, f"fsum functional test failed: {exc}")
+
+            # 5c. Capture-time _h_lib is None must not poison _try_run_v2.
+            try:
+                custom_calls = []
+                _, saved_mods = _install_fake_vllm(custom_calls)
+                try:
+                    capturing = [True]
+                    tr = types.SimpleNamespace()
+                    torch_obj = _make_fake_torch(lambda: capturing[0])
+                    g, _ = _sim_globals(torch_obj, tr, custom_calls, lib=None)
+                    # Ensure the attribute starts None (not False, not set).
+                    check(getattr(tr, "_opt_tp4_hybrid_lib", None) is None,
+                          "capture test precondition: _opt_tp4_hybrid_lib should be None")
+                    exec(sim_src, g)
+                    with _temp_env({
+                        "VLLM_OPT_TP4_HYBRID_MOE": "1",
+                        "VLLM_OPT_TP4_HYBRID_CONCURRENT": "0",
+                        "VLLM_OPT_TP4_HYBRID_LIB": os.path.abspath(__file__),
+                        "VLLM_OPT_TP4_HYBRID_MID_MIN_M": "80",
+                    }):
+                        res = g["_sim"](object(), object(), object())
+                    check(res is None, "capture-time sim should fall through")
+                    check(getattr(tr, "_opt_tp4_hybrid_lib", None) is None,
+                          "capture-time _h_lib=None must not poison _opt_tp4_hybrid_lib")
+                finally:
+                    _restore_modules(saved_mods)
+            except Exception as exc:
+                check(False, f"capture poisoning functional test failed: {exc}")
+
+            # 5d. Deferred finalize (mul_topk_weights_in_gemm2=False, all 40 backbone layers).
+            try:
+                custom_calls = []
+                align_calls = []
+                _, saved_mods = _install_fake_vllm(custom_calls, align_calls)
+                try:
+                    lib = _FakeLib()
+                    tr = types.SimpleNamespace()
+                    torch_obj = _make_fake_torch(lambda: False)
+                    g, gemm_calls = _sim_globals(
+                        torch_obj, tr, custom_calls, lib=lib,
+                        extra={
+                            "mul_topk_weights_in_gemm2": False,
+                            "fsum": False,
+                            "sorted_token_ids": None,
+                            "expert_ids": None,
+                            "num_tokens_post_padded": None,
+                        },
+                    )
+                    exec(sim_src, g)
+                    with _temp_env({
+                        "VLLM_OPT_TP4_HYBRID_MOE": "1",
+                        "VLLM_OPT_TP4_HYBRID_CONCURRENT": "0",
+                        "VLLM_OPT_TP4_HYBRID_MID_MIN_M": "80",
+                    }):
+                        res = g["_sim"](None, None, None)
+                    check(isinstance(res, tuple) and len(res) == 2 and res[1] is False,
+                          "deferred mul_tw=False must return (out, False)")
+                    check(len(align_calls) == 0,
+                          "deferred hybrid hit must not call fallback align")
+                    check(len(gemm_calls) == 2 and gemm_calls[1][6].shape == (0,),
+                          "cold ops2.gemm W2 must pass empty(0) tw when mul_tw=False")
+                    w2_call = [c[1] for c in lib.calls if c[0] == "w2"]
+                    check(len(w2_call) == 1 and w2_call[0][7] == 0 and w2_call[0][12] == 0,
+                          "hot opt_mxfp4_bf16tc_w2 must pass tw_ptr=0, mul_tw=0 when mul_tw=False")
+                finally:
+                    _restore_modules(saved_mods)
+            except Exception as exc:
+                check(False, f"deferred mul_tw=False functional test failed: {exc}")
+
+            # 5e. Fail-closed fallback: when sorted_token_ids is None and hybrid declines,
+            # rebuild block-8 alignment so native dec2 runs instead of Marlin.
+            try:
+                custom_calls = []
+                align_calls = []
+                _, saved_mods = _install_fake_vllm(custom_calls, align_calls)
+                try:
+                    lib = _FakeLib()
+                    tr = types.SimpleNamespace()
+                    torch_obj = _make_fake_torch(lambda: False)
+                    g, _ = _sim_globals(
+                        torch_obj, tr, custom_calls, lib=lib,
+                        extra={
+                            "_scales_ok": lambda t, m: False,
+                            "sorted_token_ids": None,
+                            "expert_ids": None,
+                            "num_tokens_post_padded": None,
+                        },
+                    )
+                    sim_fb_src = (
+                        "def _sim_fb(sorted_token_ids=None, expert_ids=None, num_tokens_post_padded=None):\n"
+                        + m_blk.group(0)
+                        + "\n    return (sorted_token_ids, expert_ids, num_tokens_post_padded)\n"
+                    )
+                    exec(sim_fb_src, g)
+                    with _temp_env({
+                        "VLLM_OPT_TP4_HYBRID_MOE": "1",
+                        "VLLM_OPT_TP4_HYBRID_CONCURRENT": "0",
+                        "VLLM_OPT_TP4_HYBRID_MID_MIN_M": "80",
+                    }):
+                        fb_res = g["_sim_fb"]()
+                    check(len(align_calls) == 1 and align_calls[0] == (8, 384, True),
+                          f"fallback align expected (8, 384, True), got {align_calls}")
+                    check(fb_res == ("s_fb", "e_fb", "n_fb"),
+                          f"fallback align outputs not propagated: {fb_res}")
+                finally:
+                    _restore_modules(saved_mods)
+            except Exception as exc:
+                check(False, f"fallback align functional test failed: {exc}")
+
     if errors:
         print("[cpu-selftest] FAIL")
         for e in errors:
             print("  - " + e)
         raise SystemExit(1)
     print(f"[cpu-selftest] PASS ({n_checks} checks)")
-
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -728,15 +1489,22 @@ def main() -> int:
     with open(args.src, "r", encoding="utf-8") as f:
         text = f.read()
     if args.revert:
-        new_h, s_h = revert_block(text)
-        base = text if new_h is None else new_h
-        new_c, s_c = revert_c13_block(base)
+        cur = text
+        statuses = []
+        new_w, s_w = revert_will_use_block(cur)
+        if new_w is not None:
+            cur = new_w
+            statuses.append(s_w)
+        new_c, s_c = revert_c13_block(cur)
         if new_c is not None:
-            new_text, status = new_c, f"{s_h}+{s_c}"
-        elif new_h is not None:
-            new_text, status = new_h, s_h
-        else:
-            new_text, status = None, "absent"
+            cur = new_c
+            statuses.append(s_c)
+        new_h, s_h = revert_block(cur)
+        if new_h is not None:
+            cur = new_h
+            statuses.append(s_h)
+        new_text = cur if statuses else None
+        status = "+".join(statuses) if statuses else "absent"
         if args.check:
             print(f"state={status}")
             return 0 if status == "absent" else 1
@@ -751,18 +1519,22 @@ def main() -> int:
         print(f"   {status:<8} {out_path}")
         return 0
 
-    block = render_block()
-    new_h, s_h = apply_block(text, block)
-    base = text if new_h is None else new_h
-    new_c, s_c = apply_c13_block(base, render_c13_block())
-    if new_h is None and new_c is None:
-        new_text, status = None, s_c
-    elif new_h is not None and new_c is None:
-        new_text, status = new_h, s_h
-    elif new_h is None and new_c is not None:
-        new_text, status = new_c, s_c
-    else:
-        new_text, status = new_c, f"{s_h}+{s_c}"
+    cur = text
+    statuses = []
+    new_h, s_h = apply_block(cur, render_block())
+    if new_h is not None:
+        cur = new_h
+        statuses.append(s_h)
+    new_c, s_c = apply_c13_block(cur, render_c13_block())
+    if new_c is not None:
+        cur = new_c
+        statuses.append(s_c)
+    new_w, s_w = apply_will_use_block(cur, render_will_use_block())
+    if new_w is not None:
+        cur = new_w
+        statuses.append(s_w)
+    new_text = cur if statuses else None
+    status = "+".join(statuses) if statuses else s_w
     if args.check:
         ok = new_text is None
         print("OK" if ok else f"NEEDS-UPDATE ({status})")

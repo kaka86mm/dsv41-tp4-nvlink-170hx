@@ -262,11 +262,13 @@ __device__ __forceinline__ float hier_v9_q6_v4_scale(
 }
 
 // Sum v + vp in FP32, quantize per 4-lane group (1 FP16 scale / 32 elements)
-// and store the 8-lane 3 x uint4 packed data + 1 x uint4 of 8 scales to both
-// my_host (`h_sb`, st_cg_16) and local_q_scratch (`l_sb`, regular uint4).
+// and stage the 8-lane 3 x uint4 packed data + 1 x uint4 of 8 scales (13
+// contiguous uint4 = 208 B) in per-warp SMEM `s_pk`, then coalesce to both
+// my_host (`h_sb`, one 13-lane st_cg_16 burst) and local_q_scratch (`l_sb`).
 __device__ __forceinline__ void hier_v9_q6_v4_encode_store(
     const Vec<__nv_bfloat16, 8>& v, const Vec<__nv_bfloat16, 8>& vp,
-    uint8_t* __restrict__ h_sb, uint8_t* __restrict__ l_sb, int lane) {
+    uint8_t* __restrict__ h_sb, uint8_t* __restrict__ l_sb, int lane,
+    uint4* __restrict__ s_pk) {
   float f[8];
   float amax = 0.0f;
 #pragma unroll
@@ -318,9 +320,7 @@ __device__ __forceinline__ void hier_v9_q6_v4_encode_store(
     if (s == 0) {
       const uint4 pk = make_uint4(lo, hi16 | (lo1 << 16),
                                   (lo1 >> 16) | (hi1 << 16), lo2);
-      const int off = (g * 3 + 0) * 16;
-      st_cg_16(reinterpret_cast<uint4*>(h_sb + off), pk);
-      *reinterpret_cast<uint4*>(l_sb + off) = pk;
+      s_pk[g * 3 + 0] = pk;
     }
   }
   // Chunk 1 (uint4 #1, bytes 16..31): packed by lane s == 3.
@@ -333,9 +333,7 @@ __device__ __forceinline__ void hier_v9_q6_v4_encode_store(
       const uint4 pk = make_uint4(
           hi2 | (lo << 16), (lo >> 16) | (hi16 << 16), lo4,
           hi4 | ((lo5 & 0xffffu) << 16));
-      const int off = (g * 3 + 1) * 16;
-      st_cg_16(reinterpret_cast<uint4*>(h_sb + off), pk);
-      *reinterpret_cast<uint4*>(l_sb + off) = pk;
+      s_pk[g * 3 + 1] = pk;
     }
   }
   // Chunk 2 (uint4 #2, bytes 32..47): packed by lane s == 6.
@@ -348,9 +346,7 @@ __device__ __forceinline__ void hier_v9_q6_v4_encode_store(
       const uint4 pk = make_uint4(
           (lo5b >> 16) | (hi5b << 16), lo, hi16 | (lo7 << 16),
           (lo7 >> 16) | (hi7 << 16));
-      const int off = (g * 3 + 2) * 16;
-      st_cg_16(reinterpret_cast<uint4*>(h_sb + off), pk);
-      *reinterpret_cast<uint4*>(l_sb + off) = pk;
+      s_pk[g * 3 + 2] = pk;
     }
   }
   // Scales: 8 FP16 values at lane indices {0,4,8,...,28}, packed by lane 0 as
@@ -366,8 +362,13 @@ __device__ __forceinline__ void hier_v9_q6_v4_encode_store(
   if (lane == 0) {
     const uint4 pk = make_uint4(sc0 | (sc1 << 16), sc2 | (sc3 << 16),
                                 sc4 | (sc5 << 16), sc6 | (sc7 << 16));
-    st_cg_16(reinterpret_cast<uint4*>(h_sb + 192), pk);
-    *reinterpret_cast<uint4*>(l_sb + 192) = pk;
+    s_pk[12] = pk;
+  }
+  __syncwarp();
+  if (lane < 13) {
+    const uint4 pk = s_pk[lane];
+    st_cg_16(reinterpret_cast<uint4*>(h_sb) + lane, pk);
+    reinterpret_cast<uint4*>(l_sb)[lane] = pk;
   }
 }
 
@@ -467,6 +468,7 @@ hier_v9_h1_int6_fd_post_collapse(
   __shared__ int aborted;
   __shared__ uint32_t local_tile_done[MAX_FD_TILES];
   __shared__ float s_sums[V9_WARPS];
+  __shared__ uint4 s_tx_pk[10][13];
   if (tid == 0) aborted = 0;
   if (tid < MAX_FD_TILES) local_tile_done[tid] = 0;
   __syncthreads();
@@ -512,7 +514,8 @@ hier_v9_h1_int6_fd_post_collapse(
             r * V9_ROW_Q6_V4_BYTES +
             static_cast<int64_t>(sb) * V9_SB_Q6_V4_BYTES;
         hier_v9_q6_v4_encode_store(v, vp, my_qh + sb_off,
-                                    local_q_scratch + sb_off, tlane);
+                                    local_q_scratch + sb_off, tlane,
+                                    &s_tx_pk[pwarp][0]);
       }
       asm volatile("bar.sync 1, 320;" ::: "memory");
       if (tid == 0) {
@@ -531,7 +534,7 @@ hier_v9_h1_int6_fd_post_collapse(
       if (ctid == 0) {
         Flag* pf = is_ch0 ? &phh->h1_fd_ch0[p][b][t]
                           : &phh->h1_fd_ch1[p][b][t];
-        if (spin_eq_tight(&pf->v, fd_gen, spin_cycles)) aborted = 1;
+        if (spin_eq(&pf->v, fd_gen, spin_cycles)) aborted = 1;
         while (!aborted && ld_acq_cta_shared(&local_tile_done[t]) == 0u) {}
       }
       asm volatile("bar.sync 2, 320;" ::: "memory");
@@ -751,7 +754,7 @@ m.def("launch_hier_v9_int6_fd_finalize",
       &launch_hier_v9_int6_fd_finalize);'''
 
 HOST_INIT_ENV_BODY = '''# HIER_V9_FD full-duplex 16-byte INT6 v9 collective (safe opt-in default 0).
-self.hier_v9_int6_fd = os.environ.get("VLLM_HIER_V9_INT6_FD", "0").strip() == "1"
+# Runtime gate reads VLLM_HIER_V9_INT6_FD directly so env toggles stay live.
 self.hier_v9_int6_fd_min_rows = max(
     1, min(192, int(os.environ.get("VLLM_HIER_V9_INT6_FD_MIN_ROWS", "48")))
 )'''
@@ -845,6 +848,7 @@ def apply_text_to_file(path: Path, text: str, dry_run: bool) -> bool:
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
     )
+    os.close(fd)
     tmp = Path(tmp_name)
     try:
         tmp.write_text(text, encoding="utf-8")

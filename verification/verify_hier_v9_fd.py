@@ -647,7 +647,7 @@ def static_checks(host_base: str, host_text: str) -> int:
         "h1_fd_ch1[p][b][t]",
         "const uint32_t fd_gen = gen | 0x80000000u;",
         "st_rel(&mf->v, fd_gen);",
-        "spin_eq_tight(&pf->v, fd_gen",
+        "spin_eq(&pf->v, fd_gen",
         "v9_ag[p][b]",
         "hier_v9_q6_v4_decode_lane",
         "hier_v9_q6_v4_encode_store",
@@ -666,6 +666,39 @@ def static_checks(host_base: str, host_text: str) -> int:
         "FD kernel must use 16-byte stores only (found st_cg_8/4/2)"
     )
     checks += 1
+    # Per-TX-warp 13 x uint4 SMEM staging coalesces the 208 B superblock.
+    assert "__shared__ uint4 s_tx_pk[10][13];" in kernels
+    assert "uint4* __restrict__ s_pk" in kernels
+    assert "const int pwarp = tid >> 5;" in kernels
+    assert "&s_tx_pk[pwarp][0]" in kernels
+    checks += 4
+    enc_start = kernels.index("void hier_v9_q6_v4_encode_store(")
+    enc_end = kernels.index(
+        "__device__ __forceinline__ void hier_v9_fd_tile_range", enc_start
+    )
+    enc_body = kernels[enc_start:enc_end]
+    assert enc_body.count("st_cg_16") == 1, (
+        "encode_store must issue exactly one coalesced st_cg_16"
+    )
+    assert "__syncwarp();" in enc_body
+    assert "if (lane < 13)" in enc_body
+    assert "st_cg_16(reinterpret_cast<uint4*>(h_sb) + lane, pk);" in enc_body
+    assert "reinterpret_cast<uint4*>(l_sb)[lane] = pk;" in enc_body
+    pre_sync = enc_body[:enc_body.index("__syncwarp();")]
+    assert "st_cg_16" not in pre_sync, (
+        "uncoalesced st_cg_16 still present before __syncwarp()"
+    )
+    for item in (
+        "s_pk[g * 3 + 0] = pk;",
+        "s_pk[g * 3 + 1] = pk;",
+        "s_pk[g * 3 + 2] = pk;",
+        "s_pk[12] = pk;",
+    ):
+        assert item in enc_body, f"encode_store missing SMEM stage: {item!r}"
+    # RX host-memory flag wait must use spin_eq (with __nanosleep backoff).
+    assert "spin_eq_tight(&pf->v, fd_gen" not in kernels
+    assert "__nanosleep(16)" in host_text
+    checks += 7
     assert re.search(r"\bld\.v4\.u32\b|reinterpret_cast<const uint4\*>", kernels)
     checks += 1
     # v9_ag signal must precede my-rows epilogue, and spin must follow it.
@@ -674,9 +707,10 @@ def static_checks(host_base: str, host_text: str) -> int:
     i_spin = kernels.index("spin_eq_tight(&lh->v9_ag[p][b].v", i_epi)
     assert i_sig < i_epi < i_spin, "v9_ag signalling does not overlap epilogue"
     checks += 1
-    # 208 B scale block offset 192.
-    assert "h_sb + 192" in kernels and "l_sb + 192" in kernels
+    # 208 B superblock: scale block staged as uint4 #12 (+192 B) then coalesced.
+    assert "s_pk[12] = pk;" in enc_body
     assert "sb + 192" in kernels
+    assert "reinterpret_cast<uint4*>(h_sb) + lane" in enc_body
     checks += 1
 
     # Launcher region static checks: both entry points, validations, parity.
@@ -718,9 +752,12 @@ def static_checks(host_base: str, host_text: str) -> int:
 
     # Python env gates and dispatch.
     init_env = _extract_marked(host_text, "#", "init_env")
-    assert 'os.environ.get("VLLM_HIER_V9_INT6_FD", "0")' in init_env
+    assert "self.hier_v9_int6_fd =" not in init_env, (
+        "dead self.hier_v9_int6_fd attribute reintroduced"
+    )
     assert 'os.environ.get("VLLM_HIER_V9_INT6_FD_MIN_ROWS", "48")' in init_env
     assert "min(192" in init_env and "max(" in init_env
+    checks += 1
     gate = _extract_marked(host_text, "#", "v9_fd_gate")
     for item in (
         "family != 1",

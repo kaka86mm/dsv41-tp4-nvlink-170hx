@@ -903,6 +903,16 @@ def run_cpu_selftest(src_path: Path) -> None:
         run_abi_selftest(check, patched_text)
         run_mock_dispatch_tests(check, patched_text)
     run_dequant_selftest(check)
+    check(not _should_accept_sweep_entry(None, 100.0, 1.03),
+          "None baseline must be rejected")
+    check(not _should_accept_sweep_entry(98.0, 100.0, 1.03),
+          "speedup 0.98 < 1.03 must be rejected")
+    check(not _should_accept_sweep_entry(101.0, 100.0, 1.03),
+          "speedup 1.01 < 1.03 must be rejected")
+    check(_should_accept_sweep_entry(105.0, 100.0, 1.03),
+          "speedup 1.05 >= 1.03 must be accepted")
+    check(not _should_accept_sweep_entry(100.0, 0.0, 1.03),
+          "non-positive best_us must be rejected")
 
     if errors:
         print("[cpu-selftest] FAIL")
@@ -1005,12 +1015,16 @@ def dequant_marlin_reference_bf16(torch, W_fp8_nk, S_nat_nk32, limit_hi=False):
     return (wf * sf).to(torch.bfloat16).contiguous()
 
 
+def _stream_ptr(stream) -> int:
+    return int(stream.cuda_stream) if hasattr(stream, "cuda_stream") else int(stream)
+
+
 def _launch_gemm(lib, A, w, s, out, cfg, stream):
     M, K = A.shape
     N = out.shape[1]
     rc = lib.sm80_dense_mxfp8_wide_gemm(
         A.data_ptr(), w.data_ptr(), s.data_ptr(), out.data_ptr(),
-        int(M), int(N), int(K), int(cfg), int(stream.cuda_stream),
+        int(M), int(N), int(K), int(cfg), _stream_ptr(stream),
     )
     if rc != 0:
         raise RuntimeError(f"wide_gemm rc={rc} M={M} N={N} K={K} cfg={cfg}")
@@ -1022,7 +1036,7 @@ def _launch_swiglu(lib, A, w, s, out, limit, cfg, stream):
     rc = lib.sm80_dense_mxfp8_wide_swiglu(
         A.data_ptr(), w.data_ptr(), s.data_ptr(), out.data_ptr(),
         int(M), int(N_full), int(K), float(limit), int(cfg),
-        int(stream.cuda_stream),
+        _stream_ptr(stream),
     )
     if rc != 0:
         raise RuntimeError(f"wide_swiglu rc={rc} M={M} N={N_full} K={K} cfg={cfg}")
@@ -1035,7 +1049,7 @@ def _launch_split(lib, A, w, s, out0, out1, cfg, stream):
     rc = lib.sm80_dense_mxfp8_wide_split(
         A.data_ptr(), w.data_ptr(), s.data_ptr(),
         out0.data_ptr(), out1.data_ptr(),
-        int(M), int(N0), int(N1), int(K), int(cfg), int(stream.cuda_stream),
+        int(M), int(N0), int(N1), int(K), int(cfg), _stream_ptr(stream),
     )
     if rc != 0:
         raise RuntimeError(f"wide_split rc={rc} M={M} N0={N0} N1={N1} K={K} cfg={cfg}")
@@ -1257,20 +1271,29 @@ def _load_stock_dense(overlays_dir: str):
         sys.path.remove(overlays_dir)
 
 
+def _should_accept_sweep_entry(base_us, best_us, min_speedup):
+    """Return True iff a sweep winner beats baseline by >= min_speedup."""
+    if base_us is None or best_us is None:
+        return False
+    if base_us <= 0.0 or best_us <= 0.0:
+        return False
+    return (base_us / best_us) >= min_speedup
+
+
 def _time_cold_l2(mk_launch, flush, warmup, repeats):
     import torch
+    stream = torch.cuda.current_stream(flush.device)
     for _ in range(warmup):
         mk_launch()
     torch.cuda.synchronize()
     times = []
     for _ in range(repeats):
         flush.zero_()
-        torch.cuda.synchronize()
         st = torch.cuda.Event(enable_timing=True)
         en = torch.cuda.Event(enable_timing=True)
-        st.record()
+        st.record(stream)
         mk_launch()
-        en.record()
+        en.record(stream)
         en.synchronize()
         times.append(st.elapsed_time(en) * 1000.0)
     times.sort()
@@ -1288,6 +1311,8 @@ def _run_sweep_gpu(torch, F, lib, args, device):
             print(f"[sweep] warn: stock _ops unavailable: {exc}")
     flush_bytes = int(args.flush_mb) * 1024 * 1024
     flush = torch.empty((flush_bytes,), dtype=torch.uint8, device=device)
+    stream = torch.cuda.current_stream(device)
+    stream_ptr = int(stream.cuda_stream)
     sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
     entries = []
     table = {}
@@ -1316,20 +1341,17 @@ def _run_sweep_gpu(torch, F, lib, args, device):
             for cfg in cfgs:
                 if op_name == "gemm":
                     out = torch.empty((M, N), dtype=torch.bfloat16, device=device)
-                    launch = lambda o=out, c=cfg: _launch_gemm(
-                        lib, A, st["w_m"], st["s_m"], o, c,
-                        torch.cuda.current_stream(device))
+                    launch = lambda o=out, c=cfg, sp=stream_ptr: _launch_gemm(
+                        lib, A, st["w_m"], st["s_m"], o, c, sp)
                 elif op_name == "swiglu":
                     out = torch.empty((M, N // 2), dtype=torch.bfloat16, device=device)
-                    launch = lambda o=out, c=cfg: _launch_swiglu(
-                        lib, A, st["w_m"], st["s_m"], o, edge["swiglu"], c,
-                        torch.cuda.current_stream(device))
+                    launch = lambda o=out, c=cfg, sp=stream_ptr: _launch_swiglu(
+                        lib, A, st["w_m"], st["s_m"], o, edge["swiglu"], c, sp)
                 else:
                     o0 = torch.empty((M, N0), dtype=torch.bfloat16, device=device)
                     o1 = torch.empty((M, N1), dtype=torch.bfloat16, device=device)
-                    launch = lambda a0=o0, a1=o1, c=cfg: _launch_split(
-                        lib, A, st["w_m"], st["s_m"], a0, a1, c,
-                        torch.cuda.current_stream(device))
+                    launch = lambda a0=o0, a1=o1, c=cfg, sp=stream_ptr: _launch_split(
+                        lib, A, st["w_m"], st["s_m"], a0, a1, c, sp)
                 launch()
                 torch.cuda.synchronize(device)
                 if op_name == "split":
@@ -1389,7 +1411,11 @@ def _run_sweep_gpu(torch, F, lib, args, device):
                 winner = min(valid, key=lambda r: r[1])
                 cfg_w, us_w, cos_w, rel_w, _ = winner
                 speedup = (base_us / us_w) if (base_us and us_w > 0) else None
-                table[f"{bucket},{K},{N}"] = int(cfg_w)
+                accepted = _should_accept_sweep_entry(
+                    base_us, us_w, args.min_speedup
+                )
+                if accepted:
+                    table[f"{bucket},{K},{N}"] = int(cfg_w)
                 entries.append({
                     "op": op_name, "bucket": int(bucket), "M": int(M),
                     "K": int(K), "N": int(N), "cfg": int(cfg_w),
@@ -1403,7 +1429,9 @@ def _run_sweep_gpu(torch, F, lib, args, device):
                     ],
                 })
                 print(f"  WINNER op={op_name} bucket={bucket} K={K} N={N} "
-                      f"cfg={cfg_w} us={us_w:.2f} base_us={base_us if base_us is None else round(base_us,2)}")
+                      f"cfg={cfg_w} us={us_w:.2f} base_us={base_us if base_us is None else round(base_us,2)} "
+                      f"speedup={speedup if speedup is None else round(speedup,3)} "
+                      f"accepted={accepted}")
             else:
                 print(f"  [sweep] no valid candidate op={op_name} bucket={bucket} K={K} N={N}")
         del st, w_f32
@@ -1510,6 +1538,7 @@ def main() -> int:
     ap.add_argument("--flush-mb", type=int, default=128)
     ap.add_argument("--min-cos", type=float, default=0.9995)
     ap.add_argument("--max-rel", type=float, default=0.03)
+    ap.add_argument("--min-speedup", type=float, default=1.03)
     ap.add_argument("--no-accuracy", action="store_true")
     ap.add_argument("--no-graph", action="store_true")
     ap.add_argument("--no-aux", action="store_true")

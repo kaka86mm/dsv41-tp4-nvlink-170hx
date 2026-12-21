@@ -1508,10 +1508,11 @@ def _selftest_check_import_without_api_key() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     env = dict(os.environ)
     env.pop("VLLM_API_KEY", None)
+    mod_dir = Path(__file__).resolve().parent
     code = (
         "import sys; "
-        f"sys.path.insert(0, {str(repo_root)!r}); "
-        "import benchmarks.stress_32way_longctx as m; "
+        f"sys.path.insert(0, {str(mod_dir)!r}); "
+        "import stress_32way_longctx as m; "
         "assert m.resolve_api_key() is None; "
         "print('import ok')"
     )
@@ -1536,10 +1537,9 @@ async def run_selftest() -> int:
     print("[selftest] PASS import with VLLM_API_KEY unset", flush=True)
 
     saved_key = os.environ.pop("VLLM_API_KEY", None)
-    script_dir = Path(__file__).resolve().parent
     try:
         with tempfile.TemporaryDirectory(
-            prefix=".stress32_selftest_", dir=str(script_dir)
+            prefix="stress32_selftest_"
         ) as tmpdir:
             tmp = Path(tmpdir)
 

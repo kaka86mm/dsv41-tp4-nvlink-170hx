@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from contextlib import contextmanager
 import importlib.util
 import math
 import os
@@ -101,16 +102,18 @@ def test_patchers(c: Checks, overlays: Path) -> tuple[str, str]:
 
         orig_patched = (
             "MQA_LOGITS_V070_PATCH:" in orig[mqa_p]
-            and "AMPERE_INDEXER_V070_PATCH:" in orig[amp_p]
+            or "AMPERE_INDEXER_V070_PATCH:" in orig[amp_p]
         )
+        r_pre = _run_py(PATCHER, args + ["--check"])
+        orig_canonical = r_pre.returncode == 0
 
         r = _run_py(PATCHER, args + ["--dry-run"])
         c.eq(r.returncode, 0, "patcher --dry-run exit 0")
         c.eq(mqa_p.read_text(), orig[mqa_p], "--dry-run leaves mqa unchanged")
         c.eq(amp_p.read_text(), orig[amp_p], "--dry-run leaves amp unchanged")
-        if orig_patched:
+        if orig_canonical:
             c.ok(r.stdout.count("already up to date") == 2,
-                 "--dry-run reports already up to date on patched overlays")
+                 "--dry-run reports already up to date on canonical overlays")
         else:
             c.ok("would patch" in r.stdout, "--dry-run reports would patch")
 
@@ -118,15 +121,17 @@ def test_patchers(c: Checks, overlays: Path) -> tuple[str, str]:
         c.eq(r.returncode, 0, "patcher applies cleanly")
         patched_mqa = mqa_p.read_text()
         patched_amp = amp_p.read_text()
-        if orig_patched:
+        if orig_canonical:
             c.ok(r.stdout.count("already up to date") == 2,
                  "apply reports already up to date on canonical overlays")
             c.eq(patched_mqa, orig[mqa_p], "mqa canonical unchanged")
             c.eq(patched_amp, orig[amp_p], "ampere canonical unchanged")
         else:
             c.ok("patched" in r.stdout, "apply reports patched")
-            c.ok(patched_mqa != orig[mqa_p], "mqa content changed")
-            c.ok(patched_amp != orig[amp_p], "ampere content changed")
+            c.ok(patched_mqa != orig[mqa_p] or orig_patched,
+                 "mqa content changed or already v070-patched")
+            c.ok(patched_amp != orig[amp_p] or orig_patched,
+                 "ampere content changed or already v070-patched")
         _tmp_compile(mqa_p, "mqa_patched")
         _tmp_compile(amp_p, "amp_patched")
         c.ok(True, "patched copies py_compile")
@@ -178,6 +183,34 @@ def test_patchers(c: Checks, overlays: Path) -> tuple[str, str]:
              "stale body line" not in amp_p.read_text(),
              "stale marker bodies removed")
 
+        # Orphaned V060 END marker after the V070 block is cleaned on upgrade.
+        orphan_end = "# <<< AMPERE_INDEXER_V060_PATCH:indexer_paged_call v1 END\n"
+        v070_end = (
+            "# <<< AMPERE_INDEXER_V070_PATCH:"
+            "indexer_decode_paged_call v1 END\n"
+        )
+        c.ok(v070_end in patched_amp,
+             "ampere v070 decode paged_call marker present")
+        c.ok(orphan_end not in patched_amp,
+             "canonical ampere has no orphaned V060 paged_call END marker")
+        orphan_dir = td / "orphan"
+        orphan_dir.mkdir()
+        orphan_amp = orphan_dir / "ampere_indexer.py"
+        orphan_amp.write_text(
+            patched_amp.replace(v070_end, v070_end + orphan_end, 1)
+        )
+        assert orphan_end in orphan_amp.read_text()
+        r = _run_py(PATCHER, ["--only", "ampere_indexer",
+                              "--overlays-dir", str(orphan_dir), "--check"])
+        c.ok(r.returncode != 0,
+             "--check rejects orphaned V060 paged_call END marker")
+        r = _run_py(PATCHER, ["--only", "ampere_indexer",
+                              "--overlays-dir", str(orphan_dir)])
+        c.eq(r.returncode, 0, "orphaned V060 END upgrade exits 0")
+        c.eq(orphan_amp.read_text(), patched_amp,
+             "orphaned V060 END removed cleanly on upgrade")
+        _tmp_compile(orphan_amp, "orphan_amp")
+
         # Malformed markers fail loudly, leaving the file untouched.
         bad_dir = td / "bad"
         bad_dir.mkdir()
@@ -213,7 +246,7 @@ def test_patchers(c: Checks, overlays: Path) -> tuple[str, str]:
                               "--mqa-output", str(out_mqa),
                               "--overlays-dir", str(td)])
         c.eq(r.returncode, 0, "--mqa-output applies")
-        c.eq(mqa_ro.read_text(), orig[mqa_p] if False else mqa_src.read_text(),
+        c.eq(mqa_ro.read_text(), mqa_src.read_text(),
              "--mqa-output leaves source unchanged")
         c.eq(stat.S_IMODE(os.stat(out_mqa).st_mode), 0o751,
              "--mqa-output preserves source mode")
@@ -335,12 +368,36 @@ def test_static(c: Checks, patched_mqa: str, patched_amp: str) -> None:
 
     c.ok("VLLM_DSV41_MQA_FAST_DECODE" in patched_mqa,
          "fast decode env gate present")
+    c.ok(
+        'os.environ.get("VLLM_DSV41_MQA_FAST_DECODE", "1").strip() != "0"'
+        in patched_mqa,
+        "fast decode env gate strips trailing whitespace",
+    )
+    c.eq(patched_mqa.count(".contiguous().data_ptr()"), 0,
+         "patched mqa has zero inline .contiguous().data_ptr() temporaries")
     c.ok("e2m1x2_bf16(" in patched_mqa and "ue8m0_bf16x2(" in patched_mqa,
          "exact BF16x2 codecs used")
     c.ok("issue_u32(" in patched_mqa and "issue_s32(" in patched_mqa,
          "batched issue_u32/issue_s32 prefetch used")
     c.eq(patched_mqa.count("block_size % KEYS == 0"), 3,
          "single-page tile hoist present in all 3 kernel branches")
+    c.eq(patched_mqa.count("block_size > 0 and block_size % KEYS == 0"), 3,
+         "single-page tile hoist guards block_size > 0 in all 3 branches")
+    c.eq(
+        patched_mqa.count(
+            "_pointer(Float32, block_max_out if emit_block_max else out, 4)"
+        ),
+        2,
+        "block_max_out pointer alignment is 4 in ragged and paged wrappers",
+    )
+    c.ok(
+        "_pointer(Float32, out, 4)" in patched_mqa
+        and "_pointer(Float32, out, 16)" not in patched_mqa
+        and "_pointer(Float32, block_max_out if emit_block_max else out, 16)"
+        not in patched_mqa
+        and "_fake(Float32, 16)" not in patched_mqa,
+        "no 16-byte block_max_out dummy/live pointer alignment remains",
+    )
     c.ok(patched_mqa.count("tile_page_offset") >= 9,
          "page hoist uses(m) single page per tile")
 
@@ -387,6 +444,24 @@ def test_static(c: Checks, patched_mqa: str, patched_amp: str) -> None:
          "_indexer_logits_supports_block_max helper defined")
     c.eq(patched_amp.count("VLLM_DSV41_INDEXER_FUSED_BLKMAX"), 2,
          "fused block-max env gate in prefill and decode")
+    c.eq(
+        patched_amp.count(
+            'os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "0") == "1"'
+        ),
+        2,
+        "fused block-max defaults off at both prefill and decode sites",
+    )
+    c.ok(
+        'VLLM_DSV41_INDEXER_FUSED_BLKMAX (default "0")' in PATCHER.read_text(),
+        "patcher docstring documents fused block-max default off",
+    )
+    c.eq(
+        patched_amp.count(
+            "# <<< AMPERE_INDEXER_V060_PATCH:indexer_paged_call v1 END"
+        ),
+        0,
+        "patched ampere has zero orphaned V060 paged_call END markers",
+    )
     c.eq(patched_amp.count("and _indexer_logits_supports_block_max()"), 2,
          "fused block-max fails closed behind support check")
     c.eq(patched_amp.count("block_max_out"), 5,
@@ -489,8 +564,8 @@ def test_static(c: Checks, patched_mqa: str, patched_amp: str) -> None:
         c.ok(isinstance(largs[20], tuple)
              and largs[20][0] == "ptr"
              and largs[20][1] == bm.data_ptr()
-             and largs[20][2] == 16,
-             "paged launches block_max_out pointer (16-byte align)")
+             and largs[20][2] == 4,
+             "paged launches block_max_out pointer (4-byte align)")
         c.eq(largs[21], bm.stride(0),
              "paged launches block_max stride")
         c.eq(largs[11], rows // 6, "paged passes group count as rows to grid")
@@ -501,8 +576,8 @@ def test_static(c: Checks, patched_mqa: str, patched_amp: str) -> None:
         c.eq(kargs[7], False, "fast_decode disabled when env=0")
         c.eq(kargs[8], False, "emit_block_max defaults False")
         c.eq(largs[21], 0, "dummy block_max stride is 0")
-        c.ok(isinstance(largs[20], tuple) and largs[20][2] == 16,
-             "dummy block_max pointer is 16-aligned out pointer")
+        c.ok(isinstance(largs[20], tuple) and largs[20][2] == 4,
+             "dummy block_max pointer is 4-aligned out pointer")
     finally:
         if old_env is None:
             os.environ.pop("VLLM_DSV41_MQA_FAST_DECODE", None)
@@ -519,7 +594,7 @@ def test_static(c: Checks, patched_mqa: str, patched_amp: str) -> None:
     c.eq(kargs[8], True, "ragged emit_block_max True")
     c.eq(len(largs), 23, "ragged launch has 23 runtime args")
     c.ok(isinstance(largs[20], tuple)
-         and largs[20][1] == bm2.data_ptr() and largs[20][2] == 16,
+         and largs[20][1] == bm2.data_ptr() and largs[20][2] == 4,
          "ragged launches block_max_out pointer")
     c.eq(largs[21], bm2.stride(0), "ragged launches block_max stride")
 
@@ -533,6 +608,8 @@ def test_static(c: Checks, patched_mqa: str, patched_amp: str) -> None:
     c.eq(kargs[8], False, "candidate emit_block_max False")
     c.eq(len(largs), 23, "candidate launch has 23 runtime args")
     c.eq(largs[21], 0, "candidate dummy block_max stride 0")
+    c.ok(isinstance(largs[20], tuple) and largs[20][2] == 4,
+         "candidate dummy block_max pointer is 4-aligned out pointer")
 
     # invalid block_max assertions
     def expect_assert(fn, label):
@@ -709,13 +786,16 @@ def _scalar_mxfp4_bf16(code: int, scale_byte: int) -> int:
 
 def test_codec_sim(c: Checks) -> None:
     print("\n== 3. Exact CPU codec simulation")
-    # ue8m0_bf16x2
-    for code in range(255):
+    # ue8m0_bf16x2 covers all 256 byte values; 0xFF is the special
+    # non-finite scale and maps to BF16 +inf (0x7F80) in both halves.
+    for code in range(256):
         want = (code << 7) & 0xFFFF
         got = _sim_ue8m0_bf16x2(code)
         if (got & 0xFFFF) != want or ((got >> 16) & 0xFFFF) != want:
             raise AssertionError(f"ue8m0_bf16x2({code}) = {got:#x}, want {want:#x}")
-    c.ok(True, "ue8m0_bf16x2 matches scalar ue8m0->BF16 for codes 0..254")
+    c.ok(True, "ue8m0_bf16x2 matches scalar ue8m0->BF16 for codes 0..255")
+    c.eq(_sim_ue8m0_bf16x2(255), 0x7F807F80,
+         "ue8m0_bf16x2(255) encodes BF16 +inf in both halves")
 
     # e2m1x2_bf16 vs scalar e2m1 * ue8m0 -> BF16 over all codes and scales
     ncases = 0
@@ -902,28 +982,44 @@ def _load_module_from_file(mod_name: str, pkg_name: str, path: Path):
     return mod
 
 
-def _gpu_q(torch, device, rows: int, heads: int, seed: int):
+def _gpu_q(torch, device, rows: int, heads: int, seed: int,
+           scale_values=None):
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
     qv = torch.randint(0, 256, (rows, heads, 64), dtype=torch.uint8,
                        device=device, generator=gen)
-    qs = torch.randint(120, 135, (rows, heads, 4), dtype=torch.uint8,
-                       device=device, generator=gen)
+    if scale_values is None:
+        qs = torch.randint(120, 135, (rows, heads, 4), dtype=torch.uint8,
+                           device=device, generator=gen)
+    else:
+        scale_tensor = torch.tensor(scale_values, dtype=torch.uint8,
+                                    device=device)
+        idx = torch.randint(0, len(scale_values), (rows, heads, 4),
+                            device=device, generator=gen)
+        qs = scale_tensor[idx]
     w = (torch.rand((rows, heads), dtype=torch.float32, device=device,
                     generator=gen) - 0.5) * 0.1
     return qv.contiguous(), qs.contiguous(), w.contiguous()
 
 
 def _gpu_kcache(torch, device, num_reqs: int, max_len: int, block_size: int,
-                seed: int):
+                seed: int, scale_values=None):
     gen = torch.Generator(device=device)
     gen.manual_seed(seed)
     max_blocks = (max_len + block_size - 1) // block_size + 2
     total = num_reqs * max_blocks
     vals = torch.randint(0, 256, (total, block_size * 64), dtype=torch.uint8,
                          device=device, generator=gen)
-    scales = torch.randint(120, 135, (total, block_size * 4),
-                           dtype=torch.uint8, device=device, generator=gen)
+    if scale_values is None:
+        scales = torch.randint(120, 135, (total, block_size * 4),
+                               dtype=torch.uint8, device=device, generator=gen)
+    else:
+        scale_tensor = torch.tensor(scale_values, dtype=torch.uint8,
+                                    device=device)
+        idx = torch.randint(0, len(scale_values),
+                            (total, block_size * 4),
+                            device=device, generator=gen)
+        scales = scale_tensor[idx]
     flat = torch.cat([vals, scales], dim=1).contiguous()
     k_cache = flat.view(total, block_size, 68)
     tables = [
@@ -979,6 +1075,19 @@ def _ref_block_max(torch, logits, lens, max_blks):
     return out
 
 
+@contextmanager
+def _fast_decode_env(value: str):
+    old = os.environ.get("VLLM_DSV41_MQA_FAST_DECODE")
+    os.environ["VLLM_DSV41_MQA_FAST_DECODE"] = value
+    try:
+        yield
+    finally:
+        if old is None:
+            os.environ.pop("VLLM_DSV41_MQA_FAST_DECODE", None)
+        else:
+            os.environ["VLLM_DSV41_MQA_FAST_DECODE"] = old
+
+
 def run_gpu_test(args) -> int:
     import torch
 
@@ -989,7 +1098,13 @@ def run_gpu_test(args) -> int:
     device = torch.device("cuda:0")
     p = _load_patcher()
     overlays = Path(args.overlays_dir)
-    mqa_base_src = (overlays / "mqa_logits.py").read_text()
+    base_src_path = (
+        Path(args.base_mqa_src)
+        if getattr(args, "base_mqa_src", None)
+        else overlays / "mqa_logits.py"
+    )
+    print(f"base_mqa_src={base_src_path}")
+    mqa_base_src = base_src_path.read_text()
     mqa_patched_src = p.patch_mqa_text(mqa_base_src)
     amp_patched_src = p.patch_ampere_text(
         (overlays / "ampere_indexer.py").read_text()
@@ -1016,6 +1131,14 @@ def run_gpu_test(args) -> int:
         except Exception as exc:
             print(f"could not import vllm package for relative codecs: {exc}")
             return 1
+        def call_base(name, *cargs, **ckwargs):
+            with _fast_decode_env("0"):
+                return getattr(base, name)(*cargs, **ckwargs)
+
+        def call_patched(name, *cargs, **ckwargs):
+            with _fast_decode_env("1"):
+                return getattr(patched, name)(*cargs, **ckwargs)
+
         try:
             topk_mod = __import__(PKG_NAME + ".topk", fromlist=["decode_topk"])
             decode_topk = topk_mod.decode_topk
@@ -1043,11 +1166,13 @@ def run_gpu_test(args) -> int:
             padded_blks = ((max_blks + 3) // 4) * 4
             bm = torch.empty((rows, padded_blks), dtype=torch.float32,
                              device=device)[:, :max_blks]
-            out_b = base.paged_mqa_logits(
+            out_b = call_base(
+                "paged_mqa_logits",
                 qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
                 out_workspace=ws_b, row_req_ids=req_ids,
             )
-            out_p = patched.paged_mqa_logits(
+            out_p = call_patched(
+                "paged_mqa_logits",
                 qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
                 out_workspace=ws_p, row_req_ids=req_ids, block_max_out=bm,
             )
@@ -1084,6 +1209,108 @@ def run_gpu_test(args) -> int:
                 print(f"   ok  fused decode_topk selection matches group=8")
             del k_cache, tables, out_b, out_p, bm
 
+        # ---- exactness: mixed-request group=6 (same_req == 0 fallback) ----
+        print("\n== GPU exactness: paged mixed-request group=6 (same_req=0)")
+        ln = 8192
+        bs = 64
+        mixed_req_rows = [
+            0, 0, 0, 1, 1, 1,
+            2, 2, -1, 3, 3, 3,
+        ]
+        mixed_lens_list = [
+            ln - 11, ln - 77, ln - 123,
+            ln - 200, ln - 350, ln - 500,
+            ln - 33, ln - 409, 0,
+            ln - 88, ln - 199, ln - 250,
+        ]
+        rows = len(mixed_req_rows)
+        k_cache, tables = _gpu_kcache(torch, device, 4, ln, bs, 101)
+        qv, qs, w = _gpu_q(torch, device, rows, heads, 102)
+        lens = torch.tensor(mixed_lens_list, dtype=torch.int32, device=device)
+        req_ids = torch.tensor(mixed_req_rows, dtype=torch.int32,
+                               device=device)
+        bt = torch.stack(
+            [tables[r if r >= 0 else 0] for r in mixed_req_rows], dim=0
+        ).contiguous()
+        padded = (ln + 3) // 4 * 4
+        ws_b = torch.zeros(rows * padded, dtype=torch.float32, device=device)
+        ws_p = torch.zeros(rows * padded, dtype=torch.float32, device=device)
+        max_blks = (ln + 7) // 8
+        padded_blks = ((max_blks + 3) // 4) * 4
+        bm = torch.empty((rows, padded_blks), dtype=torch.float32,
+                         device=device)[:, :max_blks]
+        out_b = call_base(
+            "paged_mqa_logits",
+            qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
+            out_workspace=ws_b, row_req_ids=req_ids,
+        )
+        out_p = call_patched(
+            "paged_mqa_logits",
+            qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
+            out_workspace=ws_p, row_req_ids=req_ids, block_max_out=bm,
+        )
+        torch.cuda.synchronize()
+        _compare_bits(
+            torch, out_p, out_b, lens,
+            "paged mixed-req group=6 (same_req=0) + req=-1 padding",
+        )
+        ref_bm = _ref_block_max(torch, out_b, lens, max_blks)
+        blk_lens = ((lens + 7) // 8).to(torch.int32).contiguous()
+        for r in range(rows):
+            n_r = int(blk_lens[r].item())
+            if n_r == 0:
+                continue
+            assert torch.equal(
+                bm[r, :n_r].view(torch.int32),
+                ref_bm[r, :n_r].view(torch.int32),
+            ), f"mixed-request block_max mismatch row={r}"
+        print("   ok  mixed-request block_max bit-exact vs reference")
+        del k_cache, tables, out_b, out_p, bm
+
+        # ---- exactness: extreme UE8M0 scales ----
+        print("\n== GPU exactness: extreme UE8M0 scales")
+        extreme_scales = [0, 1, 127, 128, 253, 254]
+        ln = 4096
+        bs = 128
+        rows = 12
+        mixed_req_rows = [0] * 6 + [1] * 6
+        k_cache, tables = _gpu_kcache(
+            torch, device, 2, ln, bs, 111, scale_values=extreme_scales
+        )
+        qv, qs, w = _gpu_q(
+            torch, device, rows, heads, 112, scale_values=extreme_scales
+        )
+        lens = torch.tensor(
+            [ln - 7 - i * 13 for i in range(rows)],
+            dtype=torch.int32, device=device,
+        )
+        req_ids = torch.tensor(mixed_req_rows, dtype=torch.int32,
+                               device=device)
+        bt = torch.stack([tables[r] for r in mixed_req_rows], dim=0).contiguous()
+        padded = (ln + 3) // 4 * 4
+        ws_b = torch.zeros(rows * padded, dtype=torch.float32, device=device)
+        ws_p = torch.zeros(rows * padded, dtype=torch.float32, device=device)
+        max_blks = (ln + 7) // 8
+        padded_blks = ((max_blks + 3) // 4) * 4
+        bm = torch.empty((rows, padded_blks), dtype=torch.float32,
+                         device=device)[:, :max_blks]
+        out_b = call_base(
+            "paged_mqa_logits",
+            qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
+            out_workspace=ws_b, row_req_ids=req_ids,
+        )
+        out_p = call_patched(
+            "paged_mqa_logits",
+            qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
+            out_workspace=ws_p, row_req_ids=req_ids, block_max_out=bm,
+        )
+        torch.cuda.synchronize()
+        _compare_bits(
+            torch, out_p, out_b, lens,
+            f"paged extreme UE8M0 scales {extreme_scales}",
+        )
+        del k_cache, tables, out_b, out_p, bm
+
         # group=1 standard branch and env=0 scalar path
         ln = 4096
         k_cache, tables = _gpu_kcache(torch, device, 2, ln, 64, 31)
@@ -1093,34 +1320,35 @@ def run_gpu_test(args) -> int:
         padded = (ln + 3) // 4 * 4
         ws_b = torch.zeros(2 * padded, dtype=torch.float32, device=device)
         ws_p = torch.zeros(2 * padded, dtype=torch.float32, device=device)
-        out_b = base.paged_mqa_logits(
+        out_b = call_base(
+            "paged_mqa_logits",
             qv, qs, k_cache, w, lens, bt, 1, ln, group=1, out_workspace=ws_b
         )
-        out_p = patched.paged_mqa_logits(
+        out_p = call_patched(
+            "paged_mqa_logits",
             qv, qs, k_cache, w, lens, bt, 1, ln, group=1, out_workspace=ws_p
         )
         torch.cuda.synchronize()
         _compare_bits(torch, out_p, out_b, lens, "paged group=1 standard branch")
-        old_env = os.environ.get("VLLM_DSV41_MQA_FAST_DECODE")
+        patched._kernel.cache_clear()
         try:
-            os.environ["VLLM_DSV41_MQA_FAST_DECODE"] = "0"
-            patched._kernel.cache_clear()
-            out_s = patched.paged_mqa_logits(
-                qv, qs, k_cache, w, lens, bt, 1, ln, group=1, out_workspace=ws_p
-            )
-            torch.cuda.synchronize()
-            _compare_bits(torch, out_s, out_b, lens, "paged fast_decode=0 scalar")
-            if decode_topk is not None:
-                cands = torch.zeros((2, 8), dtype=torch.int32, device=device)
-                decode_topk(out_b, lens, cands, 8)
-                cands2 = torch.zeros((2, 8), dtype=torch.int32, device=device)
-                decode_topk(out_s, lens, cands2, 8)
-                assert torch.equal(cands, cands2)
+            with _fast_decode_env("0"):
+                out_s = patched.paged_mqa_logits(
+                    qv, qs, k_cache, w, lens, bt, 1, ln, group=1,
+                    out_workspace=ws_p,
+                )
+                torch.cuda.synchronize()
+                _compare_bits(torch, out_s, out_b, lens,
+                              "paged fast_decode=0 scalar")
+                if decode_topk is not None:
+                    cands = torch.zeros((2, 8), dtype=torch.int32,
+                                        device=device)
+                    decode_topk(out_b, lens, cands, 8)
+                    cands2 = torch.zeros((2, 8), dtype=torch.int32,
+                                         device=device)
+                    decode_topk(out_s, lens, cands2, 8)
+                    assert torch.equal(cands, cands2)
         finally:
-            if old_env is None:
-                os.environ.pop("VLLM_DSV41_MQA_FAST_DECODE", None)
-            else:
-                os.environ["VLLM_DSV41_MQA_FAST_DECODE"] = old_env
             patched._kernel.cache_clear()
         del k_cache, tables, out_b, out_p, out_s
 
@@ -1137,14 +1365,16 @@ def run_gpu_test(args) -> int:
                 [max(1, ln - (i * 53) % 300) for i in range(8)],
                 dtype=torch.int32, device=device,
             )
-            out_b = base.mqa_logits(
+            out_b = call_base(
+                "mqa_logits",
                 qv, qs, kv, ks, w, starts, ends, ln, out_workspace=None
             )
             max_blks = (ln + 7) // 8
             padded_blks = ((max_blks + 3) // 4) * 4
             bm = torch.empty((rows, padded_blks), dtype=torch.float32,
                              device=device)[:, :max_blks]
-            out_p = patched.mqa_logits(
+            out_p = call_patched(
+                "mqa_logits",
                 qv, qs, kv, ks, w, starts, ends, ln, block_max_out=bm
             )
             torch.cuda.synchronize()
@@ -1189,10 +1419,12 @@ def run_gpu_test(args) -> int:
         bt = torch.stack([tables[r] for r in req_list], dim=0).contiguous()
         cands = torch.arange(8, dtype=torch.int32, device=device)
         cands = cands.unsqueeze(0).expand(rows, 8).contiguous()
-        out_b, cl_b = base.candidate_mqa_logits(
+        out_b, cl_b = call_base(
+            "candidate_mqa_logits",
             qv, qs, k_cache, w, lens, bt, 1, cands, 8, splits=1
         )
-        out_p, cl_p = patched.candidate_mqa_logits(
+        out_p, cl_p = call_patched(
+            "candidate_mqa_logits",
             qv, qs, k_cache, w, lens, bt, 1, cands, 8, splits=1
         )
         torch.cuda.synchronize()
@@ -1221,7 +1453,8 @@ def run_gpu_test(args) -> int:
         bm = torch.empty((rows, padded_blks), dtype=torch.float32,
                          device=device)[:, :max_blks]
         for _ in range(2):
-            patched.paged_mqa_logits(
+            call_patched(
+                "paged_mqa_logits",
                 qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
                 out_workspace=ws, row_req_ids=req_ids, block_max_out=bm,
             )
@@ -1229,21 +1462,24 @@ def run_gpu_test(args) -> int:
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            patched.paged_mqa_logits(
+            call_patched(
+                "paged_mqa_logits",
                 qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
                 out_workspace=ws, row_req_ids=req_ids, block_max_out=bm,
             )
         torch.cuda.current_stream().wait_stream(stream)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            gout = patched.paged_mqa_logits(
+            gout = call_patched(
+                "paged_mqa_logits",
                 qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
                 out_workspace=ws, row_req_ids=req_ids, block_max_out=bm,
             )
         graph.replay()
         torch.cuda.synchronize()
         ref_ws = torch.zeros(rows * padded, dtype=torch.float32, device=device)
-        ref = base.paged_mqa_logits(
+        ref = call_base(
+            "paged_mqa_logits",
             qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
             out_workspace=ref_ws, row_req_ids=req_ids,
         )
@@ -1298,13 +1534,15 @@ def run_gpu_test(args) -> int:
             bm = torch.empty((rows, padded_blks), dtype=torch.float32,
                              device=device)[:, :max_blks]
             t_base = timed(
-                lambda: base.paged_mqa_logits(
+                lambda: call_base(
+                    "paged_mqa_logits",
                     qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
                     out_workspace=ws_b, row_req_ids=req_ids,
                 ), 10,
             )
             t_new = timed(
-                lambda: patched.paged_mqa_logits(
+                lambda: call_patched(
+                    "paged_mqa_logits",
                     qv, qs, k_cache, w, lens, bt, 1, ln, group=6,
                     out_workspace=ws_p, row_req_ids=req_ids,
                     block_max_out=bm,
@@ -1328,12 +1566,14 @@ def run_gpu_test(args) -> int:
             bm_r = torch.empty((rows, padded_blks), dtype=torch.float32,
                                device=device)[:, :max_blks]
             t_base_p = timed(
-                lambda: base.mqa_logits(
+                lambda: call_base(
+                    "mqa_logits",
                     qv_r, qs_r, kv, ks, w_r, starts, ends, ln
                 ), 5,
             )
             t_new_p = timed(
-                lambda: patched.mqa_logits(
+                lambda: call_patched(
+                    "mqa_logits",
                     qv_r, qs_r, kv, ks, w_r, starts, ends, ln,
                     block_max_out=bm_r,
                 ), 5,
@@ -1351,6 +1591,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cpu-selftest", action="store_true")
     ap.add_argument("--gpu-test", action="store_true")
     ap.add_argument("--overlays-dir", default=str(DEFAULT_OVERLAYS))
+    ap.add_argument("--base-mqa-src", default=None,
+                    help="optional baseline mqa_logits.py for --gpu-test")
     ap.add_argument("--gpu-max-len", dest="gpu_max_len", type=int, default=120000)
     args = ap.parse_args(argv)
     if not args.cpu_selftest and not args.gpu_test:

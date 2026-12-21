@@ -1,4 +1,4 @@
-# Optimization Ledger, VRAM Budget, Physical Rooflines & Pitfalls (`v0.1.0 – v0.7.0`)
+# Optimization Ledger, VRAM Budget, Physical Rooflines & Pitfalls (`v0.1.0 – v0.7.1`)
 
 English · [简体中文](OPTIMIZATION.zh-CN.md)
 
@@ -6,7 +6,7 @@ This document records the exact engineering details, memory accounting, zero-spi
 
 ---
 
-## 1. Exact VRAM Ledger (`79.30 GiB` Usable per GPU, `v0.3.0 – v0.6.0`)
+## 1. Exact VRAM Ledger (`79.30 GiB` Usable per GPU, `v0.3.0 – v0.7.1`)
 
 On 80 GB CMP 170HX cards (`81,920 MiB` nominal), ECC/driver overhead leaves **`79.30 GiB` (`81,201 MiB`)** usable for CUDA processes. In `v0.2.0`, `MAX_NUM_BATCHED_TOKENS=4096` OOM'd. `v0.3.0` reclaimed **`~504 MiB/GPU`** via three structural changes, unlocking `4096`-token prefill chunks while preserving `>= 1.06M` GPU KV and `> 1.16 GiB/GPU` post-stress headroom; `v0.4.0 – v0.6.0` expanded active KV to **`3.46M–7.64M`** via Dual-NV12 HostKV while eliminating peak prefill OOMs via Engram in-place (`-160 MiB`) and `model.py` dead-tensor early-free (`-200 MiB`):
 
@@ -14,7 +14,7 @@ On 80 GB CMP 170HX cards (`81,920 MiB` nominal), ECC/driver overhead leaves **`7
 |---|---:|---|
 | Model weights (`DeepSeek-V4.1-Flash` TP4) | `72.35 GiB` | `VLLM_DSV41_OFFLOAD_VISION_EMBED=1` (`0.904 GiB` ViT offloaded) + **Shared `INT8-g128` Marlin `lm_head`** (`-155.3 MiB` vs BF16, **`-313.2 MiB`** vs BF16 + FP8 draft head) |
 | GPU L0 KV pool (`v0.3.0`: `1.22 GB` → `v0.4.0+`: `1.60 GB`) | `1.14 → 1.49 GiB` | `v0.3.0`: `1.06M–1.32M` GPU KV → `v0.4.0+` with Dual-NV12 HostKV: **`3,459,085–7,643,462` active tokens** (`3.30×–7.29×` @ 1M) |
-| CUDA Graphs (`FULL_AND_PIECEWISE` decode + prefill) | `~1.30 → 1.32 GiB` | Dense decode `1,2,3,4,6,8,12,16,24,32:2-5` + mixed-width `16..192` + 5 piecewise prefill graphs (`+20 MiB` in `v0.6.0` for `HYBRID_MOE=1`) |
+| CUDA Graphs (`FULL_AND_PIECEWISE` decode + prefill) | `~1.30 → 1.36 GiB` | Dense decode `1,2,3,4,6,8,12,16,24,32:2-5` + mixed-width `16..192` + 5 piecewise prefill graphs (`+20 MiB` in `v0.6.0` for `HYBRID_MOE=1`, `+40 MiB` in `v0.7.1` capturing 40-layer deferred-finalize hybrid graphs across `M=80..192`) |
 | `HierNv12 v8.1 / v9 / H2_INT6 / AG_H1` workspace (`<= 40 MiB`) | `0.14 GiB` | `147.6 MiB/GPU` (`-108.8 MiB/GPU` vs unsplit sizing; `+0.5 MiB/GPU` in `v0.6.0` for `4 × 128 KiB` isolated `ag_h1` ping-pong slots; `H2_INT6` adds `0 B`) |
 | Track D-v2 `_FN_BF16_CACHE` (`80 × 0.9375 MiB`) | `+0.07 GiB` | `+75.0 MiB/GPU` (partially offset by `VLLM_OPT_DENSE_HDLAB_SEL=0` saving `34 MiB/GPU`) |
 | Zero-VRAM HDLAB `_ext` cuBLAS/cuBLASLt handles | **`0.00 GiB`** | Reuses PyTorch's `current_blas_handle()` + `0.94 MiB` shared scratch (**`-82 MiB/GPU`** vs standalone handles, `0` prefill OOM stalls) |
@@ -24,10 +24,11 @@ On 80 GB CMP 170HX cards (`81,920 MiB` nominal), ECC/driver overhead leaves **`7
 | **`v0.4.0 / v0.5.0` (`1214` + `HostKV=1` + `KV=1.60 GB` + Engram In-Place)** | **`1,131–1,189` → `319–365 MiB`** | **`3.46M–7.64M` active KV**; Engram in-place reclaims `160 MiB/GPU` peak; `LMCACHE_L2_MAX_GB=120` LRU cap; **0 OOMs / 0 Xids / 0 preemptions** |
 | **`v0.6.0` (`HYBRID_MOE=1` + `AG_H1` + `model.py` Early-Free)** | **`1,119–1,171` → `473–523 MiB` (short) / `33–83 MiB` unmapped NVML (333K+32×120K)** | **`+20 MiB`** Hybrid MoE graph pool + **`+0.5 MiB`** `ag_h1` slots; `model.py` early-free reclaims **`~200 MiB/GPU`** before `engram.wkv` during simultaneous LMCache-SC `M=4096` bursts; **0 OOMs / 0 `expandable_segments` warnings / 0 Xids** |
 | **`v0.7.0` (`MQA_FAST_DECODE=1` + `HYBRID_MID_MIN_M=80` + `NVLINK_DECODE=0`)** | **`1,117–1,189` → `373–445 MiB` (post-`333K + 2×[32×120K]`)** | **`0 B`** static VRAM added by Track 2A/4B (negative Tracks 1 & 3 kept out of live overlays); skipping peer `gpu_slab` IPC mappings (`NVLINK_DECODE=0`) leaves **`373–445 MiB/GPU`** free even after double `32×120K` stress; **0 OOMs / 0 sticky NV12 / 0 Xids** |
+| **`v0.7.1` (40L Deferred-Finalize Hybrid MoE Unlock + Deep-Review Hardening)** | **`1,085–1,157` → `465–537 MiB` (post-`333K + 2×[32×120K]`)** | `Graph capturing` rises `+40 MiB` (`1.34–1.36 GiB`) from capturing 40-layer deferred hybrid graphs across `M=80..192`; post-stress headroom increases **`+92 MiB/GPU`** (`465–537 MiB/GPU`); **0 OOMs / 0 sticky NV12 / 0 Xids** |
 
 ---
 
-## 2. Full Engineering Stack (`v0.3.0 – v0.7.0`)
+## 2. Full Engineering Stack (`v0.3.0 – v0.7.1`)
 
 ### 2.1 Piecewise Prefill Graphs & Shared `INT8-g128` `lm_head` (`opt123`)
 1. **`FULL_AND_PIECEWISE` Prefill Graphs**: Switching from `FULL_DECODE_ONLY` to `prefill_cudagraph_capture_token_sizes=[16,32,64,128,192]` eliminated 43 layers of eager Python dispatch on Broadwell-EP, cutting short TTFT from **`170–188 ms → 52–83 ms` (`-51% to -72%`, `3.3×`)** and 16K warm prefill from `159 ms → 62 ms` (`2.6×`).
@@ -89,7 +90,16 @@ Ported the minimal Apache-2.0 SM80 subset (`sm80_common.cuh`, `argmax_sm80.cu`, 
    - Replaces scalar `e2m1`/`ue8m0` key decode and per-key page table lookup with vectorized `BF16x2` conversion (`e2m1x2_bf16`, `ue8m0_bf16x2`), batched `issue_u32`/`issue_s32` prefetch, and hoisted single-page tile lookup (`block_size % 64 == 0`).
    - 100% bit-exact (`max_abs = 0.0`, `137/137` CPU PASS); GPU-0 2×2 ablation cuts 120K decode **`-16.6%` (`1.20×`)**, 256K decode **`-21.0%` (`1.27×`)**, and 120K/256K prefill **`-6.7% to -7.2%` (`1.07–1.08×`)**, lifting live cold prefill to **`14,540 / 13,802 / 12,432 tok/s`** (`64K/128K/256K`, all-time highs) and 120K `C=1` decode to **`532.3 / 320.6 / 265.0 tok/s`**.
 2. **Track 4B — Mid-M (`M=80..127`) Hybrid TP=4 MoE (`VLLM_OPT_TP4_HYBRID_MID_MIN_M=80`, `MID_BM=32`, `MID_THRESH=8`, `overlays/dsv4_mxfp4_decode.py`)**:
-   - Extends Hybrid TP=4 MoE into `M=80..127` (`M=80: 1.04×`, `M=96: 1.02×`, `M=112: 1.17× / -2.08 ms/step`; `M=48/64` remain native `c1`; `W13_C13_MIN_M=128`), cutting `prose C=32` (`M=96`) step latency by **`-3.01 ms`** short (`36.76 ms`) and **`-1.86 to -3.19 ms`** at 120K (`43.05–49.05 ms`).
+   - Extends Hybrid TP=4 MoE into `M=80..127` (`v0.7.1` true Cold-L2 sweep with native align included: `M=80: 1.09×`, `M=96: 1.05×`, `M=112: 1.09×`; `M=48/64` remain native `c1`; `W13_C13_MIN_M=128`), cutting `prose C=32` (`M=96`) step latency by `-3.01 ms` short (`36.76 ms`) and `-1.86 to -3.19 ms` at 120K (`43.05–49.05 ms`) in `v0.7.0`.
+
+### 2.12 `v0.7.1` Upgrades — 40-Layer Deferred-Finalize Backbone Hybrid MoE Unlock & Deep-Review Hardening
+1. **40-Layer Deferred-Finalize Backbone Hybrid MoE Unlock (`overlays/dsv4_mxfp4_decode.py`, `verification/patch_tp4_hybrid_moe.py`)**:
+   - `DeferringMarlinExperts.apply()` (`quantization.py:333`) calls `fused_marlin_moe(..., mul_topk_weights_in_gemm2=False)` across all 40 backbone `E=384` layers at `M <= 192` so `AllReduceMHC.finalize` (`HierNv12 v9`) fuses router scaling + `moe_sum` + `shared_add` + `INT6` pack. Removing `and mul_topk_weights_in_gemm2`, wiring unweighted W2 (`_h_tw_w2 = empty(0)` / `_h_mul_tw = 0`), enabling `will_use_hybrid()` skip-align, and adding a fail-closed `_h_fallback_align` guard to native `dec2` unlocks **`15/15` `C=32` all-time highs** (`+4.1% to +13.4%` short, `+4.1% to +6.9%` at 120K; short `counting C=32` hits **`4,657.6`** / **`4,606.5 (39.19 ms)`** @ `p=0.95`, 120K `counting C=32` hits **`3,747.4 (49.54 ms)`** @ `p=0.95`, `prose C=32` hits **`2,215.1 (35.35 ms)`**).
+2. **All 5 P0 / 7 P1 / P2 Deep-Review Hardening Fixes**:
+   - Eliminated CUDA UAF dangling `.contiguous().data_ptr()` temporaries in `overlays/mqa_logits.py` (P0-3), aligned `VLLM_DSV41_INDEXER_FUSED_BLKMAX` code default to `"0"` + stripped orphaned `V060 END` marker + fixed `block_max_out` CuTe alignment `16 → 4` in `overlays/ampere_indexer.py` (P0-4/P1-8).
+   - Added pre-`cudaMemsetAsync` `uintptr_t` overlap guards in `mxfp4_bf16tc_sm80.cu` (`REDUCE_MODE=1/2`, GPU-0 verified `rc1=-1, rc2=-1`), removed 4 KiB unused smem from `sm80_align_hybrid_tp4_kernel` (`8208 → 4112 B`), fixed `MID_MIN_M <= 0` disable semantics, `_custom_ops.moe_sum` 3-arg call, and capture-time no-poison (P0-1/P0-2/P1-3).
+   - Coalesced Track 1 (`patch_hier_v9_fd.py`) TX writes via `__shared__ uint4 s_tx_pk[10][13]` 13-lane `st_cg_16` + `spin_eq` backoff (`M=192: 221.32 → 116.78 µs`, **1.90×**), still kept OFF (`1.004×/1.013×` at `M=160/192`, `0.944×–0.976×` at `M=48..128`).
+   - Fixed out-of-the-box CPU selftests (`15/15` host suites PASS), async Cold-L2 flushes + `--min-speedup 1.03` gate in `verify_dense_wide_m192.py`, and kernel accounting (`64/64` stack = `50` active + `14` env-gated off; `+ 10` standalone = `74/74` `0 B spill`).
 
 ---
 
@@ -97,9 +107,9 @@ Ported the minimal Apache-2.0 SM80 subset (`sm80_common.cuh`, `argmax_sm80.cu`, 
 
 DeepSeek-V4.1-Flash has **40 total layers** (`21` YOCO encoder layers `0..20` producing KV + `19` cross-layer-KV decoder layers `21..39`, `sliding_window=128`): long chunked prefill runs `21L`, full-depth decode runs `40L`.
 
-1. **Prefill (`14.8–15.1K tok/s` @ 32K, `12.1–12.3K tok/s` @ 256K at `270 W`)**: At `4096`-token chunks, all 4 GPUs saturate `270.00 W` TDP (`95–99%` SM utilization) across 21-layer hybrid-occupancy BF16-TC MoE, Dense MXFP8 + `cublasLt`, Attention/DSpark, `42×` cross-socket `H2_INT6` AllReduce (`~1.40 ms/call`), and HostKV NV12-split gather + `17.6 µs` island publish barrier.
-2. **Decode `C=32` (`4,334–4,433 tok/s` short, `3,541–3,577 tok/s` @ 120K)**: Dominated by 384-expert MXFP4 MoE HBM2e bandwidth (now split-accelerated by `HYBRID_MOE=1` to `41.89–42.72 ms/step` short / `51.96–52.43 ms/step` @ 120K) + `80×` cross-island PCIe Gen3 `INT6` AllReduce (`~8.5 ms/step` floor) + `mHC`/Dense/Indexer/Attn.
-3. **Decode `C=1` (`9.30–9.92 ms/step` with `HostKV=1`)**: Within ~3 ms of the `~6.3 ms` pure HBM weight-read floor (`~6.3 ms` weights + `~1.8 ms` 80× AR + `~1.2 ms` mHC/Dense/Attn/DSpark).
+1. **Prefill (`14.5–15.0K tok/s` @ `32K–64K`, `12.4K tok/s` @ `256K` cool at `270 W`)**: At `4096`-token chunks, all 4 GPUs saturate `270.00 W` TDP (`95–99%` SM utilization) across 21-layer hybrid-occupancy BF16-TC MoE, Dense MXFP8 + `cublasLt`, bit-exact `BF16x2` Indexer `MqaLogits`, Attention/DSpark, `42×` cross-socket `H2_INT6` AllReduce (`~1.40 ms/call`), and HostKV NV12-split gather + `17.6 µs` island publish barrier.
+2. **Decode `C=32` (`4,607–4,658 tok/s` short, `3,746–3,747 tok/s` @ 120K)**: Dominated by 384-expert MXFP4 MoE HBM2e bandwidth (now split-accelerated across all 40 deferred backbone layers by `HYBRID_MOE=1` down to **`39.19–40.59 ms/step`** short / **`49.54–50.14 ms/step`** @ 120K) + `80×` cross-island PCIe Gen3 `INT6` AllReduce (`~8.5 ms/step` floor) + `mHC`/Dense/Indexer/Attn.
+3. **Decode `C=1` (`9.60–10.21 ms/step` short / `10.47–11.29 ms` @ 120K with `HostKV=1`)**: Within ~3.3 ms of the `~6.3 ms` pure HBM weight-read floor (`~6.3 ms` weights + `~1.8 ms` 80× AR + `~1.5 ms` mHC/Dense/Attn/DSpark/HostKV).
 
 ---
 
@@ -119,6 +129,7 @@ DeepSeek-V4.1-Flash has **40 total layers** (`21` YOCO encoder layers `0..20` pr
 12. **LMCache `end_session` hygiene**: When short-circuiting `start_load_kv` / `lookup` for locally-covered requests, also bypass `end_session` so LMCache never emits `Session ... not found, skipping touch` warnings.
 13. **`ksplit_nobarrier_split` valid config subset**: Only lock-free `cfg ∈ {32, 38, 42, 48, 62, 82}` are valid for `ksplit_nobarrier_split`; never sweep spin-table IDs into the split path.
 14. **`hisparse_resolve_residency` cross-GPU non-determinism (`v0.6.1` hotfix)**: Upstream `torch.ops._C_cache_ops.hisparse_resolve_residency` uses multi-warp parallel LRU atomics and diverges across identical GPUs (`T=1`: `ddgi=28/40, dsc=2/40`; `T=192`: `dsc=19/20, dsh=19/20, dsd=19/20`). Always keep **`VLLM_DSV41_HOST_KV_NVLINK_DECODE=0`** so decode reads local NUMA-mirrored HostKV via `hisparse_gather_compact` (`~9 µs` on 0 misses, zero cross-rank `gpu_slab` writes), while prefill retains single-owner (`local_idx == 0`) deterministic `sm80_prefill_dedup_nv12_split` + `gather_dev` + `nv12_island_barrier`.
+15. **Deferred-finalize `mul_topk_weights_in_gemm2=False` vs `will_use_hybrid()` skip-align (`v0.7.1`)**: `DeferringMarlinExperts.apply()` calls `fused_marlin_moe(..., mul_topk_weights_in_gemm2=False)` on all 40 backbone `E=384` layers at `M <= 192`. Any `will_use_hybrid()` predicate that omits `mul_topk_weights_in_gemm2` while the dispatch gate still requires `True` sets `sorted_token_ids=None` and dumps all 40 layers into slow `_fused_marlin_moe` (`+3.4 ms/step`). Keep both predicates identical, support `mul_topk_weights_in_gemm2=False` natively in Hybrid TP=4 MoE, and enforce a fail-closed `_h_fallback_align` guard to native `dec2`.
 
 ---
 
@@ -139,7 +150,7 @@ DeepSeek-V4.1-Flash has **40 total layers** (`21` YOCO encoder layers `0..20` pr
 | `LMCACHE_L1_SIZE_GB=128` | **Rejected** | `cudaHostRegister` MMU page tables cost `~536 MiB/GPU`, triggering OOM alongside dense graphs. `64 GiB` is 100% OOM-free. |
 | Per-card undervolt/OC (`+225/1590`, `+150/1560`) | **Rejected** | Hit `Xid 172/48` (GPC SRAM ECC) on one unlocked 128-SM card under real vLLM transients. Stock V/F + `270 W` is 100% Xid-free. |
 | `ld.global.cg` on cross-QPI zero-copy host reads (HierNv12 AR) | **Rejected** | Bypassing L1 fragmented 128B PCIe bursts into 32B sectors (`+5–6 µs` slower at `M=144..192`). *(Note: for HostKV non-temporal gathers, `HOSTKV_HOST_LD_CG=1` won A/B and is kept ON.)* |
-| `VLLM_HIER_V9_INT6_FD=1` (`v0.7.0` Track 1 full-duplex PCIe INT6) | **Kept `0`** | 2 zero-spill SM80 kernels (`96/95 regs`, 4-GPU `bd=0`), but `0.548×–0.950×` at `M=48..192` vs register-resident half-duplex: splitting 20 warps into 10 TX + 10 RX + HBM `local_q_scratch` roundtrip outweighs overlapping `<= 33 µs` PCIe transfers. |
+| `VLLM_HIER_V9_INT6_FD=1` (`v0.7.0 / v0.7.1` Track 1 full-duplex PCIe INT6) | **Kept `0`** | 2 zero-spill SM80 kernels (`96/95 regs`, 4-GPU `bd=0`). In `v0.7.1`, coalescing 4-lane strided TX into 13-lane SMEM-staged `st_cg_16` + `spin_eq` cut `M=192` latency **1.90×** (`221.32 → 116.78 µs`), but FD still edges half-duplex only by `1.004× / 1.013×` (`-1.51 µs`) at `M=160/192` while trailing `0.944×–0.976×` at `M=48..128`. |
 | `VLLM_DSV41_INDEXER_FUSED_BLKMAX=1` (`v0.7.0` Track 2B) | **Kept `0`** | Bit-exact (`max_abs=0.0`), `+8%` on `120K` prefill, but `-4%` @ `120K` (`0.762 → 0.797 ms`) and `-17%` @ `256K` (`1.344 → 1.612 ms`) decode due to inner-loop `mqa_logits` occupancy drop. |
-| `VLLM_OPT_DENSE_WIDE_M192=1` (`v0.7.0` Track 3 `S=1` dense MXFP8) | **Kept `0`** | 8 zero-spill kernels (`1,152/1,152` accuracy PASS, `worst cos=0.999998`), but **`0/108` wins (`0.42×–0.98×`)** vs stock `splitk_wide (S=2..10)` because `S=1` spawns only `27–84` CTAs on 122 SMs (wave starvation). |
-| `VLLM_OPT_BF16TC_W2_FUSED_SUM=bf16/fp32` (`v0.7.0` Track 4A) | **Kept `0`** | 9 zero-spill kernels (`22/22` in `libmxfp4_bf16tc.so`, `12/12` accuracy PASS), but SM80 cross-CTA L2 atomics (`bf16` CAS `0.855–0.889×`, `fp32` RED `0.923–0.951×`) lose to `STG.128` + `1.6 TB/s` `ops.moe_sum`. |
+| `VLLM_OPT_DENSE_WIDE_M192=1` (`v0.7.0` Track 3 `S=1` dense MXFP8) | **Kept `0`** | 8 zero-spill kernels (`1,152/1,152` accuracy PASS, `worst cos=0.999998`), but **`0/108` wins (`0.42×–0.98×`)** vs stock `splitk_wide (S=2..10)` due to redundant M-tiling (`BM=32/64`), `STG.32` stores, and 122-SM wave starvation (`S=1` spawns only `27–84` CTAs). |
+| `VLLM_OPT_BF16TC_W2_FUSED_SUM=bf16/fp32` (`v0.7.0` Track 4A) | **Kept `0`** | 9 zero-spill kernels (`22/22` in `libmxfp4_bf16tc.so`, `12/12` accuracy PASS), but full-layer (`w13 + w2 + moe_sum`) SM80 cross-CTA L2 atomics (`bf16` CAS `0.855–0.889×`, `fp32` RED `0.923–0.951×`) lose to `STG.128` + `1.6 TB/s` `ops.moe_sum`. |

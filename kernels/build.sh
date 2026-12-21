@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Build all four SM80 shared libraries from source and verify 0-byte register
 # spill across every compiled kernel via `ptxas -v`:
-#   1. overlays/libmxfp4_bf16tc.so      (Track B-v2 + Track #7 hybrid align + v0.7.0 w2 reduce, 22 kernels)
+#   1. overlays/libmxfp4_bf16tc.so      (Track B-v2 + Track #7 hybrid align + v0.7 w2 reduce, 22 kernels)
 #   2. overlays/libsm80_kernels.so      (Minimal 4-module HDLAB SM80 suite + _ext)
-#   3. overlays/libhostkv_sm80.so       (Dual-NV12 HostKV gather/dedup/barrier, 10 kernels)
+#   3. overlays/libhostkv_sm80.so       (Dual-NV12 HostKV gather/dedup/barrier, 10 __global__ / 11 ptxas instantiations)
 #   4. overlays/libtp_local_topp_sm80.so (Certified TP-local top_p/top_k, 5 kernels)
 #
 # Usage:

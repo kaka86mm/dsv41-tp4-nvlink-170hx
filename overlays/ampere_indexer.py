@@ -332,7 +332,7 @@ def _prefill_topk(
 # <<< AMPERE_INDEXER_V060_PATCH:indexer_compact_flags v1 END
 # >>> AMPERE_INDEXER_V070_PATCH:indexer_prefill_fused_flags v1 BEGIN
     fused_blkmax = (
-        os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "1") == "1"
+        os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "0") == "1"
         and _indexer_logits_supports_block_max()
     )
 # <<< AMPERE_INDEXER_V070_PATCH:indexer_prefill_fused_flags v1 END
@@ -892,7 +892,7 @@ def _decode_rows_topk(
 # <<< AMPERE_INDEXER_V060_PATCH:indexer_chunk_align v1 END
 # >>> AMPERE_INDEXER_V070_PATCH:indexer_decode_fused_flags v1 BEGIN
     fused_blkmax = (
-        os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "1") == "1"
+        os.environ.get("VLLM_DSV41_INDEXER_FUSED_BLKMAX", "0") == "1"
         and _indexer_logits_supports_block_max()
     )
 # <<< AMPERE_INDEXER_V070_PATCH:indexer_decode_fused_flags v1 END
@@ -944,7 +944,6 @@ def _decode_rows_topk(
             **paged_kwargs,
         )
 # <<< AMPERE_INDEXER_V070_PATCH:indexer_decode_paged_call v1 END
-# <<< AMPERE_INDEXER_V060_PATCH:indexer_paged_call v1 END
         if not own:
             _select(
                 logits,

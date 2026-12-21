@@ -24,22 +24,34 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
-DEFAULT_OVERLAYS = REPO / "overlays" if (REPO / "overlays").is_dir() else REPO / "overlays-1214"
+DEFAULT_OVERLAYS = (
+    REPO / "overlays-1214"
+    if (REPO / "overlays-1214").is_dir()
+    else REPO / "overlays"
+)
 
 
-def resolve_refs(refs_dir: str | None) -> Path:
+def resolve_refs(refs_dir: str | None, overlays_dir: str | None = None) -> Path:
     """Locate reference files without hard-coded user or host paths."""
     if refs_dir:
         return Path(refs_dir)
     env = os.environ.get("V060_REFS_DIR")
     if env:
         return Path(env)
-    for cand in (DEFAULT_OVERLAYS, REPO / "overlays", REPO / "overlays-1214"):
-        if (cand / "lmcache_mp_connector.py").is_file() and (cand / "mqa_logits.py").is_file():
+    candidates = []
+    if overlays_dir:
+        candidates.append(Path(overlays_dir))
+    candidates.extend((
+        REPO / "overlays-1214",
+        REPO / "overlays",
+    ))
+    for cand in candidates:
+        if ((cand / "lmcache_mp_connector.py").is_file()
+                and (cand / "mqa_logits.py").is_file()):
             return cand
     raise FileNotFoundError(
-        "could not locate reference files (lmcache_mp_connector.py, mqa_logits.py); "
-        "pass --refs-dir or set V060_REFS_DIR"
+        "could not locate reference files (lmcache_mp_connector.py, mqa_logits.py) "
+        "under overlays-1214 or overlays; pass --refs-dir or set V060_REFS_DIR"
     )
 
 
@@ -78,6 +90,11 @@ def test_patchers(c: Checks, refs: Path, overlays: Path) -> tuple[str, str, str]
     print("\n== 1. Patcher tests (temp copies only)")
     pl = HERE / "patch_lmcache_shortcircuit.py"
     pi = HERE / "patch_indexer_v060.py"
+    v070_superseded = False
+    for name in ("mqa_logits.py", "ampere_indexer.py"):
+        p = overlays / name
+        if p.is_file() and "V070_PATCH:" in p.read_text():
+            v070_superseded = True
     _tmp_compile(pl, "pl")
     _tmp_compile(pi, "pi")
     c.ok(True, "both patcher scripts py_compile")
@@ -90,8 +107,10 @@ def test_patchers(c: Checks, refs: Path, overlays: Path) -> tuple[str, str, str]
         shutil.copyfile(refs / "lmcache_mp_connector.py", lmc_src)
         os.chmod(lmc_src, 0o751)
         orig_lmc = lmc_src.read_text()
+        orig_lmc_patched = (
+            "LMCACHE_LOCAL_SHORT_CIRCUIT_PATCH:" in orig_lmc
+        )
 
-        orig_lmc_already_patched = "LMCACHE_LOCAL_SHORT_CIRCUIT_PATCH:" in orig_lmc
         r = _run_py(pl, ["--src", str(lmc_src), "--output", str(lmc_out), "--dry-run"])
         c.eq(r.returncode, 0, "lmcache --dry-run exit 0")
         c.ok(not lmc_out.exists(), "lmcache --dry-run writes nothing")
@@ -102,7 +121,10 @@ def test_patchers(c: Checks, refs: Path, overlays: Path) -> tuple[str, str, str]
         c.ok(lmc_src.read_text() == orig_lmc, "lmcache --output leaves source untouched")
         c.eq(stat.S_IMODE(os.stat(lmc_out).st_mode), 0o751, "lmcache preserves mode")
         patched_lmc = lmc_out.read_text()
-        c.ok(orig_lmc_already_patched or patched_lmc != orig_lmc, "lmcache content patched or canonical")
+        if orig_lmc_patched:
+            c.eq(patched_lmc, orig_lmc, "lmcache already patched canonical")
+        else:
+            c.ok(patched_lmc != orig_lmc, "lmcache content changed")
         _tmp_compile(lmc_out, "lmc_out")
         c.ok(True, "lmcache patched output py_compile")
         c.ok("import os\n" in patched_lmc, "lmcache import os added")
@@ -115,8 +137,10 @@ def test_patchers(c: Checks, refs: Path, overlays: Path) -> tuple[str, str, str]
         c.eq(r.returncode, 0, "lmcache second apply exit 0")
         c.eq(lmc_out.read_text(), patched_lmc, "lmcache idempotent second apply")
         r = _run_py(pl, ["--src", str(lmc_src), "--check"])
-        c.ok((r.returncode == 0) if orig_lmc_already_patched else (r.returncode != 0),
-             "lmcache --check matches initial state")
+        if orig_lmc_patched:
+            c.eq(r.returncode, 0, "lmcache --check passes on canonical source")
+        else:
+            c.ok(r.returncode != 0, "lmcache --check fails on unpatched")
 
         # stale body inside marker -> upgraded to canonical
         stale = patched_lmc.replace(
@@ -155,6 +179,15 @@ def test_patchers(c: Checks, refs: Path, overlays: Path) -> tuple[str, str, str]
         r = _run_py(pl, ["--overlays-dir", str(ovr_lmc_dir), "--check"])
         c.eq(r.returncode, 0, "lmcache --overlays-dir --check passes")
 
+        if v070_superseded:
+            print(
+                "[skip] v0.6.0 indexer patcher roundtrip superseded by "
+                "v0.7.0 (use verify_indexer_v070.py)"
+            )
+            mqa_cur = (overlays / "mqa_logits.py").read_text()
+            amp_cur = (overlays / "ampere_indexer.py").read_text()
+            return patched_lmc, mqa_cur, amp_cur
+
         # ---------------- indexer ----------------
         ovr = td / "ovr"
         ovr.mkdir()
@@ -169,20 +202,18 @@ def test_patchers(c: Checks, refs: Path, overlays: Path) -> tuple[str, str, str]
         iargs = ["--only", "all", "--mqa-src", str(mqa_p), "--overlays-dir", str(ovr)]
 
         orig_amp_already_patched = "AMPERE_INDEXER_V060_PATCH:" in orig_amp
-        orig_mqa_already_patched = "MQA_LOGITS_V060_PATCH:" in orig_mqa
         r = _run_py(pi, [*iargs, "--dry-run"])
         c.eq(r.returncode, 0, "indexer --dry-run exit 0")
         c.ok(mqa_p.read_text() == orig_mqa and amp_p.read_text() == orig_amp,
              "indexer --dry-run writes nothing")
         r = _run_py(pi, [*iargs, "--check"])
-        c.ok((r.returncode == 0) if (orig_mqa_already_patched and orig_amp_already_patched) else (r.returncode != 0),
-             "indexer --check matches initial state")
+        c.ok(r.returncode != 0, "indexer --check fails before patch")
 
         r = _run_py(pi, iargs)
         c.eq(r.returncode, 0, f"indexer apply exit 0: {r.stdout.strip()}")
         patched_mqa = mqa_p.read_text()
         patched_amp = amp_p.read_text()
-        c.ok((orig_mqa_already_patched or patched_mqa != orig_mqa) and (orig_amp_already_patched or patched_amp != orig_amp),
+        c.ok(patched_mqa != orig_mqa and (orig_amp_already_patched or patched_amp != orig_amp),
              "indexer files patched or canonical")
         c.eq(stat.S_IMODE(os.stat(mqa_p).st_mode), 0o740, "mqa mode preserved")
         c.eq(stat.S_IMODE(os.stat(amp_p).st_mode), 0o755, "ampere mode preserved")
@@ -640,6 +671,8 @@ def test_ampere(c: Checks, patched_amp: str, patched_mqa: str) -> None:
 def test_mqa_launchers(c: Checks, patched_mqa: str) -> None:
     print("\n== 3b. mqa_logits launcher arg-order tests")
     import torch
+    v070_mqa = "MQA_LOGITS_V070_PATCH:" in patched_mqa
+    expected_config_args = 9 if v070_mqa else 7
     vstart = patched_mqa.index(
         "        if cutlass.const_expr(\n"
         "            self.paged\n"
@@ -681,6 +714,8 @@ def test_mqa_launchers(c: Checks, patched_mqa: str) -> None:
         "Int32": lambda v: v,
         "current_cu_stream": lambda: object(),
     }
+    if v070_mqa:
+        ns["_fast_decode_enabled"] = lambda: False
     kernel_calls = []
     launch_calls = []
 
@@ -714,7 +749,8 @@ def test_mqa_launchers(c: Checks, patched_mqa: str) -> None:
         splits=1, group=6, row_req_ids=req_ids,
     )
     kargs = kernel_calls[-1]
-    c.eq(len(kargs), 7, "paged _kernel receives 7 config args")
+    c.eq(len(kargs), expected_config_args,
+         f"paged _kernel receives {expected_config_args} config args")
     c.eq(kargs[4], 6, "paged _kernel group arg is 6")
     c.eq(kargs[5], False, "paged _kernel fp8 arg is False (not row_req_ids flag)")
     c.eq(kargs[6], True, "paged _kernel has_row_req_ids arg is True")
@@ -737,7 +773,8 @@ def test_mqa_launchers(c: Checks, patched_mqa: str) -> None:
         splits=1, row_req_ids=req_ids,
     )
     kargs = kernel_calls[-1]
-    c.eq(len(kargs), 7, "candidate _kernel receives 7 config args")
+    c.eq(len(kargs), expected_config_args,
+         f"candidate _kernel receives {expected_config_args} config args")
     c.eq(kargs[3], 64, "candidate _kernel candidate_block arg is 64")
     c.eq(kargs[4], 1, "candidate _kernel group arg is 1")
     c.eq(kargs[5], False, "candidate _kernel fp8 argv is False (MXFP4)")
@@ -978,7 +1015,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cpu_selftest:
         c = Checks()
-        refs_path = resolve_refs(args.refs_dir)
+        refs_path = resolve_refs(args.refs_dir, args.overlays_dir)
         print(f"refs={refs_path} overlays={args.overlays_dir}")
         patched_lmc, patched_mqa, patched_amp = test_patchers(
             c, refs_path, Path(args.overlays_dir))

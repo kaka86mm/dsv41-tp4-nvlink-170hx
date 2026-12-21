@@ -357,10 +357,9 @@ def fused_marlin_moe(
     # <<< OPT_BF16TC_MOE_BEGIN
     # OPT_BF16TC_MOE (Track B-v2): zero-spill single-acc prescaled SM80 BF16-TC grouped MoE
     _orig_M = hidden_states.size(0)
-    _ob_scope = locals()
-    _ob_inplace = bool(_ob_scope.get("inplace", False))
-    if (
-        os.environ.get("VLLM_OPT_BF16TC_MOE", "0") == "1"
+    _ob_en = os.environ.get("VLLM_OPT_BF16TC_MOE", "0") == "1"
+    _ob_pre = (
+        _ob_en
         and _orig_M >= int(os.environ.get("VLLM_OPT_BF16TC_MIN_M", "256"))
         and not torch.cuda.is_current_stream_capturing()
         and quant_type == scalar_types.float4_e2m1f
@@ -385,12 +384,6 @@ def fused_marlin_moe(
         and w2_scale is not None
         and w1_scale.dtype == torch.float8_e8m0fnu
         and w2_scale.dtype == torch.float8_e8m0fnu
-        and _ob_scope.get("g_idx1", None) is None
-        and _ob_scope.get("g_idx2", None) is None
-        and _ob_scope.get("sort_indices1", None) is None
-        and _ob_scope.get("sort_indices2", None) is None
-        and _ob_scope.get("input_dtype", None) is None
-        and bool(_ob_scope.get("is_k_full", True))
         and w1.is_contiguous()
         and w2.is_contiguous()
         and w1_scale.is_contiguous()
@@ -404,6 +397,17 @@ def fused_marlin_moe(
                 and getattr(activation_config, "beta", 0.0) == 0.0
             )
         )
+    )
+    _ob_scope = locals() if _ob_pre else {}
+    _ob_inplace = bool(_ob_scope.get("inplace", False))
+    if (
+        _ob_pre
+        and _ob_scope.get("g_idx1", None) is None
+        and _ob_scope.get("g_idx2", None) is None
+        and _ob_scope.get("sort_indices1", None) is None
+        and _ob_scope.get("sort_indices2", None) is None
+        and _ob_scope.get("input_dtype", None) is None
+        and bool(_ob_scope.get("is_k_full", True))
     ):
         _N_inter = (w2.shape[1] * 16) if (w1.ndim == 3 and w2.ndim == 3) else 0
         _E_local = int(w1.shape[0])
@@ -483,25 +487,56 @@ def fused_marlin_moe(
             if _blib:
                 _ob_log = getattr(fused_marlin_moe, "_opt_bf16tc_log", None)
                 _hs = hidden_states if hidden_states.is_contiguous() else hidden_states.contiguous()
+                def _ob_overlaps(_a, _b):
+                    return (
+                        _a is not None
+                        and _b is not None
+                        and _a.device == _b.device
+                        and _a.data_ptr() < _b.data_ptr() + _b.numel() * _b.element_size()
+                        and _b.data_ptr() < _a.data_ptr() + _a.numel() * _a.element_size()
+                    )
                 _dir_inited = getattr(fused_marlin_moe, "_opt_bf16tc_inited_devs", None)
                 if _dir_inited is None:
                     _dir_inited = set()
                     fused_marlin_moe._opt_bf16tc_inited_devs = _dir_inited
+                _dir_failed = getattr(fused_marlin_moe, "_opt_bf16tc_failed_devs", None)
+                if _dir_failed is None:
+                    _dir_failed = set()
+                    fused_marlin_moe._opt_bf16tc_failed_devs = _dir_failed
                 _ob_dev = _hs.device.index
                 if _ob_dev is None:
                     _ob_dev = torch.cuda.current_device()
-                if _ob_dev not in _dir_inited:
-                    with torch.cuda.device(_hs.device):
-                        _ob_rc_init = _blib.opt_mxfp4_bf16tc_init()
-                    if _ob_rc_init == 0:
-                        _dir_inited.add(_ob_dev)
-                    elif _ob_log is not None:
-                        if not getattr(fused_marlin_moe, "_opt_bf16tc_warned_init", False):
+                if _ob_dev not in _dir_inited and _ob_dev not in _dir_failed:
+                    _ob_cap_ok = False
+                    try:
+                        _ob_cap_ok = tuple(torch.cuda.get_device_capability(_hs.device)) >= (8, 0)
+                    except Exception:
+                        _ob_cap_ok = False
+                    if not _ob_cap_ok:
+                        _dir_failed.add(_ob_dev)
+                        if _ob_log is not None and not getattr(fused_marlin_moe, "_opt_bf16tc_warned_init", False):
                             fused_marlin_moe._opt_bf16tc_warned_init = True
                             _ob_log.warning(
-                                "VLLM_OPT_BF16TC_MOE: opt_mxfp4_bf16tc_init() rc=%d on device %d",
-                                _ob_rc_init, _ob_dev,
+                                "VLLM_OPT_BF16TC_MOE: device %d is not SM80+; disabling fast path",
+                                _ob_dev,
                             )
+                    else:
+                        try:
+                            with torch.cuda.device(_hs.device):
+                                _ob_rc_init = _blib.opt_mxfp4_bf16tc_init()
+                        except Exception:
+                            _ob_rc_init = -1
+                        if _ob_rc_init == 0:
+                            _dir_inited.add(_ob_dev)
+                        else:
+                            _dir_failed.add(_ob_dev)
+                            if _ob_log is not None and not getattr(fused_marlin_moe, "_opt_bf16tc_warned_init", False):
+                                fused_marlin_moe._opt_bf16tc_warned_init = True
+                                _ob_log.warning(
+                                    "VLLM_OPT_BF16TC_MOE: opt_mxfp4_bf16tc_init() rc=%d on device %d",
+                                    _ob_rc_init, _ob_dev,
+                                )
+            if _blib and _ob_dev in _dir_inited:
                 _bm_env = os.environ.get("VLLM_OPT_BF16TC_BM", "").strip()
                 if _bm_env in ("16", "32", "64"):
                     _bm_b = int(_bm_env)
@@ -565,10 +600,8 @@ def fused_marlin_moe(
                             and (output.data_ptr() & 15) == 0
                         )
                     )
-                    and (
-                        output is None
-                        or output.data_ptr() != _hs.data_ptr()
-                    )
+                    and not _ob_overlaps(output, _hs)
+                    and (_w2_rmode != 1 or not _ob_overlaps(output, _ic2))
                     and (output is not None or not _ob_inplace)
                 ):
                     _ob_w2_fused = True
@@ -600,6 +633,8 @@ def fused_marlin_moe(
                             and _c13.is_contiguous()
                             and (_c13.data_ptr() & 15) == 0
                             and _c13.numel() * _c13.element_size() >= _ob_fbytes
+                            and not _ob_overlaps(_c13, output)
+                            and not _ob_overlaps(_c13, _ic2)
                         ):
                             _ob_scratch = _c13.view(torch.uint8).reshape(-1)[:_ob_fbytes].view(torch.float32)
                         else:
@@ -654,7 +689,7 @@ def fused_marlin_moe(
                     _moe_out = _ic3.view(_orig_M, topk, K)
                     if output is None:
                         output = hidden_states if _ob_inplace else torch.empty_like(hidden_states)
-                    if moe_sum is None:
+                    if moe_sum is None or moe_sum is ops.moe_sum:
                         ops.moe_sum(_moe_out, output)
                         return output
                     _res = moe_sum(_moe_out, output, topk_ids, expert_map)

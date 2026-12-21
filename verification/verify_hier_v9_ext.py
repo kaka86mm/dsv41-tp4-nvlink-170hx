@@ -42,7 +42,11 @@ from pathlib import Path
 import numpy as np
 
 TAG = "HIER_V9_EXT"
-OVERLAYS_DEFAULT = "overlays"
+REPO = Path(__file__).resolve().parent.parent
+DEFAULT_OVERLAYS = (
+    REPO / "overlays-1214" if (REPO / "overlays-1214").is_dir() else REPO / "overlays"
+)
+OVERLAYS_DEFAULT = DEFAULT_OVERLAYS.name
 HOST_NAME = "host_shm_all_reduce.py"
 INDEXER_NAME = "ampere_indexer.py"
 H = 5120
@@ -166,14 +170,35 @@ def resolve_overlay(name: str, overlays_dir: str | None) -> Path:
         if cand.is_file():
             return cand
         raise FileNotFoundError(f"{name} not found under {overlays_dir}")
-    here = Path(__file__).resolve().parent
-    repo = here.parent
-    for dname in (OVERLAYS_DEFAULT, "overlays-1214"):
-        for base in (repo / dname, Path.cwd() / dname):
-            cand = base / name
-            if cand.is_file():
-                return cand
-    raise FileNotFoundError(f"cannot find {OVERLAYS_DEFAULT}/{name}; pass --overlays-dir")
+    for base in (
+        DEFAULT_OVERLAYS,
+        REPO / "overlays-1214",
+        REPO / "overlays",
+        Path.cwd() / "overlays-1214",
+        Path.cwd() / "overlays",
+    ):
+        cand = base / name
+        if cand.is_file():
+            return cand
+    raise FileNotFoundError(
+        f"cannot find {name} under overlays-1214 or overlays; pass --overlays-dir"
+    )
+
+
+def _strip_marker_region(text: str, name: str) -> str:
+    pattern = re.compile(
+        r"^[ \t]*(?://|#)[ \t]*>>>[ \t]*"
+        + re.escape(TAG)
+        + r":"
+        + re.escape(name)
+        + r"[ \t]+BEGIN[ \t]*\n.*?^[ \t]*(?://|#)[ \t]*<<<[ \t]*"
+        + re.escape(TAG)
+        + r":"
+        + re.escape(name)
+        + r"[ \t]+END[ \t]*\n?",
+        re.MULTILINE | re.DOTALL,
+    )
+    return pattern.sub("", text)
 
 
 def count_args(text: str, marker: str, open_char: str = "(", close_char: str = ")") -> int:
@@ -259,8 +284,16 @@ def patcher_checks(overlays_dir: str | None) -> int:
     repo = here.parent
     host_cur = host_path.read_text(encoding="utf-8")
     idx_cur = idx_path.read_text(encoding="utf-8")
-    host_base = _git_baseline(repo, f"overlays/{HOST_NAME}") or _git_baseline(repo, f"overlays-1214/{HOST_NAME}")
-    idx_base = _git_baseline(repo, f"overlays/{INDEXER_NAME}") or _git_baseline(repo, f"overlays-1214/{INDEXER_NAME}")
+    try:
+        host_rel = str(host_path.resolve().relative_to(repo.resolve()))
+    except ValueError:
+        host_rel = f"overlays-1214/{HOST_NAME}"
+    try:
+        idx_rel = str(idx_path.resolve().relative_to(repo.resolve()))
+    except ValueError:
+        idx_rel = f"overlays-1214/{INDEXER_NAME}"
+    host_base = _git_baseline(repo, host_rel)
+    idx_base = _git_baseline(repo, idx_rel)
     # If HEAD is already patched (e.g. after commit), strip via our own
     # unpatched reconstruction is impossible for replaced functions; in that
     # case still exercise idempotency/stale/malformed paths on the current text.
@@ -397,9 +430,14 @@ def patcher_checks(overlays_dir: str | None) -> int:
             else:
                 raise AssertionError(f"malformed host marker {label} did not raise")
 
-        # Missing anchors raise PatchError.
-        missing_host = host_base.replace(
-            "  Flag v9_ag[2][MAX_BLOCKS];\n", "  Flag v9_ag_MISSING[2][MAX_BLOCKS];\n", 1
+        # Missing anchors raise PatchError on unpatched and already-patched
+        # overlays alike: strip the marker region first so the anchor path
+        # (not the marker-replace branch) is genuinely exercised.
+        host_anchor = "  Flag v9_ag[2][MAX_BLOCKS];\n"
+        missing_host = _strip_marker_region(host_base, "ipc_flags")
+        assert host_anchor in missing_host
+        missing_host = missing_host.replace(
+            host_anchor, "  Flag v9_ag_MISSING[2][MAX_BLOCKS];\n", 1
         )
         assert missing_host != host_base
         try:
@@ -408,9 +446,11 @@ def patcher_checks(overlays_dir: str | None) -> int:
             checks += 1
         else:
             raise AssertionError("missing host anchor did not raise")
-        missing_idx = idx_base.replace(
-            '_ampere_all_gather: "AmpereAllGather | None" = None\n',
-            '_ampere_all_gather_MISSING = None\n', 1,
+        idx_anchor = '_ampere_all_gather: "AmpereAllGather | None" = None\n'
+        missing_idx = _strip_marker_region(idx_base, "ampere_helper")
+        assert idx_anchor in missing_idx
+        missing_idx = missing_idx.replace(
+            idx_anchor, '_ampere_all_gather_MISSING = None\n', 1,
         )
         assert missing_idx != idx_base
         try:
