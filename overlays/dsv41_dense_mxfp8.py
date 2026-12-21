@@ -349,6 +349,76 @@ def scratch(device: torch.device):
     return _alloc_scratch_on_stream(device, stream)
 
 
+# <<< OPT_TP4_SPLITK_WIDE_TABLE_BEGIN
+# Track W2: 122-SM / 270W wide split-K table (M = 65..192), fail-closed.
+_OPT_TP4_SPLITK_WIDE: dict[int, dict[tuple[int, int], tuple[int, int]]] = {
+    72: {
+        (1280, 8192): (122, 2),
+        (5120, 1792): (164, 8),
+        (6144, 6400): (122, 5),
+    },
+    80: {
+        (1280, 8192): (122, 2),
+        (1280, 12288): (122, 1),
+    },
+    96: {
+        (1280, 8192): (162, 2),
+        (1280, 12288): (122, 1),
+    },
+    112: {
+        (1280, 8192): (82, 1),
+        (2048, 5120): (84, 3),
+        (5120, 1792): (82, 8),
+        (6144, 6400): (162, 5),
+        (5120, 1152): (82, 6),
+    },
+    128: {
+        (576, 5120): (164, 3),
+        (2048, 5120): (82, 3),
+        (5120, 1792): (82, 8),
+        (6144, 6400): (164, 5),
+    },
+    144: {
+        (576, 5120): (84, 1),
+        (1280, 8192): (122, 1),
+        (5120, 1792): (82, 6),
+        (6144, 6400): (122, 5),
+    },
+    160: {
+        (576, 5120): (84, 1),
+        (1280, 8192): (122, 1),
+        (6144, 6400): (122, 5),
+    },
+    176: {
+        (1280, 8192): (122, 1),
+        (5120, 1152): (84, 8),
+    },
+    192: {
+        (1280, 8192): (122, 1),
+        (5120, 1152): (122, 6),
+    },
+}
+
+def _opt_tp4_splitk_wide_enabled() -> bool:
+    return os.environ.get("VLLM_OPT_TP4_SPLITK_WIDE", "1") == "1"
+
+def _opt_tp4_splitk_wide_lookup(M: int, K: int, N: int):
+    if not _opt_tp4_splitk_wide_enabled() or M <= 64 or M > 192:
+        return None
+    for _t in sorted(_OPT_TP4_SPLITK_WIDE):
+        if M <= _t:
+            _cells = _OPT_TP4_SPLITK_WIDE[_t]
+            _e = _cells.get((K, N))
+            if _e is None:
+                return None
+            _cfg, _arg = int(_e[0]), int(_e[1])
+            if (K, N) == (5120, 1152) and _arg < 2:
+                return None
+            if _arg != 1 and _arg * M * N > _T.SCRATCH_FLOATS:
+                return None
+            return (_cfg, _arg)
+    return None
+# >>> OPT_TP4_SPLITK_WIDE_TABLE_END
 def select(M: int, K: int, N: int, sm_count: int = 0):
     """-> ("ksplit_nobar"|"streamk"|"splitk"|"splitk_wide", cfg, arg) or None (use Marlin)."""
     if not any(lo <= M <= hi for lo, hi in _T.RANGES.get((K, N), ())):
@@ -389,6 +459,12 @@ def select(M: int, K: int, N: int, sm_count: int = 0):
             kn = KSPLIT_NOBAR_M64.get((K, N))
         if kn is not None and _ksplit_nobar_fits(kn, N, sm_count):
             return ("ksplit_nobar", kn, 0)
+    # <<< OPT_TP4_SPLITK_WIDE_SELECT_BEGIN
+    if M > 64 and _opt_tp4_splitk_wide_enabled():
+        _tp4_sw = _opt_tp4_splitk_wide_lookup(M, K, N)
+        if _tp4_sw is not None:
+            return ("splitk_wide", _tp4_sw[0], _tp4_sw[1])
+    # >>> OPT_TP4_SPLITK_WIDE_SELECT_END
     tab, kind = (_T.SPLITK_TIERS, "splitk") if M <= 64 else (_T.SPLITK_WIDE_TIERS, "splitk_wide")
     for t in sorted(tab):
         if M <= t:

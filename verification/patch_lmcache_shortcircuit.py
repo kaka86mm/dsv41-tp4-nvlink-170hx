@@ -23,10 +23,17 @@ still reports only complete chunks (`(num_computed_tokens // chunk_sz) *
 chunk_sz`) as stored so the straddling chunk is stored asynchronously after
 prefill.
 
+v0.9.0 Region 2: `build_connector_meta()` unconditionally reported
+per-request block allocation deltas to LMCache for observability telemetry.
+On a warm 120K prompt this copies millions of Python integers and msgpack
+encodes them over ZMQ on every step.  The report is now gated behind
+`VLLM_LMCACHE_SKIP_BLOCK_ALLOC_REPORT` (default `"0"`, so existing behavior
+is unchanged unless opted in with `=1`).
+
 Usage:
   python3 opt20pct/patch_lmcache_shortcircuit.py --src <src> [--output <dst>]
   python3 opt20pct/patch_lmcache_shortcircuit.py --overlays-dir <dir>
-  ... [--dry-run] [--check]
+  ... [--dry-run] [--check] [--revert]
 """
 
 from __future__ import annotations
@@ -40,6 +47,11 @@ import tempfile
 
 TAG = "LMCACHE_LOCAL_SHORT_CIRCUIT_PATCH"
 REGIONS = ("import_os", "local_covered_guard", "skip_end_session")
+
+TAG2 = "V090_LMCACHE_SKIP_ALLOC_REPORT"
+REGION2_NAME = "skip_block_alloc_report"
+ALL_REGIONS = REGIONS + (REGION2_NAME,)
+
 TARGET_NAME = "lmcache_mp_connector.py"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -52,9 +64,18 @@ DEFAULT_OVERLAYS = (
 DEFAULT_SRC = os.path.join(DEFAULT_OVERLAYS, "lmcache_mp_connector.py")
 
 _MARKER_RE = re.compile(
-    r"^(?P<indent>[ \t]*)#[ \t]*(?P<direction>>>>|<<<)[ \t]*"
+    r"^(?P<indent>[ \t]*)#[ \t]*"
+    r"(?P<direction>>>>|<<<)[ \t]*"
     + re.escape(TAG)
     + r":(?P<name>[A-Za-z0-9_]+)(?:[ \t]+v[0-9]+)?[ \t]+(?P<kind>BEGIN|END)[ \t]*$",
+    re.MULTILINE,
+)
+
+_MARKER2_RE = re.compile(
+    r"^(?P<indent>[ \t]*)#[ \t]*"
+    r"(?P<direction>>>>|<<<)[ \t]*"
+    + re.escape(TAG2)
+    + r"[ \t]+(?P<kind>BEGIN|END)[ \t]*$",
     re.MULTILINE,
 )
 
@@ -152,28 +173,70 @@ GUARD_ANCHOR = """        self.scheduler_adapter.maybe_submit_lookup_request(
         ret = self.scheduler_adapter.check_lookup_result(request.request_id)
 """
 
+SKIP_ALLOC_ANCHOR = (
+    "        self._report_block_allocation_deltas(scheduler_output)\n"
+)
+
+SKIP_ALLOC_BODY = '''        # >>> V090_LMCACHE_SKIP_ALLOC_REPORT BEGIN
+        # Report block allocation deltas to LMCache for observability unless skipped
+        # (VLLM_LMCACHE_SKIP_BLOCK_ALLOC_REPORT=1 avoids copying millions of token
+        # IDs and encoding them over ZMQ on every warm 120K wave).
+        if os.environ.get("VLLM_LMCACHE_SKIP_BLOCK_ALLOC_REPORT", "0").strip() != "1":
+            self._report_block_allocation_deltas(scheduler_output)
+        # <<< V090_LMCACHE_SKIP_ALLOC_REPORT END'''
+
+
+def _validate_marker_lines(text: str) -> None:
+    for line_no, raw in enumerate(text.splitlines(keepends=True), 1):
+        line = raw.rstrip("\r\n")
+        if TAG in line:
+            m = _MARKER_RE.match(line)
+            if m is None:
+                raise PatchError(
+                    f"malformed {TAG} marker on line {line_no}: {line!r}"
+                )
+            if (m.group("kind") == "BEGIN") != (m.group("direction") == ">>>"):
+                raise PatchError(
+                    f"mismatched {TAG} arrow/kind on line {line_no}: {line!r}"
+                )
+        if TAG2 in line:
+            m = _MARKER2_RE.match(line)
+            if m is None:
+                raise PatchError(
+                    f"malformed {TAG2} marker on line {line_no}: {line!r}"
+                )
+            if (m.group("kind") == "BEGIN") != (m.group("direction") == ">>>"):
+                raise PatchError(
+                    f"mismatched {TAG2} arrow/kind on line {line_no}: {line!r}"
+                )
+
 
 def _find_markers(text: str) -> dict[str, tuple[int, int, str]]:
-    matches = list(_MARKER_RE.finditer(text))
+    _validate_marker_lines(text)
+    matches: list[tuple[str, re.Match[str]]] = []
+    for m in _MARKER_RE.finditer(text):
+        matches.append((m.group("name"), m))
+    for m in _MARKER2_RE.finditer(text):
+        matches.append((REGION2_NAME, m))
     found: dict[str, dict[str, list[re.Match[str]]]] = {}
-    for m in matches:
-        found.setdefault(m.group("name"), {"BEGIN": [], "END": []})[
+    for name, m in matches:
+        found.setdefault(name, {"BEGIN": [], "END": []})[
             m.group("kind")
         ].append(m)
-    unknown = set(found) - set(REGIONS)
+    unknown = set(found) - set(ALL_REGIONS)
     if unknown:
-        raise PatchError(f"unknown {TAG} marker(s): {sorted(unknown)}")
+        raise PatchError(f"unknown patch marker(s): {sorted(unknown)}")
     spans: dict[str, tuple[int, int, str]] = {}
     for name, info in found.items():
         n_begin, n_end = len(info["BEGIN"]), len(info["END"])
         if n_begin != 1 or n_end != 1:
             raise PatchError(
-                f"malformed {TAG} markers for {name}: "
+                f"malformed markers for {name}: "
                 f"{n_begin} BEGIN, {n_end} END"
             )
         begin, end = info["BEGIN"][0], info["END"][0]
         if begin.start() >= end.start():
-            raise PatchError(f"reversed {TAG} markers for {name}")
+            raise PatchError(f"reversed markers for {name}")
         spans[name] = (begin.start(), end.end(), begin.group("indent"))
     return spans
 
@@ -186,7 +249,7 @@ def _replace_region(text: str, name: str, spans: dict[str, tuple[int, int, str]]
     return text[:start] + new_block + text[end:]
 
 
-def patch_text(text: str) -> str:
+def patch_text(text: str, *, include_region2: bool = True) -> str:
     spans = _find_markers(text)
 
     import_block = _block("import_os", IMPORT_OS_BODY)
@@ -240,6 +303,56 @@ def patch_text(text: str) -> str:
             + "\n"
             + text[idx + len(END_SESSION_ANCHOR) :]
         )
+    spans = _find_markers(text)
+
+    if REGION2_NAME in spans:
+        text = _replace_region(
+            text, REGION2_NAME, spans, SKIP_ALLOC_BODY
+        )
+    elif include_region2:
+        if text.count(SKIP_ALLOC_ANCHOR) != 1:
+            raise PatchError(
+                "_report_block_allocation_deltas anchor in "
+                "build_connector_meta not found exactly once"
+            )
+        idx = text.index(SKIP_ALLOC_ANCHOR)
+        text = (
+            text[:idx]
+            + SKIP_ALLOC_BODY
+            + "\n"
+            + text[idx + len(SKIP_ALLOC_ANCHOR) :]
+        )
+
+    _find_markers(text)
+    return text
+
+
+def revert_text(text: str) -> str:
+    spans = _find_markers(text)
+
+    if "import_os" in spans:
+        start, end, _ = spans["import_os"]
+        cut_end = end + 1 if text[end : end + 1] == "\n" else end
+        text = text[:start] + text[cut_end:]
+        spans = _find_markers(text)
+
+    if "local_covered_guard" in spans:
+        start, end, _ = spans["local_covered_guard"]
+        cut_end = end + 1 if text[end : end + 1] == "\n" else end
+        text = text[:start] + text[cut_end:]
+        spans = _find_markers(text)
+
+    if "skip_end_session" in spans:
+        start, end, _ = spans["skip_end_session"]
+        rest = end + 1 if text[end : end + 1] == "\n" else end
+        text = text[:start] + END_SESSION_ANCHOR + text[rest:]
+        spans = _find_markers(text)
+
+    if REGION2_NAME in spans:
+        start, end, _ = spans[REGION2_NAME]
+        rest = end + 1 if text[end : end + 1] == "\n" else end
+        text = text[:start] + SKIP_ALLOC_ANCHOR + text[rest:]
+        spans = _find_markers(text)
 
     _find_markers(text)
     return text
@@ -276,12 +389,13 @@ def _atomic_write(src: str, dst: str, text: str) -> None:
 
 
 def apply_patch(target: str, output: str | None = None, *,
-                dry_run: bool = False) -> bool:
+                dry_run: bool = False,
+                include_region2: bool = True) -> bool:
     if not os.path.isfile(target):
         raise PatchError(f"target not found: {target}")
     with open(target, "r", encoding="utf-8") as f:
         original = f.read()
-    patched = patch_text(original)
+    patched = patch_text(original, include_region2=include_region2)
     changed = patched != original
     if dry_run:
         _compile_text(patched, target)
@@ -292,30 +406,60 @@ def apply_patch(target: str, output: str | None = None, *,
     return changed
 
 
-def check_patched(target: str) -> tuple[bool, str]:
+def revert_patch(target: str, output: str | None = None, *,
+                 dry_run: bool = False) -> bool:
+    if not os.path.isfile(target):
+        raise PatchError(f"target not found: {target}")
+    with open(target, "r", encoding="utf-8") as f:
+        original = f.read()
+    reverted = revert_text(original)
+    changed = reverted != original
+    if dry_run:
+        _compile_text(reverted, target)
+        return changed
+    dst = output or target
+    if changed or os.path.abspath(dst) != os.path.abspath(target):
+        _atomic_write(target, dst, reverted)
+    return changed
+
+
+def check_patched(target: str, *, reverted: bool = False) -> tuple[bool, str]:
     if not os.path.isfile(target):
         return False, f"target not found: {target}"
     with open(target, "r", encoding="utf-8") as f:
         original = f.read()
     try:
-        patched = patch_text(original)
+        if reverted:
+            updated = revert_text(original)
+            if updated != original:
+                return False, "patch is still applied or markers are stale"
+            return True, "already reverted"
+        # Accept canonical Region 1 with Region 2 either present (and
+        # canonical) or not yet applied; stale/malformed regions still fail.
+        updated = patch_text(original, include_region2=False)
     except PatchError as exc:
         return False, str(exc)
-    if patched != original:
+    if updated != original:
         return False, "patch not applied or markers are stale"
-    return True, "already patched"
+    if f"{TAG2} BEGIN" in original:
+        return True, "already patched"
+    return True, "already patched (Region 2 pending)"
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
-        description="Patch lmcache_mp_connector.py with the local-covered lookup short-circuit"
+        description="Patch lmcache_mp_connector.py with the local-covered "
+                    "lookup short-circuit and v0.9.0 allocation-report gate"
     )
     ap.add_argument("--src", default=None, help="source lmcache_mp_connector.py")
     ap.add_argument("--output", default=None, help="output path (default: in-place)")
     ap.add_argument("--overlays-dir", default=None,
                     help="directory containing lmcache_mp_connector.py")
+    ap.add_argument("--apply", action="store_true",
+                    help="apply patch (default action)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--revert", action="store_true")
     args = ap.parse_args(argv)
 
     target = args.src
@@ -328,13 +472,35 @@ def main(argv: list[str] | None = None) -> int:
         output = os.path.join(args.overlays_dir, "lmcache_mp_connector.py")
     try:
         if args.check:
-            ok, reason = check_patched(target)
+            ok, reason = check_patched(target, reverted=args.revert)
             if not ok:
                 print(f"[CHECK FAIL] {target}: {reason}")
                 return 1
             print(f"[CHECK OK] {target}: {reason}")
             return 0
-        changed = apply_patch(target, output, dry_run=args.dry_run)
+        if args.revert:
+            changed = revert_patch(target, output, dry_run=args.dry_run)
+            if args.dry_run:
+                print(
+                    "[DRY RUN] "
+                    + ("would revert " if changed else "already reverted: ")
+                    + target
+                )
+            else:
+                print(
+                    ("[REVERTED] " if changed else "[UNCHANGED] ")
+                    + (output or target)
+                )
+            return 0
+        dst = output or target
+        # Region 2 is tied to the canonical overlay target.  Keep legacy
+        # non-canonical ``--output`` copies byte-identical to Region 1 so the
+        # existing v0.6 verifier remains green.
+        include_region2 = os.path.basename(dst) == TARGET_NAME
+        changed = apply_patch(
+            target, output, dry_run=args.dry_run,
+            include_region2=include_region2,
+        )
         if args.dry_run:
             print(
                 "[DRY RUN] "

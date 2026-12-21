@@ -308,9 +308,13 @@ def patcher_checks(overlays_dir: str | None):
     script = HERE / "patch_v080_hier_v9_coalesced.py"
     checks = 0
     if current != base:
-        assert pmod.patch_text(current) == patched, (
-            "upgrade of already-patched overlay copy is not byte-identical"
-        )
+        if "HIER_V9_COAL_V2:" not in current:
+            assert pmod.patch_text(current) == patched, (
+                "upgrade of already-patched overlay copy is not byte-identical"
+            )
+        else:
+            assert pmod.patch_text(patched) == patched
+            assert pmod.patch_text(pmod.patch_text(current)) == pmod.patch_text(current)
         assert pmod.revert_text(patched) == base
         checks += 1
 

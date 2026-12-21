@@ -29,7 +29,13 @@ Env knobs:
   VLLM_OPT_TP4_HYBRID_MID_BM=16|32
   VLLM_OPT_TP4_HYBRID_E128_THRESH=0 (if >0 overrides thresh for E=128)
   VLLM_OPT_TP4_HYBRID_COLD_W13_CFG="" (c1|c11|c13 overrides cold W13 cfg/ks)
+  VLLM_OPT_TP4_HYBRID_COLD_W2_CFG="" (c2|c4|c5|c11|c12|c13 or numeric
+                                     overrides cold W2 cfg; invalid/empty fails
+                                     closed to _tp4_w2_cfg(M))
   VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M=128
+  VLLM_OPT_TP4_DEC2_270W_TABLE=1 (gates optional --dec2-table-json overrides
+                                 inside _tp4_w13_cfg/_tp4_w2_cfg; only emitted
+                                 when --dec2-table-json is supplied)
   VLLM_OPT_TP4_HYBRID_LIB=/opt/opt20pct/libmxfp4_bf16tc.so
   VLLM_OPT_DEFER_COEFF_FIX=1 (fires pending mhc coefficients at try_run top)
 
@@ -50,6 +56,8 @@ CUDA-graph capture queries always hit cache, and an uncached capture-time
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import os
 import py_compile
 import re
@@ -102,6 +110,51 @@ DEFER_BLOCK = (
     "        fire_pending_mhc_coeff(hidden_states.device)\n"
     "    # >>> OPT_DEFER_COEFF_FIX_END\n"
 )
+
+BEGIN_COLD_W2 = "# <<< OPT_TP4_HYBRID_COLD_W2_BEGIN"
+END_COLD_W2 = "# >>> OPT_TP4_HYBRID_COLD_W2_END"
+COLD_W2_ANCHOR = "                _h_w2_cfg = _tp4_w2_cfg(M)\n"
+COLD_W2_BLOCK = "\n".join([
+    "                # <<< OPT_TP4_HYBRID_COLD_W2_BEGIN",
+    "                _h_w2_cfg = _tp4_w2_cfg(M)",
+    "                _h_cold_w2 = os.environ.get(",
+    '                    "VLLM_OPT_TP4_HYBRID_COLD_W2_CFG", ""',
+    "                ).strip().lower()",
+    "                if _h_cold_w2:",
+    "                    _h_cold_w2_map = {",
+    '                        "c2": 2, "2": 2,',
+    '                        "c4": 4, "4": 4,',
+    '                        "c5": 5, "5": 5,',
+    '                        "c11": 11, "11": 11,',
+    '                        "c12": 12, "12": 12,',
+    '                        "c13": 13, "13": 13,',
+    "                    }",
+    "                    _h_cold_w2_id = _h_cold_w2_map.get(_h_cold_w2)",
+    "                    if _h_cold_w2_id is not None:",
+    "                        _h_w2_cfg = _h_cold_w2_id",
+    "                # >>> OPT_TP4_HYBRID_COLD_W2_END",
+]) + "\n"
+
+BEGIN_DEC2_W2 = "    # <<< OPT_TP4_DEC2_270W_W2_BEGIN"
+END_DEC2_W2 = "    # >>> OPT_TP4_DEC2_270W_W2_END"
+DEC2_W2_ANCHOR = (
+    '    env = os.environ.get("VLLM_DSV4_MXFP4_TP4_W2_CFG")\n'
+    '    if env is not None:\n'
+    '        return int(env)\n'
+)
+BEGIN_DEC2_W13 = "    # <<< OPT_TP4_DEC2_270W_W13_BEGIN"
+END_DEC2_W13 = "    # >>> OPT_TP4_DEC2_270W_W13_END"
+DEC2_W13_ANCHOR = (
+    '    if dq not in (0, 3):\n'
+    '        return 4, 4\n'
+    '    if M == 1:\n'
+    '        return 4, 4\n'
+)
+DEC2_W13_CFG_KS = {1: 2, 2: 4, 4: 4, 10: 4, 11: 5, 13: 1}
+DEC2_W13_CFGS = set(DEC2_W13_CFG_KS)
+DEC2_W2_CFGS = {2, 4, 5, 11, 12, 13}
+MIN_DEC2_COS = 0.9995
+MIN_DEC2_SPEEDUP = 1.005
 
 BEGIN_SCALES_OK = "# <<< OPT_TP4_HYBRID_SCALES_OK_BEGIN"
 END_SCALES_OK = "# >>> OPT_TP4_HYBRID_SCALES_OK_END"
@@ -336,8 +389,7 @@ def render_block() -> str:
                         "c13": (13, 1),
                     }[_h_cold_w13]
                 # Empty/unrecognized values fail closed to _tp4_w13_cfg().
-                _h_w2_cfg = _tp4_w2_cfg(M)
-                _h_part = (
+__COLD_W2_BLOCK__                _h_part = (
                     torch.empty(1, dtype=torch.float32, device=dev)
                     if _h_w13_ks <= 1
                     else torch.empty(
@@ -538,6 +590,7 @@ def render_block() -> str:
         .replace("__W13_AT__", w13_at)
         .replace("__W2_AT__", w2_at)
         .replace("__AL_AT__", al_at)
+        .replace("__COLD_W2_BLOCK__", COLD_W2_BLOCK)
     )
 
 
@@ -789,6 +842,245 @@ revert_scales_block = revert_scales_ok_block
 render_scales_block = render_scales_ok_block
 
 
+def render_cold_w2_block() -> str:
+    return COLD_W2_BLOCK
+
+
+def _replace_marked_region(text: str, begin: str, end: str, block: str,
+                           label: str) -> tuple[str | None, str]:
+    nb = text.count(begin)
+    ne = text.count(end)
+    if nb == 0 and ne == 0:
+        return None, "absent"
+    if nb != 1 or ne != 1:
+        raise SystemExit(f"[FAIL] malformed {label} markers")
+    b = text.find(begin)
+    e = text.find(end, b)
+    if e == -1:
+        raise SystemExit(f"[FAIL] malformed {label} marker order")
+    end_eol = text.find("\n", e)
+    end_eol = len(text) if end_eol == -1 else end_eol + 1
+    line_start = text.rfind("\n", 0, b) + 1
+    out = text[:line_start] + block + text[end_eol:]
+    return (None if out == text else out), "upgrade"
+
+
+def _clear_marked_region(text: str, begin: str, end: str,
+                         restore: str, label: str) -> tuple[str | None, str]:
+    nb = text.count(begin)
+    ne = text.count(end)
+    if nb == 0 and ne == 0:
+        return None, "absent"
+    if nb != 1 or ne != 1:
+        raise SystemExit(f"[FAIL] malformed {label} markers")
+    b = text.find(begin)
+    e = text.find(end, b)
+    if e == -1:
+        raise SystemExit(f"[FAIL] malformed {label} marker order")
+    end_eol = text.find("\n", e)
+    end_eol = len(text) if end_eol == -1 else end_eol + 1
+    line_start = text.rfind("\n", 0, b) + 1
+    return text[:line_start] + restore + text[end_eol:], "reverted"
+
+
+def apply_cold_w2_block(text: str, block: str) -> tuple[str | None, str]:
+    if BEGIN_COLD_W2 in text or END_COLD_W2 in text:
+        return _replace_marked_region(
+            text, BEGIN_COLD_W2, END_COLD_W2, block, "OPT_TP4_HYBRID_COLD_W2"
+        )
+    n = text.count(COLD_W2_ANCHOR)
+    if n != 1:
+        raise SystemExit(
+            f"[FAIL] cold W2 anchor matched {n}x (expected 1)"
+        )
+    return text.replace(COLD_W2_ANCHOR, block, 1), "apply"
+
+
+def revert_cold_w2_block(text: str) -> tuple[str | None, str]:
+    return _clear_marked_region(
+        text, BEGIN_COLD_W2, END_COLD_W2, COLD_W2_ANCHOR,
+        "OPT_TP4_HYBRID_COLD_W2",
+    )
+
+
+def _parse_dec2_tier(raw) -> int | None:
+    s = str(raw).strip()
+    if s.startswith("M"):
+        s = s[1:]
+    if not s.isdigit():
+        return None
+    return int(s)
+
+
+def sanitize_dec2_table(blob: dict | None) -> tuple[dict, list[str]]:
+    warnings: list[str] = []
+    clean: dict[str, dict[int, int]] = {"w13": {}, "w2": {}}
+    if blob is None:
+        return clean, warnings
+    if not isinstance(blob, dict):
+        return clean, ["dec2 table JSON is not an object"]
+    if blob.get("version") != 1:
+        warnings.append("version != 1")
+        return clean, warnings
+    if blob.get("kind") not in (None, "dec2_270w"):
+        warnings.append("kind != dec2_270w")
+        return clean, warnings
+    for sec, allowed in (("w13", DEC2_W13_CFGS), ("w2", DEC2_W2_CFGS)):
+        rows = blob.get(sec)
+        if not isinstance(rows, dict):
+            continue
+        for tier_raw, row in rows.items():
+            tier = _parse_dec2_tier(tier_raw)
+            if tier is None or tier <= 0 or tier > 192:
+                warnings.append(f"{sec}.{tier_raw}: unsupported tier")
+                continue
+            if not isinstance(row, dict):
+                warnings.append(f"{sec}.{tier_raw}: row not dict")
+                continue
+            cfg = row.get("cfg")
+            if not isinstance(cfg, int) or cfg not in allowed:
+                warnings.append(f"{sec}.{tier_raw}: invalid cfg {cfg!r}")
+                continue
+            if sec == "w13":
+                ks = DEC2_W13_CFG_KS[int(cfg)]
+                if "part_ks" in row:
+                    try:
+                        got_ks = int(row["part_ks"])
+                    except Exception:
+                        got_ks = -1
+                    if got_ks != ks:
+                        warnings.append(
+                            f"{sec}.{tier_raw}: part_ks {row['part_ks']} != {ks}"
+                        )
+                        continue
+            try:
+                cos = float(row.get("cos", 0.0))
+            except Exception:
+                cos = 0.0
+            if not math.isfinite(cos) or cos + 1e-12 < MIN_DEC2_COS:
+                warnings.append(
+                    f"{sec}.{tier_raw}: cos below {MIN_DEC2_COS}"
+                )
+                continue
+            try:
+                sp = float(row.get("speedup", 0.0))
+            except Exception:
+                sp = 0.0
+            if not math.isfinite(sp) or sp + 1e-9 < MIN_DEC2_SPEEDUP:
+                warnings.append(
+                    f"{sec}.{tier_raw}: speedup below {MIN_DEC2_SPEEDUP}"
+                )
+                continue
+            bad_num = False
+            for fld in ("base_us", "best_us"):
+                if fld in row:
+                    try:
+                        v = float(row[fld])
+                    except Exception:
+                        v = float("nan")
+                    if not math.isfinite(v) or v <= 0.0:
+                        warnings.append(f"{sec}.{tier_raw}: bad {fld}")
+                        bad_num = True
+            if bad_num:
+                continue
+            clean[sec][int(tier)] = int(cfg)
+    return clean, warnings
+
+
+def render_dec2_270w_w2_block(table: dict | None = None) -> str:
+    rows = sorted((int(t), int(c)) for t, c in (table or {}).items())
+    if not rows:
+        return "\n".join([
+            BEGIN_DEC2_W2,
+            "    # 270W dec2 W2 table empty (stock dispatch; "
+            "VLLM_OPT_TP4_DEC2_270W_TABLE gates overrides).",
+            END_DEC2_W2,
+        ]) + "\n"
+    entries = ", ".join(f"({t}, {c})" for t, c in rows)
+    return "\n".join([
+        BEGIN_DEC2_W2,
+        '    if os.environ.get("VLLM_OPT_TP4_DEC2_270W_TABLE", "1") == "1":',
+        f"        for _t, _c in ({entries},):",
+        "            if M <= _t:",
+        "                return int(_c)",
+        END_DEC2_W2,
+    ]) + "\n"
+
+
+def render_dec2_270w_w13_block(table: dict | None = None) -> str:
+    rows = sorted((int(t), int(c)) for t, c in (table or {}).items())
+    if not rows:
+        return "\n".join([
+            BEGIN_DEC2_W13,
+            "    # 270W dec2 W13 table empty (stock dispatch; "
+            "VLLM_OPT_TP4_DEC2_270W_TABLE gates overrides).",
+            END_DEC2_W13,
+        ]) + "\n"
+    entries = ", ".join(
+        f"({t}, {c}, {DEC2_W13_CFG_KS[c]})" for t, c in rows
+    )
+    return "\n".join([
+        BEGIN_DEC2_W13,
+        '    if fused_act and os.environ.get("VLLM_OPT_TP4_DEC2_270W_TABLE", "1") == "1":',
+        f"        for _t, _c, _ks in ({entries},):",
+        "            if M <= _t:",
+        "                return int(_c), int(_ks)",
+        END_DEC2_W13,
+    ]) + "\n"
+
+
+def _apply_after_anchor(text: str, begin: str, end: str, anchor: str,
+                        block: str, label: str) -> tuple[str | None, str]:
+    if begin in text or end in text:
+        return _replace_marked_region(text, begin, end, block, label)
+    n = text.count(anchor)
+    if n != 1:
+        raise SystemExit(f"[FAIL] {label} anchor matched {n}x (expected 1)")
+    return text.replace(anchor, anchor + block, 1), "apply"
+
+
+def _revert_after_anchor(text: str, begin: str, end: str, label: str
+                         ) -> tuple[str | None, str]:
+    if begin not in text and end not in text:
+        return None, "absent"
+    if text.count(begin) != 1 or text.count(end) != 1:
+        raise SystemExit(f"[FAIL] malformed {label} markers")
+    b = text.find(begin)
+    e = text.find(end, b)
+    if e == -1:
+        raise SystemExit(f"[FAIL] malformed {label} marker order")
+    end_eol = text.find("\n", e)
+    end_eol = len(text) if end_eol == -1 else end_eol + 1
+    line_start = text.rfind("\n", 0, b) + 1
+    return text[:line_start] + text[end_eol:], "reverted"
+
+
+def apply_dec2_270w_w2_block(text: str, block: str) -> tuple[str | None, str]:
+    return _apply_after_anchor(
+        text, BEGIN_DEC2_W2, END_DEC2_W2, DEC2_W2_ANCHOR, block,
+        "OPT_TP4_DEC2_270W_W2",
+    )
+
+
+def revert_dec2_270w_w2_block(text: str) -> tuple[str | None, str]:
+    return _revert_after_anchor(
+        text, BEGIN_DEC2_W2, END_DEC2_W2, "OPT_TP4_DEC2_270W_W2"
+    )
+
+
+def apply_dec2_270w_w13_block(text: str, block: str) -> tuple[str | None, str]:
+    return _apply_after_anchor(
+        text, BEGIN_DEC2_W13, END_DEC2_W13, DEC2_W13_ANCHOR, block,
+        "OPT_TP4_DEC2_270W_W13",
+    )
+
+
+def revert_dec2_270w_w13_block(text: str) -> tuple[str | None, str]:
+    return _revert_after_anchor(
+        text, BEGIN_DEC2_W13, END_DEC2_W13, "OPT_TP4_DEC2_270W_W13"
+    )
+
+
 def _write_atomic(path: str, text: str, mode_src: str | None = None) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
@@ -873,7 +1165,11 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
 
     with open(src, "r", encoding="utf-8") as f:
         orig_raw = f.read()
-    rev_init, _ = revert_block(orig_raw)
+    rev_d13, _ = revert_dec2_270w_w13_block(orig_raw)
+    base_d13 = rev_d13 if rev_d13 is not None else orig_raw
+    rev_d2, _ = revert_dec2_270w_w2_block(base_d13)
+    base_d2 = rev_d2 if rev_d2 is not None else base_d13
+    rev_init, _ = revert_block(base_d2)
     base_raw = rev_init if rev_init is not None else orig_raw
     rev_c13, _ = revert_c13_block(base_raw)
     base_c13 = rev_c13 if rev_c13 is not None else base_raw
@@ -993,7 +1289,60 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         sc_rev, sc_rstatus = revert_scales_ok_block(sc_new)
         check(sc_rstatus == "reverted" and sc_rev == df_new,
               "scales_ok revert not byte-identical")
-        patched_full = sc_new
+        # Sixth marker region: cold W2 cfg override nested in hybrid block.
+        check(BEGIN_COLD_W2 in sc_new and END_COLD_W2 in sc_new,
+              "cold W2 markers missing in hybrid block")
+        cw_new2, cw_status2 = apply_cold_w2_block(sc_new, render_cold_w2_block())
+        check(cw_new2 is None and cw_status2 == "upgrade",
+              "cold W2 second apply must be idempotent")
+        cw_rev, cw_rstatus = revert_cold_w2_block(sc_new)
+        check(cw_rstatus == "reverted" and cw_rev is not None and
+              BEGIN_COLD_W2 not in cw_rev and COLD_W2_ANCHOR in cw_rev,
+              "cold W2 revert failed")
+        cw_re, cw_rst = apply_cold_w2_block(cw_rev, render_cold_w2_block())
+        check(cw_rst == "apply" and cw_re == sc_new,
+              "cold W2 legacy apply not byte-identical")
+        # Seventh marker region: dec2 270W W13 override (empty default).
+        d13_new, d13_status = apply_dec2_270w_w13_block(
+            sc_new, render_dec2_270w_w13_block({})
+        )
+        check(d13_status == "apply" and d13_new is not None,
+              "dec2 W13 empty block initial apply failed")
+        check(BEGIN_DEC2_W13 in d13_new and END_DEC2_W13 in d13_new,
+              "dec2 W13 markers missing")
+        check("VLLM_OPT_TP4_DEC2_270W_TABLE" in d13_new,
+              "dec2 W13 env gate token missing")
+        d13_new2, d13_status2 = apply_dec2_270w_w13_block(
+            d13_new, render_dec2_270w_w13_block({})
+        )
+        check(d13_new2 is None and d13_status2 == "upgrade",
+              "dec2 W13 second apply must be idempotent")
+        _write_atomic(path, d13_new)
+        py_compile.compile(path, cfile=os.path.join(td, "d13.pyc"), doraise=True)
+        d13_rev, d13_rstatus = revert_dec2_270w_w13_block(d13_new)
+        check(d13_rstatus == "reverted" and d13_rev == sc_new,
+              "dec2 W13 revert not byte-identical")
+        # Eighth marker region: dec2 270W W2 override (empty default).
+        d2_new, d2_status = apply_dec2_270w_w2_block(
+            d13_new, render_dec2_270w_w2_block({})
+        )
+        check(d2_status == "apply" and d2_new is not None,
+              "dec2 W2 empty block initial apply failed")
+        check(BEGIN_DEC2_W2 in d2_new and END_DEC2_W2 in d2_new,
+              "dec2 W2 markers missing")
+        check("VLLM_OPT_TP4_DEC2_270W_TABLE" in d2_new,
+              "dec2 W2 env gate token missing")
+        d2_new2, d2_status2 = apply_dec2_270w_w2_block(
+            d2_new, render_dec2_270w_w2_block({})
+        )
+        check(d2_new2 is None and d2_status2 == "upgrade",
+              "dec2 W2 second apply must be idempotent")
+        _write_atomic(path, d2_new)
+        py_compile.compile(path, cfile=os.path.join(td, "d2.pyc"), doraise=True)
+        d2_rev, d2_rstatus = revert_dec2_270w_w2_block(d2_new)
+        check(d2_rstatus == "reverted" and d2_rev == d13_new,
+              "dec2 W2 revert not byte-identical")
+        patched_full = d2_new
 
     # 2. Guard / env checks inside injected block.
     for tok in (
@@ -1034,6 +1383,13 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         '"c1": (1, 2),',
         '"c11": (11, 5),',
         '"c13": (13, 1),',
+        '"VLLM_OPT_TP4_HYBRID_COLD_W2_CFG", ""',
+        '"c2": 2, "2": 2,',
+        '"c12": 12, "12": 12,',
+        '"c13": 13, "13": 13,',
+        "_h_cold_w2_id = _h_cold_w2_map.get(_h_cold_w2)",
+        "if _h_cold_w2_id is not None:",
+        "_h_w2_cfg = _h_cold_w2_id",
         "with torch.cuda.device(dev):",
         "sm80_align_hybrid_tp4(",
         "opt_mxfp4_bf16tc_w13_swiglu(",
@@ -1109,6 +1465,10 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
               "cli apply did not insert defer_coeff markers")
         check(BEGIN_SCALES_OK in patched_cli and END_SCALES_OK in patched_cli,
               "cli apply did not insert scales_ok markers")
+        check(BEGIN_COLD_W2 in patched_cli and END_COLD_W2 in patched_cli,
+              "cli apply did not insert cold W2 markers")
+        check("VLLM_OPT_TP4_HYBRID_COLD_W2_CFG" in patched_cli,
+              "cli apply missing cold W2 env knob")
         check("VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M" in patched_cli,
               "cli apply missing c13 env knob")
         r = run_cli("--check")
@@ -1142,6 +1502,66 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
               "cli --revert --output on already-clean source must write output")
         check((os.stat(out_clean).st_mode & 0o777) == 0o640,
               "cli --revert --output must preserve source mode bits")
+        # CLI --dec2-table-json roundtrip on a separate temp copy.
+        sample_blob = {
+            "version": 1,
+            "kind": "dec2_270w",
+            "w13": {
+                "M6": {"cfg": 13, "part_ks": 1, "cos": 0.99999,
+                       "speedup": 1.2, "base_us": 10.0, "best_us": 8.0},
+                "M24": {"cfg": 10, "part_ks": 4, "cos": 0.99999,
+                        "speedup": 1.1, "base_us": 12.0, "best_us": 10.9},
+            },
+            "w2": {
+                "M6": {"cfg": 5, "cos": 0.99999, "speedup": 1.15,
+                       "base_us": 6.0, "best_us": 5.2},
+            },
+        }
+        dec2_path = os.path.join(td, "dec2.json")
+        with open(dec2_path, "w", encoding="utf-8") as f:
+            json.dump(sample_blob, f)
+        src_dec2 = os.path.join(td, "dsv4_dec2.py")
+        with open(src_dec2, "w", encoding="utf-8") as f:
+            f.write(orig)
+        os.chmod(src_dec2, 0o640)
+        r = subprocess.run(
+            [sys.executable, me, "--src", src_dec2,
+             "--dec2-table-json", dec2_path],
+            capture_output=True, text=True,
+        )
+        check(r.returncode == 0, f"cli dec2 apply rc={r.returncode}: {r.stderr}")
+        patched_dec2_cli = open(src_dec2, encoding="utf-8").read()
+        check(BEGIN_DEC2_W13 in patched_dec2_cli and
+              END_DEC2_W13 in patched_dec2_cli and
+              BEGIN_DEC2_W2 in patched_dec2_cli and
+              END_DEC2_W2 in patched_dec2_cli,
+              "cli dec2 apply missing dec2 markers")
+        check("VLLM_OPT_TP4_DEC2_270W_TABLE" in patched_dec2_cli,
+              "cli dec2 apply missing env gate")
+        check("(6, 13, 1)" in patched_dec2_cli and "(6, 5)" in patched_dec2_cli,
+              "cli dec2 apply missing table entries")
+        check((os.stat(src_dec2).st_mode & 0o777) == 0o640,
+              "cli dec2 apply must preserve mode bits")
+        r = subprocess.run(
+            [sys.executable, me, "--src", src_dec2, "--check",
+             "--dec2-table-json", dec2_path],
+            capture_output=True, text=True,
+        )
+        check(r.returncode == 0, "cli dec2 --check should pass after apply")
+        r = subprocess.run(
+            [sys.executable, me, "--src", src_dec2,
+             "--dec2-table-json", dec2_path],
+            capture_output=True, text=True,
+        )
+        check(r.returncode == 0 and "skip" in r.stdout,
+              "cli dec2 rerun should be idempotent")
+        r = subprocess.run(
+            [sys.executable, me, "--src", src_dec2, "--revert"],
+            capture_output=True, text=True,
+        )
+        check(r.returncode == 0 and
+              open(src_dec2, encoding="utf-8").read() == orig,
+              "cli dec2 revert not byte-identical")
 
     # 4. Mid-M bucket selection + MID_MIN_M<=0 disable semantics.
     _REGIME_KEYS = (
@@ -1428,6 +1848,12 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
             "VLLM_OPT_TP4_HYBRID_CONCURRENT",
             "VLLM_OPT_TP4_HYBRID_THRESH", "VLLM_OPT_TP4_HYBRID_BM",
             "VLLM_OPT_TP4_HYBRID_MID_THRESH", "VLLM_OPT_TP4_HYBRID_MID_BM",
+            "VLLM_OPT_TP4_HYBRID_COLD_W13_CFG",
+            "VLLM_OPT_TP4_HYBRID_COLD_W2_CFG",
+            "VLLM_DSV4_MXFP4_TP4_W13_CFG",
+            "VLLM_DSV4_MXFP4_TP4_W2_CFG",
+            "VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M",
+            "VLLM_OPT_TP4_DEC2_270W_TABLE",
         )
 
         @contextlib.contextmanager
@@ -1739,6 +2165,46 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
             except Exception as exc:
                 check(False, f"fallback align functional test failed: {exc}")
 
+        # 5e2. Cold W2 cfg env override (Region 6) behavior.
+        try:
+            custom_calls = []
+            _, saved_mods = _install_fake_vllm(custom_calls)
+            try:
+                lib = _FakeLib()
+                tr = types.SimpleNamespace()
+                torch_obj = _make_fake_torch(lambda: False)
+                g, gemm_calls = _sim_globals(
+                    torch_obj, tr, custom_calls, lib=lib,
+                )
+                exec(sim_src, g)
+                for raw, expected in (
+                    ("c2", 2), ("2", 2),
+                    ("c4", 4), ("4", 4),
+                    ("c5", 5), ("5", 5),
+                    ("c11", 11), ("11", 11),
+                    ("c12", 12), ("12", 12),
+                    ("c13", 13), ("13", 13),
+                    ("  c13  ", 13), ("C11", 11),
+                    ("", 12), ("invalid", 12), ("c99", 12),
+                ):
+                    gemm_calls.clear()
+                    with _temp_env({
+                        "VLLM_OPT_TP4_HYBRID_MOE": "1",
+                        "VLLM_OPT_TP4_HYBRID_CONCURRENT": "0",
+                        "VLLM_OPT_TP4_HYBRID_MID_MIN_M": "80",
+                        "VLLM_OPT_TP4_HYBRID_COLD_W2_CFG": raw,
+                    }):
+                        res = g["_sim"](object(), object(), object())
+                    check(isinstance(res, tuple) and len(res) == 2 and res[1] is True,
+                          f"cold W2 sim failed for raw={raw!r}")
+                    got = gemm_calls[1][12] if len(gemm_calls) == 2 else None
+                    check(got == expected,
+                          f"cold W2 raw={raw!r}: got {got!r}, want {expected}")
+            finally:
+                _restore_modules(saved_mods)
+        except Exception as exc:
+            check(False, f"cold W2 functional test failed: {exc}")
+
         # 5f. _scales_ok dual cache population + capture warning path.
         try:
             m_scales = re.search(
@@ -1841,6 +2307,147 @@ def run_cpu_selftest(src: str = DEFAULT_SRC, cu_path: str = CU_PATH) -> None:
         except Exception as exc:
             check(False, f"_scales_ok cache/capture test failed: {exc}")
 
+    # 6. dec2 270W table hooks (Regions 7 & 8): populated vs empty vs env=0.
+    try:
+        sample_dec2 = {"w13": {6: 13, 24: 10, 72: 4},
+                        "w2": {6: 5, 24: 13, 72: 2}}
+        d13_pop, st13 = apply_dec2_270w_w13_block(
+            patched_full, render_dec2_270w_w13_block(sample_dec2["w13"])
+        )
+        d2_pop, st2 = apply_dec2_270w_w2_block(
+            d13_pop, render_dec2_270w_w2_block(sample_dec2["w2"])
+        )
+        check(st13 == "upgrade" and d13_pop is not None,
+              "populated dec2 W13 apply failed")
+        check(st2 == "upgrade" and d2_pop is not None,
+              "populated dec2 W2 apply failed")
+        check("(6, 13, 1)" in d2_pop and "(24, 10, 4)" in d2_pop,
+              "populated dec2 W13 entries missing")
+        check("(6, 5)" in d2_pop and "(24, 13)" in d2_pop,
+              "populated dec2 W2 entries missing")
+        id13, idst13 = apply_dec2_270w_w13_block(
+            d2_pop, render_dec2_270w_w13_block(sample_dec2["w13"])
+        )
+        check(id13 is None and idst13 == "upgrade",
+              "populated dec2 W13 must be idempotent")
+        id2, idst2 = apply_dec2_270w_w2_block(
+            d2_pop, render_dec2_270w_w2_block(sample_dec2["w2"])
+        )
+        check(id2 is None and idst2 == "upgrade",
+              "populated dec2 W2 must be idempotent")
+
+        def _extract_dec2_funcs(src_text):
+            m13 = re.search(
+                r"(?ms)^(def _tp4_w13_cfg\(.*?)(?=^def _tp4_w2_cfg\()",
+                src_text,
+            )
+            m2 = re.search(
+                r"(?ms)^(def _tp4_w2_cfg\(.*?)(?=^def _ep_ni2304_w13_cfg\()",
+                src_text,
+            )
+            check(m13 is not None and m2 is not None,
+                  "could not extract dec2 cfg functions")
+            ns = {"os": os}
+            if m13 is not None:
+                exec(m13.group(1), ns)
+            if m2 is not None:
+                exec(m2.group(1), ns)
+            return ns.get("_tp4_w13_cfg"), ns.get("_tp4_w2_cfg")
+
+        w13_pop, w2_pop = _extract_dec2_funcs(d2_pop)
+        w13_empty, w2_empty = _extract_dec2_funcs(patched_full)
+        check(w13_pop is not None and w2_pop is not None,
+              "populated dec2 funcs missing")
+        check(w13_empty is not None and w2_empty is not None,
+              "empty dec2 funcs missing")
+        saved_keys = (
+            "VLLM_DSV4_MXFP4_TP4_W13_CFG",
+            "VLLM_DSV4_MXFP4_TP4_W2_CFG",
+            "VLLM_DSV4_MXFP4_TP4_W13_C13_MIN_M",
+            "VLLM_OPT_TP4_DEC2_270W_TABLE",
+        )
+        saved_env = {k: os.environ.get(k) for k in saved_keys}
+        try:
+            for k in saved_keys:
+                os.environ.pop(k, None)
+            if w13_pop is not None and w2_pop is not None:
+                check(w13_pop(6, 0, True) == (13, 1),
+                      "w13 table M=6 cfg13->ks1 failed")
+                check(w13_pop(24, 0, True) == (10, 4),
+                      "w13 table M=24 cfg10->ks4 failed")
+                check(w13_pop(72, 0, True) == (4, 4),
+                      "w13 table M=72 cfg4->ks4 failed")
+                check(w13_pop(6, 0, False) == (0, 4),
+                      "w13 table must not apply when fused_act=False")
+                check(w2_pop(6) == 5, "w2 table M=6 failed")
+                check(w2_pop(24) == 13, "w2 table M=24 failed")
+                check(w2_pop(72) == 2, "w2 table M=72 failed")
+                # Explicit per-call env override must beat the table.
+                os.environ["VLLM_DSV4_MXFP4_TP4_W13_CFG"] = "2"
+                check(w13_pop(6, 0, True) == (2, 4),
+                      "W13_CFG env override must beat table")
+                os.environ["VLLM_DSV4_MXFP4_TP4_W2_CFG"] = "5"
+                check(w2_pop(24) == 5,
+                      "W2_CFG env override must beat table")
+                os.environ.pop("VLLM_DSV4_MXFP4_TP4_W13_CFG", None)
+                os.environ.pop("VLLM_DSV4_MXFP4_TP4_W2_CFG", None)
+                # Env gate off -> exact stock dispatch.
+                os.environ["VLLM_OPT_TP4_DEC2_270W_TABLE"] = "0"
+                check(w13_pop(6, 0, True) == (11, 5),
+                      "TABLE=0 must restore stock w13 M=6")
+                check(w13_pop(72, 0, True) == (1, 2),
+                      "TABLE=0 must restore stock w13 M=72")
+                check(w2_pop(6) == 11,
+                      "TABLE=0 must restore stock w2 M=6")
+                check(w2_pop(72) == 12,
+                      "TABLE=0 must restore stock w2 M=72")
+                os.environ.pop("VLLM_OPT_TP4_DEC2_270W_TABLE", None)
+            if w13_empty is not None and w2_empty is not None:
+                check(w13_empty(6, 0, True) == (11, 5),
+                      "empty w13 table must be stock at M=6")
+                check(w13_empty(72, 0, True) == (1, 2),
+                      "empty w13 table must be stock at M=72")
+                check(w2_empty(6) == 11,
+                      "empty w2 table must be stock at M=6")
+                check(w2_empty(72) == 12,
+                      "empty w2 table must be stock at M=72")
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # sanitize_dec2_table fail-closed checks.
+        clean_ok, warns_ok = sanitize_dec2_table({
+            "version": 1, "kind": "dec2_270w",
+            "w13": {"M6": {"cfg": 11, "part_ks": 5, "cos": 0.9999,
+                           "speedup": 1.05, "base_us": 10.0, "best_us": 9.5}},
+            "w2": {"M6": {"cfg": 13, "cos": 0.9999, "speedup": 1.05,
+                          "base_us": 6.0, "best_us": 5.7}},
+        })
+        check(clean_ok == {"w13": {6: 11}, "w2": {6: 13}} and not warns_ok,
+              f"valid dec2 table rejected: {warns_ok}")
+        bad_cases = (
+            {"version": 2, "w13": {"M6": {"cfg": 11, "cos": 0.9999,
+                                       "speedup": 1.1}}},
+            {"version": 1, "kind": "dec2_270w",
+             "w13": {"M6": {"cfg": 99, "cos": 0.9999, "speedup": 1.1}}},
+            {"version": 1, "kind": "dec2_270w",
+             "w13": {"M6": {"cfg": 11, "part_ks": 9, "cos": 0.9999,
+                            "speedup": 1.1}}},
+            {"version": 1, "kind": "dec2_270w",
+             "w13": {"M6": {"cfg": 11, "cos": 0.5, "speedup": 1.1}}},
+            {"version": 1, "kind": "dec2_270w",
+             "w2": {"M6": {"cfg": 13, "cos": 0.9999, "speedup": 0.9}}},
+        )
+        for bad_blob in bad_cases:
+            clean_bad, warns_bad = sanitize_dec2_table(bad_blob)
+            check(clean_bad == {"w13": {}, "w2": {}} and len(warns_bad) > 0,
+                  f"invalid dec2 table not rejected: {bad_blob}")
+    except Exception as exc:
+        check(False, f"dec2 270W table test failed: {exc}")
+
     if errors:
         print("[cpu-selftest] FAIL")
         for e in errors:
@@ -1875,6 +2482,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--src", default=DEFAULT_SRC)
     ap.add_argument("--output", default=None)
+    ap.add_argument("--dec2-table-json", default=None)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--revert", action="store_true")
@@ -1891,6 +2499,14 @@ def main() -> int:
     if args.revert:
         cur = text
         statuses = []
+        new_d13, s_d13 = revert_dec2_270w_w13_block(cur)
+        if new_d13 is not None:
+            cur = new_d13
+            statuses.append(s_d13)
+        new_d2, s_d2 = revert_dec2_270w_w2_block(cur)
+        if new_d2 is not None:
+            cur = new_d2
+            statuses.append(s_d2)
         new_sc, s_sc = revert_scales_ok_block(cur)
         if new_sc is not None:
             cur = new_sc
@@ -1907,6 +2523,10 @@ def main() -> int:
         if new_c is not None:
             cur = new_c
             statuses.append(s_c)
+        new_cw, s_cw = revert_cold_w2_block(cur)
+        if new_cw is not None:
+            cur = new_cw
+            statuses.append(s_cw)
         new_h, s_h = revert_block(cur)
         if new_h is not None:
             cur = new_h
@@ -1951,6 +2571,24 @@ def main() -> int:
     if new_sc is not None:
         cur = new_sc
         statuses.append(s_sc)
+    if args.dec2_table_json is not None:
+        with open(args.dec2_table_json, "r", encoding="utf-8") as f:
+            dec2_blob = json.load(f)
+        dec2_clean, dec2_warns = sanitize_dec2_table(dec2_blob)
+        for w in dec2_warns:
+            print("   warn  ", w)
+        new_d2, s_d2 = apply_dec2_270w_w2_block(
+            cur, render_dec2_270w_w2_block(dec2_clean["w2"])
+        )
+        if new_d2 is not None:
+            cur = new_d2
+            statuses.append(s_d2)
+        new_d13, s_d13 = apply_dec2_270w_w13_block(
+            cur, render_dec2_270w_w13_block(dec2_clean["w13"])
+        )
+        if new_d13 is not None:
+            cur = new_d13
+            statuses.append(s_d13)
     new_text = cur if statuses else None
     status = "+".join(statuses) if statuses else s_d
     if args.check:

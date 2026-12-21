@@ -1529,7 +1529,13 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             logger.debug("Final connector metadata: %s", metadata)
 
         # Report block allocation deltas to LMCache for observability
-        self._report_block_allocation_deltas(scheduler_output)
+        # >>> V090_LMCACHE_SKIP_ALLOC_REPORT BEGIN
+        # Report block allocation deltas to LMCache for observability unless skipped
+        # (VLLM_LMCACHE_SKIP_BLOCK_ALLOC_REPORT=1 avoids copying millions of token
+        # IDs and encoding them over ZMQ on every warm 120K wave).
+        if os.environ.get("VLLM_LMCACHE_SKIP_BLOCK_ALLOC_REPORT", "0").strip() != "1":
+            self._report_block_allocation_deltas(scheduler_output)
+        # <<< V090_LMCACHE_SKIP_ALLOC_REPORT END
 
         return metadata
 

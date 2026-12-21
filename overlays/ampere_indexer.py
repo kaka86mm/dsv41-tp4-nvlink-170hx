@@ -81,7 +81,69 @@ from vllm.v1.attention.backends.mla.indexer import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
+# >>> AMPERE_INDEXER_V090_PATCH:indexer_triton_gather v1 BEGIN
+try:
+    from vllm.triton_utils import tl, triton
+except Exception:
+    tl = None
+    triton = None
+
+if triton is not None:
+    @triton.jit
+    def _subcand_gather_logits_kernel(
+        logits_ptr,
+        cand_ptr,
+        out_ptr,
+        row_lens_ptr,
+        compact_lens_ptr,
+        stride_logits,
+        stride_cand,
+        stride_out,
+        compact_width,
+        padded_width,
+        block_size: tl.constexpr,
+        n_cand,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        col_offs = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+        mask_col = col_offs < padded_width
+        row_len = tl.load(row_lens_ptr + row)
+        comp_len = tl.load(compact_lens_ptr + row)
+        valid = (
+            mask_col
+            & (col_offs < comp_len)
+            & (col_offs < compact_width)
+        )
+        cand_idx = col_offs // block_size
+        cand_in = cand_idx < n_cand
+        listed = tl.load(
+            cand_ptr + row * stride_cand + cand_idx.to(tl.int64),
+            mask=valid & cand_in,
+            other=-1,
+        )
+        pos = listed * block_size + (col_offs % block_size)
+        use = (
+            valid
+            & cand_in
+            & (listed >= 0)
+            & (pos >= 0)
+            & (pos < row_len)
+        )
+        val = tl.load(
+            logits_ptr + row * stride_logits + pos.to(tl.int64),
+            mask=use,
+            other=float("-inf"),
+        )
+        tl.store(
+            out_ptr + row * stride_out + col_offs.to(tl.int64),
+            val,
+            mask=mask_col,
+        )
+else:
+    _subcand_gather_logits_kernel = None
 from . import mqa_logits as logits_kernels
+# <<< AMPERE_INDEXER_V090_PATCH:indexer_triton_gather v1 END
 from . import rope_table_f32
 from .indexer_metadata import AmpereIndexerBackend
 from .quantize import indexer_q_rope_quant, store_index_keys
@@ -181,7 +243,83 @@ def init_ampere_all_gather(vllm_config: VllmConfig) -> None:
     )
 # <<< HIER_V9_EXT:ampere_init END
 
+# >>> AMPERE_INDEXER_V090_PATCH:indexer_subcand_helper v1 BEGIN
+def _subcand_compact_logits(
+    logits: torch.Tensor,
+    row_lens: torch.Tensor,
+    sub_cands: torch.Tensor,
+    topk_out: torch.Tensor,
+    candidate_block_size: int,
+):
+    """Gather compact candidate logits for the L20 sub_cands top-k (2c).
+
+    Returns `(compact_logits, compact_lens)` or None when the optimization
+    is disabled or any precondition is unmet (caller fails closed)."""
+    try:
+        if os.environ.get(
+            "VLLM_DSV41_INDEXER_L20_SUBCAND_TOPK", "0"
+        ).strip() != "1":
+            return None
+        if triton is None or _subcand_gather_logits_kernel is None:
+            return None
+        if candidate_block_size <= 0:
+            return None
+        if logits.dtype != torch.float32 or sub_cands.dtype != torch.int32:
+            return None
+        if row_lens.dtype != torch.int32:
+            return None
+        try:
+            from .topk import chunk_elements
+        except Exception:
+            def chunk_elements(tok: int, grp: int) -> int:
+                return 1 << 30
+        cand_blocks = int(sub_cands.shape[1])
+        compact_width = cand_blocks * candidate_block_size
+        k_out = int(topk_out.shape[1])
+        rows_cur = int(logits.shape[0])
+        if rows_cur <= 0:
+            return None
+        if cand_blocks < k_out + 1:
+            return None
+        if logits.shape[1] <= compact_width:
+            return None
+        if compact_width > chunk_elements(k_out, 1):
+            return None
+        padded_compact_width = (compact_width + 3) // 4 * 4
+        compact_logits = torch.empty(
+            (rows_cur, padded_compact_width),
+            dtype=torch.float32,
+            device=logits.device,
+        )
+        compact_lens = torch.clamp(
+            (row_lens + candidate_block_size - 1) // candidate_block_size,
+            max=cand_blocks,
+        ) * candidate_block_size
+        compact_lens = compact_lens.to(torch.int32).contiguous()
+        block = 256
+        grid = (rows_cur, triton.cdiv(padded_compact_width, block))
+        _subcand_gather_logits_kernel[grid](
+            logits,
+            sub_cands,
+            compact_logits,
+            row_lens,
+            compact_lens,
+            logits.stride(0),
+            sub_cands.stride(0),
+            compact_logits.stride(0),
+            compact_width,
+            padded_compact_width,
+            block_size=candidate_block_size,
+            n_cand=cand_blocks,
+            BLOCK=block,
+        )
+        return compact_logits[:, :compact_width], compact_lens
+    except Exception:
+        return None
+
+
 def _scale_bytes(scales: torch.Tensor) -> torch.Tensor:
+# <<< AMPERE_INDEXER_V090_PATCH:indexer_subcand_helper v1 END
     """Four UE8M0 bytes packed as one int32 per (token, head) back to uint8
     `[..., 4]`."""
     return scales.contiguous().view(torch.uint8).view(*scales.shape, 4)
@@ -370,7 +508,10 @@ def _prefill_topk(
         if local_row_range is not None
         else PrefillRowShard.from_metadata(prefill, num_decode_tokens)
     )
+    # >>> AMPERE_INDEXER_V090_PATCH:indexer_prefill_gather_init v1 BEGIN
+    _v090_k_gathered = False
     for chunk in prefill.chunks:
+    # <<< AMPERE_INDEXER_V090_PATCH:indexer_prefill_gather_init v1 END
 # >>> AMPERE_INDEXER_V060_PATCH:indexer_compact_condition v1 BEGIN
         use_compact_reader = (
             reader_compact_env
@@ -389,18 +530,9 @@ def _prefill_topk(
             )
         )
 # <<< AMPERE_INDEXER_V060_PATCH:indexer_compact_condition v1 END
-        k_values = k_values_all[: chunk.max_local_total_seq_lens]
-        k_scales = k_scales_all[: chunk.max_local_total_seq_lens]
-        if (
-            not use_compact_reader
-            and not chunk.skip_kv_gather
-            and chunk.local_total_seq_lens > 0
-        ):
-            assert chunk.block_table is not None
-            assert chunk.local_cu_seq_lens is not None
-            ops.cp_gather_indexer_k_quant_cache(
-                kv_cache, k_values, k_scales, chunk.block_table, chunk.local_cu_seq_lens
-            )
+        # >>> AMPERE_INDEXER_V090_PATCH:indexer_prefill_pregather_skip v1 BEGIN
+        if not chunk.skip_kv_gather:
+            _v090_k_gathered = False
         row_start, row_end = chunk.token_start, chunk.token_end
         row_ks, row_ke = chunk.cu_seqlen_ks, chunk.cu_seqlen_ke
         if local_row_range is not None:
@@ -418,10 +550,28 @@ def _prefill_topk(
             if narrowed is None:
                 continue
             row_start, row_end, row_ks, row_ke = narrowed
+        if row_end == row_start:
+            continue
         topk = topk_indices_buffer[row_start:row_end, :topk_tokens]
-        if chunk.local_total_seq_lens == 0 or row_end == row_start:
+        if chunk.local_total_seq_lens == 0:
             topk.fill_(-1)
             continue
+        k_values = k_values_all[: chunk.max_local_total_seq_lens]
+        k_scales = k_scales_all[: chunk.max_local_total_seq_lens]
+        if not use_compact_reader and (
+            not chunk.skip_kv_gather or not _v090_k_gathered
+        ):
+            assert chunk.block_table is not None
+            assert chunk.local_cu_seq_lens is not None
+            ops.cp_gather_indexer_k_quant_cache(
+                kv_cache,
+                k_values,
+                k_scales,
+                chunk.block_table,
+                chunk.local_cu_seq_lens,
+            )
+            _v090_k_gathered = True
+        # <<< AMPERE_INDEXER_V090_PATCH:indexer_prefill_pregather_skip v1 END
         if use_compact_reader:
             assert candidate_blocks is not None and chunk.block_table is not None
             if k_quant_view is None:
@@ -968,7 +1118,31 @@ def _decode_rows_topk(
                     logits, row_lens[r0:r1], sub_cands, candidate_block_size
                 )
 # <<< AMPERE_INDEXER_V070_PATCH:indexer_decode_candidate_topk v1 END
-        decode_topk(logits, row_lens[r0:r1], topk_out[r0:r1])
+        # >>> AMPERE_INDEXER_V090_PATCH:indexer_decode_l20_subcand v1 BEGIN
+        compact_out = None
+        if sub_cands is not None and candidate_write:
+            compact_out = _subcand_compact_logits(
+                logits,
+                row_lens[r0:r1],
+                sub_cands,
+                topk_out[r0:r1],
+                candidate_block_size,
+            )
+        if compact_out is not None:
+            compact_logits, compact_lens = compact_out
+            decode_topk(
+                compact_logits,
+                compact_lens,
+                topk_out[r0:r1],
+                1,
+                sub_cands,
+                candidate_block_size,
+                row_lens[r0:r1],
+            )
+            del compact_logits, compact_lens
+        else:
+            decode_topk(logits, row_lens[r0:r1], topk_out[r0:r1])
+        # <<< AMPERE_INDEXER_V090_PATCH:indexer_decode_l20_subcand v1 END
         del logits
 
 

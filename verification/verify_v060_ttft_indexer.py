@@ -672,7 +672,8 @@ def test_mqa_launchers(c: Checks, patched_mqa: str) -> None:
     print("\n== 3b. mqa_logits launcher arg-order tests")
     import torch
     v070_mqa = "MQA_LOGITS_V070_PATCH:" in patched_mqa
-    expected_config_args = 9 if v070_mqa else 7
+    v090_mqa = "MQA_LOGITS_V090_PATCH:" in patched_mqa
+    expected_config_args = 11 if v090_mqa else (9 if v070_mqa else 7)
     vstart = patched_mqa.index(
         "        if cutlass.const_expr(\n"
         "            self.paged\n"
@@ -716,6 +717,9 @@ def test_mqa_launchers(c: Checks, patched_mqa: str) -> None:
     }
     if v070_mqa:
         ns["_fast_decode_enabled"] = lambda: False
+    if v090_mqa:
+        ns["_double_buf_enabled"] = lambda: False
+        ns["_cand_hoist_enabled"] = lambda: False
     kernel_calls = []
     launch_calls = []
 

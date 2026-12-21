@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/dsv41/hero-banner.svg" alt="dsv41-tp4-nvlink-170hx v0.8.1 — DeepSeek-V4.1-Flash-1214 双 NV12 TP=4 on 4x CMP 170HX 80GB" width="100%"/>
+  <img src="assets/dsv41/hero-banner.svg" alt="dsv41-tp4-nvlink-170hx v0.9.0 — DeepSeek-V4.1-Flash-1214 双 NV12 TP=4 on 4x CMP 170HX 80GB" width="100%"/>
 </p>
 
 <p align="center">
@@ -14,105 +14,105 @@
 </p>
 
 <p align="center">
-  面向四张 <b>NVIDIA CMP 170HX 80GB</b>（<b>270 W</b> 功限）的生产级 <b>Dual-NV12 TP=4</b> 部署栈、<b>68/68 全零溢出 SM80 算子栈（50 个启用 + 18 个环境变量关闭；另含 10 个独立验证核 = 78/78）</b>与 24 个只读 Overlay 套件，运行官方未魔改 <b>DeepSeek-V4.1-Flash-1214</b>（<code>MXFP4/FP8 · 1M 上下文 · DSpark k=5 · 原生视觉</code>）。<br/>
-  基于 <a href="https://github.com/canoziia/vllm-sm80">canoziia/vllm-sm80</a> 零镜像重建 —— <b>冷预填全线刷新至 15.56K</b>（<code>32K–256K</code> 实测 <b>15,562 / 14,941 / 14,378 / 12,885 tok/s</b>，较 <code>v0.8.0</code> 再涨 <b>+3.1%–+4.3%</b>）；<b>短上下文 <code>C=32</code> 三档 counting 全线破 5K</b>（含生产采样 <code>p=0.95</code> 首破 5K 达 <b>5,003.7 tok/s</b>，<code>T=0/T=1</code> 达 <b>5,069.0 / 5,066.8 tok/s</b> @ <code>36.47–36.93 ms</code>；code <b>3,399.1 / 2,829.4</b>；prose <b>2,178.7</b>）；满 <b>32 × 120K</b>（<code>3.84M</code> 独立前缀、<code>99.74–99.93%</code> 命中）并发解码<b>历史性突破 4,000 tok/s</b>（counting <b>4,074.8 / 4,038.0 tok/s</b> @ <code>45.74–46.00 ms</code>、code <b>2,307.3 / 2,117.5</b>、prose <b>1,800.8 / 1,695.6</b>），同时将 120K <code>C=32</code> 热 TTFT 压降 <b>-16.4% ~ -20.2%</b>（<code>4.52–5.01 s</code>）、<code>C=1</code> 热 TTFT 降 <b>-14.5% ~ -26.1%</b>（<code>0.525–0.624 s</code>）；Dual-NV12 HostKV 提供 <b>3.46M–7.64M 活跃 KV</b>，启动空闲显存 <code>1,059–1,111 MiB/GPU</code>，全程 <code>0</code> 抢占、<code>0</code> OOM、<code>0</code> Xid。
+  面向四张 <b>NVIDIA CMP 170HX 80GB</b>（<b>270 W</b> 功限）的生产级 <b>Dual-NV12 TP=4</b> 部署栈、<b>77/77 全零局部溢出 SM80 定制算子栈（55 个启用 + 22 个环境变量关闭；73/77 STACK:0,LOCAL:0 + 4/77 coal_v2 STACK:16,LOCAL:0；另含 10 个独立验证核 = 87/87）</b>与 24 个只读 Overlay 套件，运行官方未魔改 <b>DeepSeek-V4.1-Flash-1214</b>（<code>MXFP4/FP8 · 1M 上下文 · DSpark k=5 · 原生视觉</code>）。<br/>
+  基于 <a href="https://github.com/canoziia/vllm-sm80">canoziia/vllm-sm80</a> 零镜像重建 —— <b>冷预填四档全线破纪录达 15.80K</b>（<code>32K–256K</code> 实测 <b>15,800 / 15,206 / 14,613 / 13,272 tok/s</b>，较 <code>v0.8.1</code> 再涨 <b>+1.53%–+3.00%</b>）；<b>生产短上下文 <code>C=32</code>（<code>T=1.0, p=0.95</code>）历史性破 5,150 且进 36 ms</b>（<b>5,151.8 tok/s @ 35.86 ms/步</b>，<b>+2.96% / -1.07 ms</b>；三档 counting 全破 5,030）；<b>120K <code>C=1</code> 热 TTFT 压至 0.503–0.526 s</b>（<b>-4.2% ~ -15.7%</b>）、<b><code>C=8</code> 热 TTFT 压至 1.524–1.637 s</b>（<b>-3.6% ~ -11.1%</b>），并刷新 <b>120K <code>C=32</code> prose 新高</b>（<b>1,818.0 / 1,749.4 tok/s</b>，<b>-0.72 / -1.60 ms</b>；<code>code</code> 中位步耗时 <b>38.02–38.63 ms</b>）；Dual-NV12 HostKV 提供 <b>3.20M–7.07M 活跃 KV</b>，启动空闲显存 <code>1,155–1,207 MiB/GPU</code>（333K+32×120K 重压静置余 <b><code>447–499 MiB/GPU</code></b>，较 <code>v0.8.1</code> <b>+134 MiB</b>），全程 <code>0</code> 抢占、<code>0</code> OOM、<code>0</code> Xid。
 </p>
 
 ---
 
-## `v0.8.1` 核心升级（深度审查全量加固 + `15.5K` 冷预填、生产 `p=0.95` 破 5K 与 `120K` 破 4K）
+## `v0.9.0` 核心升级（六赛道全栈跃升 —— `15.80K` 冷预填、`5,152 tok/s` 36 ms 内生产 `C=32` 与 500 ms 级 120K `C=1` 热 TTFT）
 
-`v0.8.1` 彻底闭环了 `v0.8.0` 三视角源码/内核/图表审计发现的 **全部 6 项 P1 及关键 P2 隐患**，并落地 **3 项零显存开销、低风险实测提速**，在冷预填（**`+3.13% ~ +4.30%`**）、短上下文 `C=32` 生产 `p=0.95`（**`5,003.7 tok/s`**）、`C=1/C=8` 解码以及 **`6/6`** 全部 120K `C=32` 档位（**`4,074.8 / 4,038.0 tok/s`**，热 TTFT **`-16.4% ~ -20.2%`**）全面创历史新高：
+`v0.9.0` 在保持 `270.00 W` 功限不变的前提下系统性验证了 6 条正交优化赛道（`W1–W6`），将全部 **7 项实测胜出特性** 推入线上生产，对每一条负向/显存受限赛道如实保持默认关闭，并将重压后空闲显存余量提升 **`+134 MiB/GPU`**：
 
-### 三项实测性能收益（4× CMP 170HX @ `270 W` 零干扰实测验证）
-- **Engram 分片全批量解锁（`VLLM_DSV41_ENGRAM_SHARDED_MIN_M=1`, [`overlays/engram.py`](overlays/engram.py), [`verification/verify_v080_engram_nv12.py`](verification/verify_v080_engram_nv12.py)）**：
-  - 4 卡跨 `M ∈ {1, 4, 6, 8, 16, 24, 32, 40, 48, 96, 192, 4096}` 交叉点扫描证实：位级无损 BF16 `sharded[hier_exact]`（`max_abs = 0.0`, `bd = 0`）在**每一个 `M`** 均以 **`2.97×–5.18×`** 击败 `FULL_AG`（`M=1: 119.81 → 26.99 µs [4.44×]`，`M=6 [C=1 k=5]: 155.44 → 35.25 µs [4.41×]`，`M=32: 209.39 → 55.60 µs [3.77×]`，`M=4096: 14,463.64 → 2,790.40 µs [5.18×]`）。
-  - 将 `SHARDED_MIN_M` 从 `48 → 1` 下探后，`C=1..8` 每步省 `-186 ~ -308 µs`（`counting C=8 T=0: +6.63% / -1.36 ms`；`prose C=8 T=0: +5.36%`；`120K C=1` 三类负载全部压入 `11 ms` 内达 `10.58–10.99 ms`）。
-- **自适应 `VLLM_DSV41_PREFILL_AR_SPLIT_MOE=auto`（[`overlays/model.py`](overlays/model.py), [`verification/patch_v080_prefill_m0.py`](verification/patch_v080_prefill_m0.py)）**：
-  - 在生效自定义 `PREFILL_AR_M0=2560` 的大块（`M >= 2816`）保持 MoE 不拆分（`False`），在 `m0` 回退原生 `((M // 3) // 64) * 64` 的中块/尾块（`1024 <= M < 2816`）自动恢复拆分重叠（`True`）。
-  - 叠加 `ENGRAM_SHARDED_MIN_M=1` 将**全部 4 档冷预填较 `v0.8.0` 再推高 `+3.13% ~ +4.30%`**：`32K` **`15,562 tok/s`**、`64K` **`14,941 tok/s`**、`128K` **`14,378 tok/s`（破 12 秒）**、`256K` **`12,885 tok/s`（破 26 秒，省 `1.11 s`）**。
-- **可选 LMCache 跨块尾差短路（`VLLM_LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS=960`, [`overlays/lmcache_mp_connector.py`](overlays/lmcache_mp_connector.py), [`verification/patch_lmcache_shortcircuit.py`](verification/patch_lmcache_shortcircuit.py)）**：
-  - 代码默认 `0`（关闭，上界钳制为 `chunk_sz - 1`），生产模板配置 `960`。当本地 GPU+HostKV 命中 `num_computed_tokens >= chunk_sz` 且距 `max_possible_ret` 仅剩 `<= max_gap` 个跨块尾差 token 时，直接跳过冗余整提示 ZMQ/NVMe `lookup` 与 `end_session`，同时只将已完整块 `(num_computed_tokens // chunk_sz) * chunk_sz` 记为已存，保证跨界新块在预填后异步回存不丢缓存。
-  - 实测将 **120K `C=32` 热 TTFT 缩短 `-0.93 ~ -1.14 s`（`-16.4% ~ -20.2%`，压至 `4.52–5.01 s`）**，**`C=1` 热 TTFT 缩短 `-14.5% ~ -26.1%`（`0.525–0.624 s`）**，且 **`0` 条 `Session not found` 告警**。
+### 七项实测胜出特性（4× CMP 170HX @ `270 W` 零干扰实测验证）
+- **W5（2d）— 分组变长预填 Indexer `MqaLogits` + 预取前空分片跳过（`VLLM_DSV41_INDEXER_PREFILL_GROUP=8`, [`overlays/ampere_indexer.py`](overlays/ampere_indexer.py), [`overlays/mqa_logits.py`](overlays/mqa_logits.py), [`verification/verify_indexer_v090.py`](verification/verify_indexer_v090.py)）**：
+  - 单 CTA 最多打包 `8` 行变长预填查询（`heads=32`，60K/120K/256K 单请求及 16 请求混合 `rows=1027` + `block_max` 全位级精确 `max_abs = 0.0`），并借助多子块 `_v090_k_gathered` 追踪跳过空 TP 分片上的冗余 `cp_gather`（`261/261` CPU 全过）。
+  - GPU-0 冷 L2 A/B：`L=60K` 提速 **`1.478×`**（`7.705 → 5.212 ms`）、`L=120K` 提速 **`1.239×`**（`13.822 → 11.158 ms`），推动**四档冷预填全部创历史新高**（`+1.53% ~ +3.00%`，256K 省 `0.752 s`）。
+- **W4 — 单向 `1→3` Engram `V` 宿主广播（`VLLM_DSV41_ENGRAM_V_1TO3_BCAST=1` 仅作用于 `> 2 MiB`, [`overlays/host_shm_all_reduce.py`](overlays/host_shm_all_reduce.py), [`overlays/engram.py`](overlays/engram.py), [`verification/verify_v090_h2_engram_bcast.py`](verification/verify_v090_h2_engram_bcast.py)）**：
+  - 新增 `hier_nv12_bcast_stage1`（`REG:40, STACK:0, LOCAL:0`）与 `hier_nv12_bcast_stage3`（`REG:54, STACK:0, LOCAL:0`），在预填 `M >= 205`（`> hier_h1_max = 2 MiB`）用真正单向 `1→3` Dual-NV12 广播取代 `zero_ + host_all_reduce(bf16)`（4 源 rank 全 `max_abs = 0.0, bd = 0`，4 卡 `M=256..4096` 提速 **`1.13×–1.202×`**，`M=4096: 2,857.03 → 2,532.04 µs`），而解码 `M <= 192` 仍走单核 `H1`。
+- **W3 — 寄存器驻留 `HierNv12 v9` INT6 `coal_v2`（QPI-Push + 64-CTA，[`overlays/host_shm_all_reduce.py`](overlays/host_shm_all_reduce.py), [`verification/verify_v090_hier_v9_coal_v2.py`](verification/verify_v090_hier_v9_coal_v2.py)）**：
+  - `VLLM_HIER_V9_INT6_COAL_V2=1, QPI_PUSH=1, MAX_BLOCKS=64, MIN_ROWS=80`：64B 对齐 `192B+16B` 线格式、解耦 RX 与 `v9_ag` 后重叠自有行尾声、`kPushToPeer=true` QPI 推写、独立 `[2][64]` 标志组（`IPC_HEADER_BYTES = 192 KiB`, `seq_h12 = 64`）与边界安全 `advance_seq_v9`（`REG:96, STACK:16, SHARED:4256, LOCAL:0` —— 零局部内存溢出）。
+  - 4 卡 Tier-1/Tier-2/40× 错位/40× 交替 CUDA Graph 重放全 `max_diff = 0, bd = 0`：`post(Attn)` 在 `M=96..192` 全胜 `coal_v081(32)`（**`1.011×–1.129×`**，`M=96: 76.74 → 67.99 µs`、`M=128: 89.25 → 84.16 µs`、`M=192: 123.32 → 118.59 µs`），`finalize(MoE)` 在 `M=96..160` 领先 `1.016×–1.036×`，`M <= 64` 保持 `coal_v081(32)`。
+- **W2a — 冷 L2 170HX（128-SM）TP=4 Dense `splitk_wide` 调度表（`VLLM_OPT_TP4_SPLITK_WIDE=1`, [`overlays/dsv41_dense_mxfp8.py`](overlays/dsv41_dense_mxfp8.py), [`verification/patch_dense_splitk_wide.py`](verification/patch_dense_splitk_wide.py)）**：
+  - 嵌入 **`27` 组冷 L2 实测验证项**（`M=72..192`, `1.015×–1.433×`, `min_cos = 1.0`，最高 `M=112 (1280,8192): 1.433×`），采用严格向上取档查表（未命中立即 `return None`，杜绝 `M=96` 跌入 `112/128` 档）。
+- **W2b — 冷 L2 混合 MoE `COLD_W2_CFG=c11`（`VLLM_OPT_TP4_HYBRID_COLD_W2_CFG=c11`, [`overlays/dsv4_mxfp4_decode.py`](overlays/dsv4_mxfp4_decode.py), [`verification/sweep_v090_moe_270w.py`](verification/sweep_v090_moe_270w.py)）**：
+  - GPU-0 冷 L2 `BM=32`（`concurrent=1`）扫描将 `(THRESH=6, c11, c11)` 排为**全局第 1**（`5,149.7` vs `v0.8.1` `c11/c2` `5,293.1 µs`：`count` `4/4` 全胜，`code M=128/160` 每层省 `-82.9 / -66.6 µs`，`cos >= 0.999992`）。
+- **W1a + W1b — LMCache 块分配上报旁路 + 0-Spill 极小字节扁平 AG（`VLLM_LMCACHE_SKIP_BLOCK_ALLOC_REPORT=1`, `VLLM_HIER_AG_TINY_BYTES=1`, [`overlays/lmcache_mp_connector.py`](overlays/lmcache_mp_connector.py), [`verification/verify_v090_ttft_tinyag.py`](verification/verify_v090_ttft_tinyag.py)）**：
+  - `flat_ag_4_bytes`（`REG:40, STACK:0, LOCAL:0`）将 `1..4096 B` AllGather 提速 **`7.46×–8.71×`**（`8 B: 202.04 → 26.16 µs`、`24 B: 165.15 → 18.96 µs`、`256 B: 163.45 → 20.11 µs`）；跳过 EventBus 块分配增量上报将 120K `C=1` 热 TTFT 压至 **`0.503–0.526 s`（`-4.2% ~ -15.7%`）**、`C=8` 热 TTFT 压至 **`1.524–1.637 s`（`-3.6% ~ -11.1%`）**。
 
-### `v0.8.0` 深度审查全量加固（全部 6 项 P1 + 关键 P2）
-- **P1-1（`overlays/host_shm_all_reduce.py`, `verification/patch_v080_hier_v9_coalesced.py`）**：移除 `hier_v9_h1_int6_t2_post_collapse` 中 `t2_gen = gen | 0x80000000u` bit-31 隔离、改用共享单调 `gen`（杜绝 `2^31` 回绕与 `h1_int8_fd` 混叠）；在 `hier_v9_launch` 补齐 `kQMode == 4 || 5` 显式 `kRowQ = V9_Q6_COAL_ROW_BYTES` 分支与 `else` 守卫；`_gpu_main()` 默认对齐 `VLLM_HIER_V9_FLAT_INT6=0`。复测 `ptxas -v` **4/4 `0 B stack / 0 B spill`**，4 卡 `40×` 错位与 `40×` CUDA Graph 重放全 `bd = 0`。
-- **P1-2（`overlays/marlin_utils_fp8.py`, `overlays/attention.py`, [`verification/patch_v081_out_safety.py`](verification/patch_v081_out_safety.py), [`verification/verify_v081_hardening.py`](verification/verify_v081_hardening.py)）**：在 `hdlab_bf16_mm_lt_nt`（`not use_out` 非 16B 对齐且 `_m_pad == m`）、`apply_mxfp8_marlin_linear`（`marlin_gemm` 回退）与 `DeepseekV4Attention._wo_b_proj`（`res.data_ptr() != out.data_ptr()`）全面加固 `out=` 写入契约。
-- **P1-3 + P2-2 + P2-4（`overlays/dsv4_mxfp4_decode.py`, `verification/patch_tp4_hybrid_moe.py`）**：eager `_scales_ok()` 单次宿主同步同时填充 `(ptr, 254)` 与 `ptr`（`<= 128`）双缓存项，捕获期未命中则 `warning_once` 告警（线上 `0` 次触发），修正误导性的 `"keeps the Marlin path"` 文案，并修复 `--output`/`--dst` 无变更时的跳过写文件 bug。
-- **P1-5 + P2-3（`overlays/engram.py`, `verification/patch_v080_engram_nv12.py`, `verification/verify_v080_engram_nv12.py`）**：捕获期 `nccl_bcast` 回退在 `_ampere_ar` 与 `hostshm_comm` 双分支统一强制精确 BF16（`use_int8=False`），补齐 `_FakeCudaTensor` 包装 `kv_shard`、`tp_rank=3` 捕获单测与 `--bench-ms` CLI 扫描参数。
-- **P1-4 / P1-6 / P2-5 / P2-7（SVG、基准脚本与运维）**：重绘 `bench-en.svg` / `bench-zh.svg`（`Δy >= 16 px` + 真实数据比例柱宽，全部 4 张 SVG 经 CoreText `kCTLineBoundsUseGlyphPathBounds` 验证 **0 字形重叠、0 越界**）；在 `bench_track_e_steady.py` 与 `bench_longctx_decode.py` 增加 `[WARN: acc>6.0; SSE 2.5ms burst-merge]` 告警；在 `ops/start-tp4.sh` 增加 `lmcache-server` 就绪超时失败退出；修正 `kernels/build.sh` HostKV 横幅（`10 __global__ defs / 9 C exports`）。
+### 完整继承 `v0.8.x` + `v0.7.x` + `v0.6.x` + `v0.5.0` + `v0.4.0` + `v0.3.0` 全栈底座
 
-### 完整继承 `v0.8.0` + `v0.7.x` + `v0.6.x` + `v0.5.0` + `v0.4.0` + `v0.3.0` 全零溢出底座
+双路 Xeon 服务器搭载 4 张解锁 NVLink 的 CMP 170HX 80GB 会构成**两个 NV12 P2P 孤岛**（NUMA 0：`GPU 0↔1`；NUMA 1：`GPU 2↔3`），跨路 QPI/UPI 不支持 GPU P2P（`can_device_access_peer=0`）。`v0.9.0` 完整继承并叠加强化：
 
-双路 Xeon 服务器搭载 4 张解锁 NVLink 的 CMP 170HX 80GB 会构成**两个 NV12 P2P 孤岛**（NUMA 0：`GPU 0↔1`；NUMA 1：`GPU 2↔3`），跨路 QPI/UPI 不支持 GPU P2P（`can_device_access_peer=0`）。`v0.8.1` 完整继承并叠加强化：
-
-- **`v0.8.0` 四大正交赛道**：`defer_coeff` 反重叠修复（43 层 `CoefficientsMmaBf16` 与 MoE `1.97×` 并发重叠）、Dual-NV12 5× 无损分片 Engram（省 `200 MiB/GPU` 全量 `wkv` 缓冲 + 2D `embed` AG）、0-spill 合并 `13×uint4` `HierNv12 v9` INT6 解码通信（`1.015×–1.065×`, `bd = 0`）与冷 L2 实测 Hybrid MoE `THRESH=6 + COLD_W13_CFG=c11`（`-96 µs/层`）+ `PREFILL_AR_M0=2560` + 14 混合宽度桶（`+112, 144, 176`）。
-- **`v0.7.0 / v0.7.1` 40 层延迟混合 MoE 与 `BF16x2` Indexer**：40 层延迟融合（`mul_topk_weights_in_gemm2=False`）+ Mid-M（`M=80..127`）混合 TP=4 MoE 与 `will_use_hybrid()` 跳过冗余对齐 / `_h_fallback_align` fail-closed；位级精确向量化 `BF16x2` Indexer `MqaLogits`（`VLLM_DSV41_MQA_FAST_DECODE=1`, `max_abs = 0.0`, 120K/256K 解码 `1.20–1.29×`、预填 `1.07–1.08×`）。
+- **`v0.8.0 / v0.8.1` 底座**：`defer_coeff` 反重叠修复（43 层 `CoefficientsMmaBf16` 与 MoE `1.97×` 并发重叠）、全批量 `M >= 1` Dual-NV12 5× 无损分片 Engram（省 `200 MiB/GPU` 全量 `wkv` 缓冲 + 2D `embed` AG）、自适应 `PREFILL_AR_SPLIT_MOE=auto` + `PREFILL_AR_M0=2560`、LMCache 跨块尾差短路（`MAX_GAP_TOKENS=960`）、`out=` 写入契约加固、双写 `_scales_ok()` 缓存与 14 混合宽度桶（`16..192`）。
+- **`v0.7.0 / v0.7.1` 40 层延迟混合 MoE 与 `BF16x2` Indexer**：40 层延迟融合（`mul_topk_weights_in_gemm2=False`）+ Mid-M（`M=80..127`）混合 TP=4 MoE 与 `will_use_hybrid()` 跳过冗余对齐 / `_h_fallback_align` fail-closed；位级精确向量化 `BF16x2` Indexer `MqaLogits`（`VLLM_DSV41_MQA_FAST_DECODE=1`, `max_abs = 0.0`）。
 - **`v0.6.0 / v0.6.1` Dense 实测表、LMCache 短路与安全 HostKV**：170HX 实测 `KSPLIT_NOBAR` 与 `ksplit_nobarrier_split`（`3.67×–6.10×`）、零显存 `hier_ag_h1_4`（`1.81×–1.92×`）、变长分组 `paged_mqa_logits`（`2.48×`）、LMCache 本地覆盖 `lookup`/`end_session` 短路、`17.6 µs` `nv12_island_barrier`、`model.py` Engram 前提前释放（峰值省 `200 MiB/GPU`）、显式 `VLLM_DSV41_COST_MS_FUSED=tp4` 以及 `VLLM_DSV41_HOST_KV_NVLINK_DECODE=0` 本卡 NUMA 安全解码。
-- **`v0.5.0 / v0.4.0 / v0.3.0` 核心**：`HierNv12 H2_INT6` 6-bit 紧致预填 AR（`1.16–1.18×` vs `H2_INT8`, `bd == 0`）、Dual-NV12 NUMA 本地双镜像 HostKV（每岛 `5.28 GiB`, **`3,459,085–7,643,462` 活跃 KV** + 零 miss 早退 + 零同步 `gather_dev`）、混合占用 `BM=64` BF16-TC MoE（`w2` 达 `4 CTAs/SM`）、5 核 IEEE-754 认证精确 TP 本地异步 `top_p/top_k` + Track E `T > 0` 概率采样与分块 AG、动态 YOCO skip-tail、共享 `INT8-g128` Marlin `lm_head`、分段预填图及零显存 HDLAB `_ext` 句柄复用。
+- **`v0.5.0 / v0.4.0 / v0.3.0` 核心**：`HierNv12 H2_INT6` 6-bit 紧致预填 AR（`1.16–1.18×` vs `H2_INT8`, `bd == 0`）、Dual-NV12 NUMA 本地双镜像 HostKV（每岛 `5.28 GiB`, `1.50 GB` GPU 预算提供 **`3,200,655–7,072,416` 活跃 KV** + 零 miss 早退 + 零同步 `gather_dev`）、混合占用 `BM=64` BF16-TC MoE、5 核 IEEE-754 认证精确 TP 本地异步 `top_p/top_k` + Track E `T > 0` 概率采样与分块 AG、动态 YOCO skip-tail、共享 `INT8-g128` Marlin `lm_head`、分段预填图及零显存 HDLAB `_ext` 句柄复用。
 
 <p align="center">
-  <img src="assets/dsv41/architecture.svg" alt="Dual-NV12 TP=4 v0.8.1 架构图" width="100%"/>
+  <img src="assets/dsv41/architecture.svg" alt="Dual-NV12 TP=4 v0.9.0 架构图" width="100%"/>
 </p>
 
 ---
 
-## 实测性能（`v0.8.1` — `DeepSeek-V4.1-Flash-1214`）
+## 实测性能（`v0.9.0` — `DeepSeek-V4.1-Flash-1214`）
 
 <p align="center">
-  <img src="assets/dsv41/bench-zh.svg" alt="DeepSeek-V4.1-Flash-1214 Dual-NV12 TP=4 v0.8.1 基准对比" width="100%"/>
+  <img src="assets/dsv41/bench-zh.svg" alt="DeepSeek-V4.1-Flash-1214 Dual-NV12 TP=4 v0.9.0 基准对比" width="100%"/>
 </p>
 
 > [!NOTE]
-> **测试平台与口径**：双路 Intel Xeon E5-2687W v4（48 线程，499 GiB 内存）+ **4× NVIDIA CMP 170HX 80GB**（`122/128/128/124` SM，`79.30 GiB` 可用显存，`4× PCIe Gen3 x16`，Dual-NV12 `48/48 @ 25 GB/s`，**`270 W` 功限**，默认 V/F，`0 µs` 降频）。官方未改权重 **`DeepSeek-V4.1-Flash-1214`**，`1M` 上下文，`DSpark k=5`，`HostKV=1`（`3.46M–7.64M` 活跃 KV，`HOST_KV_NVLINK_DECODE=0`），`DEFER_COEFF_FIX=1`，`ENGRAM_HIER_SHARDED=1`（`SHARDED_MIN_M=1`, `hier_bf16`, `V_EXACT_BF16=1`），`HIER_V9_INT6_COALESCED=1`（`T2=0`），`HYBRID_MOE=1`（`THRESH=6, MID_THRESH=6, E128_THRESH=6, COLD_W13_CFG=c11`），`PREFILL_AR_SPLIT_MOE=auto` + `PREFILL_AR_M0=2560`，`LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS=960`，14 混合宽度桶，全程 `running=0->0, ext_fin=0` 零干扰实测（`max_tokens=500`）。以下 `v0.8.1` 数据逐字来自 [`benchmarks/results/tp4-270w-1214-v081-track-e-steady.jsonl`](benchmarks/results/tp4-270w-1214-v081-track-e-steady.jsonl)、[`benchmarks/results/tp4-270w-1214-v081-longctx-120k.jsonl`](benchmarks/results/tp4-270w-1214-v081-longctx-120k.jsonl) 与 [`benchmarks/results/tp4-270w-1214-v081-prefill-exact.json`](benchmarks/results/tp4-270w-1214-v081-prefill-exact.json)。
+> **测试平台与口径**：双路 Intel Xeon E5-2687W v4（48 线程，499 GiB 内存）+ **4× NVIDIA CMP 170HX 80GB**（`122/128/128/124` SM，`79.30 GiB` 可用显存，`4× PCIe Gen3 x16`，Dual-NV12 `48/48 @ 25 GB/s`，**`270 W` 功限**，默认 V/F，`0 µs` 降频）。官方未改权重 **`DeepSeek-V4.1-Flash-1214`**，`1M` 上下文，`DSpark k=5`，`HostKV=1`（`VLLM_KV_CACHE_MEMORY=1500000000` → `3.20M–7.07M` 活跃 KV，`HOST_KV_NVLINK_DECODE=0`），`DEFER_COEFF_FIX=1`，`ENGRAM_HIER_SHARDED=1`（`SHARDED_MIN_M=1`, `hier_bf16`, `V_EXACT_BF16=1`, `V_1TO3_BCAST=1`），`HIER_V9_INT6_COAL_V2=1`（`QPI_PUSH=1, MAX_BLOCKS=64, MIN_ROWS=80`），`HIER_AG_TINY_BYTES=1`，`HYBRID_MOE=1`（`THRESH=6, COLD_W13_CFG=c11, COLD_W2_CFG=c11`），`OPT_TP4_SPLITK_WIDE=1`，`INDEXER_PREFILL_GROUP=8`，`PREFILL_AR_SPLIT_MOE=auto` + `M0=2560`，`LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS=960` + `SKIP_BLOCK_ALLOC_REPORT=1`，全程 `running=0->0, ext_fin=0` 零干扰实测（`max_tokens=500`）。以下 `v0.9.0` 数据逐字来自 [`benchmarks/results/tp4-270w-1214-v090-track-e-steady.jsonl`](benchmarks/results/tp4-270w-1214-v090-track-e-steady.jsonl)、[`benchmarks/results/tp4-270w-1214-v090-longctx-120k.jsonl`](benchmarks/results/tp4-270w-1214-v090-longctx-120k.jsonl) 与 [`benchmarks/results/tp4-270w-1214-v090-prefill-exact.json`](benchmarks/results/tp4-270w-1214-v090-prefill-exact.json)。
 
-### 1. 短上下文解码（`v0.8.1`, `NVLINK_DECODE=0`, `max_tokens=500`, `r0=0, r1=0, ext_fin=0`）—— `C=32` counting 三档全破 5,000 tok/s！
+### 1. 短上下文解码（`v0.9.0`, `NVLINK_DECODE=0`, `max_tokens=500`, `r0=0, r1=0, ext_fin=0`）—— 生产 `p=0.95` `C=32` 破 5,150 tok/s 且进 36 ms！
 
-| 负载 | 并发 `C` | **`T=0.0, top_p=1.00`**（tok/s / step） | **`T=1.0, top_p=1.00`**（tok/s / step） | **`T=1.0, top_p=0.95`**（tok/s / step） | `est_acc`（`p=0.95`）\* | 关键变化（vs `v0.8.0` / `v0.7.0`） |
+| 负载 | 并发 `C` | **`T=0.0, top_p=1.00`**（tok/s / step） | **`T=1.0, top_p=1.00`**（tok/s / step） | **`T=1.0, top_p=0.95`**（tok/s / step） | `est_acc`（`p=0.95`）\* | 关键变化（vs `v0.8.1` / `v0.8.0`） |
 |---|---:|---:|---:|---:|---:|---|
-| **`counting`** | 1 | **`614.3`（`9.57 ms`）** | **`604.3`（`9.72 ms`）** | **`597.3`（`9.84 ms`）** | 5.88 | `p=0.95` 平均步耗时 **`-0.34 ms`**，`0` 突发合并 |
-| **`counting`** | 8 | **`2,701.9`（`17.24 ms`）** | **`2,674.9`（`17.41 ms`）** | **`2,552.8`（`18.25 ms`）** | 5.88 | `SHARDED_MIN_M=1` 推动 `T=0` **`+6.63%`（`-1.36 ms`）** |
-| **`counting`** | **32** | **`5,069.0`（`36.47 ms`）** | **`5,066.8`（`36.80 ms`）** | **`5,003.7`（`36.93 ms`）** | 5.82 | **生产 `p=0.95` 首破 5,000！**较 `v0.8.0` **`+1.27%`**，较 `v0.7.0` **`+17.1%–18.4%`** |
-| **`code`** | 1 | **`468.5`（`9.97 ms`）** | `414.4`（`10.14 ms`） | `384.1`（`10.17 ms`） | 3.91 | `T=0` **`+1.01%`**，`p=0.95` 平均步耗时 **`-1.26 ms`** |
-| **`code`** | 8 | **`1,751.1`（`20.80 ms`）** | `1,446.0`（`23.44 ms`） | `1,373.3`（`23.60 ms`） | 4.07 | `SHARDED_MIN_M=1` 推动 `T=0` **`+2.58%`（`-0.44 ms`）** |
-| **`code`** | **32** | **`3,399.1`（`41.28 ms`）** | `2,895.5`（`46.69 ms`） | **`2,829.4`（`47.44 ms`）** | 4.19 | `T=0` **`-1.05 ms`**，`p=0.95` **`+0.97%`**（较 `v0.7.0` `+11.7%–17.3%`） |
-| **`prose`** | 1 | **`277.2`（`9.49 ms`）** | **`286.6`（`9.69 ms`）** | **`274.0`（`9.70 ms`）** | 2.66 | 三档全涨 **`+2.0%–3.9%`**（`SHARDED_MIN_M=1`） |
-| **`prose`** | 8 | **`1,052.8`（`20.19 ms`）** | `909.1`（`20.97 ms`） | **`956.0`（`21.63 ms`）** | 2.59 | `T=0` **`+5.36%`**，`p=0.95` **`+2.87%`** vs `v0.8.0` |
-| **`prose`** | **32** | **`2,178.7`（`35.75 / med 34.90 ms`）** | **`1,994.7`（`36.45 / med 35.41 ms`）** | `1,972.8`（`36.67 / med 36.00 ms`） | 2.25 | `T=0` **`+2.00%`**，`T=1,p=1` **`+1.06%`**（较 `v0.7.0` `+9.0%–11.5%`） |
+| **`counting`** | 1 | `614.0`（`9.57 ms`） | **`604.4`（`9.73 ms`）** | **`597.6`（`9.83 ms`）** | 5.88 | 三档全稳 9.9 ms 内，`0` 突发合并 |
+| **`counting`** | 8 | **`2,703.3`（`17.25 ms`）** | `2,558.8`（`18.22 ms`） | **`2,602.0`（`17.91 ms`）** | 5.88 | `p=0.95` 较 `v0.8.1` **`+1.93%`（`-0.34 ms`）** |
+| **`counting`** | **32** | `5,030.1`（`36.64 ms`） | `5,031.7`（`36.74 ms`） | **`5,151.8`（`35.86 ms`）** | 5.81 | **生产 `p=0.95` 破 5,150 & 进 36 ms！**较 `v0.8.1` **`+2.96%`（`-1.07 ms`）**，较 `v0.8.0` **`+4.26%`** |
+| **`code`** | 1 | `465.8`（`9.94 ms`） | **`425.7`（`10.12 ms`）** | **`440.2`（`10.14 ms`）** | 4.46 | `p=0.95` **`+14.61%`**，三档步耗时全降 `-0.02 ~ -0.03 ms` |
+| **`code`** | 8 | `1,682.3`（`21.51 ms`） | **`1,460.3`（`22.73 ms`）** | **`1,447.3`（`23.07 ms`）** | 4.17 | `p=0.95` **`+5.39%`（`-0.53 ms`）**，`T=1,p=1` **`-0.71 ms`** |
+| **`code`** | **32** | `3,355.3`（`42.49 ms`） | `2,807.7`（`47.24 ms`） | `2,815.2`（`47.28 ms`） | 4.13 | `p=0.95` 均值 **`-0.16 ms`** / 中位数 **`-0.53 ms`** vs `v0.8.1` |
+| **`prose`** | 1 | **`277.6`（`9.47 ms`）** | `248.1`（`9.41 ms`） | `262.5`（`9.57 ms`） | 2.51 | 三档步耗时全降 `-0.02 ~ -0.28 ms`（`9.41–9.57 ms`） |
+| **`prose`** | 8 | `1,032.0`（`20.19 ms`） | **`962.8`（`20.48 ms`）** | `945.9`（`21.22 ms`） | 2.50 | `T=1,p=1` **`+5.91%`（`-0.49 ms`）**，`p=0.95` **`-0.41 ms`** |
+| **`prose`** | **32** | `2,164.6`（**`35.31 / med 34.94 ms`**） | `1,957.4`（**`36.21 / med 35.82 ms`**） | `1,951.4`（`37.08 / med 36.20 ms`） | 2.27 | `T=0` **`-0.44 ms`**，`T=1,p=1` **`-0.24 ms`**（`17/27` 步耗时胜出） |
 
-*\*关于 `est_acc` 与 SSE 突发聚合说明：DSpark `k=5` 单步理论上限为 `k+1 = 6.0` tokens；客户端 SSE 聚簇（`BURST_GAP_S = 2.5 ms`）在短时 API/TCP 抖动后可能将相邻两步合并，使 `est_acc > 6.0`（不影响聚合吞吐与中位步耗时）。`v0.8.1` 已在 `bench_track_e_steady.py` 与 `bench_longctx_decode.py` 中增加 `[WARN: acc>6.0; SSE 2.5ms burst-merge]` 告警；本次 **`39/39`** 点位全部零告警。*
+*\*关于 `est_acc` 与 SSE 突发聚合说明：DSpark `k=5` 单步理论上限为 `k+1 = 6.0` tokens；`bench_track_e_steady.py` 与 `bench_longctx_decode.py` 会在 2.5 ms 客户端聚簇发生合并时打印 `[WARN: acc>6.0; SSE 2.5ms burst-merge]`；本次 **`39/39`** 点位全部零告警。*
 
-### 2. 120K 满槽纯并发解码（`32 × 119.9K = 3.84M` 独立前缀，`99.74–99.93%` 命中，`max_tokens=500`，`run0=0.0`，`0` 抢占）—— `C=32` 破 4K、热 TTFT 降 16–20%！
+### 2. 120K 满槽纯并发解码（`32 × 119.9K = 3.84M` 独立前缀，`99.74–99.93%` 命中，`max_tokens=500`，`run0=0.0`，`0` 抢占）—— 500 ms 级 `C=1` 热 TTFT 与 `prose C=32` 新高！
 
-| 负载 | 并发 `C` | 采样参数 | **聚合吞吐（tok/s）** | 单路速度（tok/s） | 步耗时 Mean / Med（ms） | **热 TTFT（s）** | **TTFT 相对 `v0.8.0`** | `est_acc` | **相对 `v0.8.0`** | **相对 `v0.7.0`** |
+| 负载 | 并发 `C` | 采样参数 | **聚合吞吐（tok/s）** | 单路速度（tok/s） | 步耗时 Mean / Med（ms） | **热 TTFT（s）** | **TTFT 相对 `v0.8.1`** | `est_acc` | **相对 `v0.8.1`** | **相对 `v0.8.0`** |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`counting`** | 1 | `T=1.0, p=0.95` | **539.0** | 539.0 | **`10.91 / 10.91`** | **`0.551`** | **`-0.151 s (-21.5%)`** | 5.88 | **`+1.87%`** | **`+1.26%`** |
-| **`code`** | 1 | `T=1.0, p=0.95` | **361.3** | 361.3 | `10.99 / 11.06` | **`0.525`** | **`-0.185 s (-26.1%)`** | 3.97 | **`+12.87%`** | **`+12.69%`** |
-| **`prose`** | 1 | `T=1.0, p=0.95` | 239.8 | 239.8 | **`10.58 / 10.64`** | **`0.624`** | **`-0.106 s (-14.5%)`** | 2.54 | `-6.03%`（`-0.75 ms`） | `-9.51%` |
-| **`counting`** | 8 | `T=1.0, p=0.95` | **2,183.3** | **272.9** | `21.28 / 21.30` | **`1.715`** | `-0.017 s (-1.0%)` | 5.88 | `-0.29%` | **`+2.11%`** |
-| **`code`** | 8 | `T=1.0, p=0.95` | 1,059.2 | 132.4 | **`23.12 / 22.62`** | **`1.688`** | `-0.045 s (-2.6%)` | 3.07 | `-2.48%`（`-0.94 ms`） | `-0.68%` |
-| **`prose`** | 8 | `T=1.0, p=0.95` | 842.1 | 105.3 | **`23.68 / 23.50`** | **`1.787`** | **`-0.119 s (-6.2%)`** | 2.49 | `-0.05%`（`-0.83 ms`） | `-0.51%` |
-| **`counting`** | **32** | **`T=0.0, p=1.00`** | **4,074.8** | **127.3** | **`45.74 / 45.64`** | **`4.747`** | **`-0.932 s (-16.4%)`** | 5.90 | **`+2.89%`（`-1.12 ms`）** | **`+15.22%`** |
-| **`counting`** | **32** | **`T=1.0, p=0.95`** | **4,038.0** | **126.2** | **`46.00 / 45.94`** | **`4.616`** | **`-1.040 s (-18.4%)`** | 5.88 | **`+2.92%`（`-1.23 ms`）** | **`+15.12%`** |
-| **`code`** | **32** | **`T=0.0, p=1.00`** | **2,307.3** | **72.1** | **`45.00 / 38.68`** | **`5.012`** | **`-1.005 s (-16.7%)`** | 3.27 | **`+2.74%`（`-1.16 ms`）** | **`+13.15%`** |
-| **`code`** | **32** | **`T=1.0, p=0.95`** | **2,117.5** | **66.2** | `46.58 / 40.27` | **`4.811`** | **`-1.097 s (-18.6%)`** | 3.09 | **`+1.34%`** | **`+8.51%`** |
-| **`prose`** | **32** | **`T=0.0, p=1.00`** | **1,800.8** | **56.3** | **`43.99 / 39.25`** | **`5.006`** | **`-0.985 s (-16.4%)`** | 2.48 | **`+2.93%`（`-6.04 ms`）** | **`+8.48%`** |
-| **`prose`** | **32** | **`T=1.0, p=0.95`** | **1,695.6** | **53.0** | **`42.05 / 39.50`** | **`4.520`** | **`-1.144 s (-20.2%)`** | 2.23 | **`+0.71%`** | **`+5.19%`** |
+| **`counting`** | 1 | `T=1.0, p=0.95` | `535.6` | `535.6` | `10.98 / 10.98` | **`0.503`** | **`-0.048 s (-8.7%)`** | 5.88 | `-0.63%` | **`+1.23%`** |
+| **`code`** | 1 | `T=1.0, p=0.95` | `323.3` | `323.3` | **`10.74 / 10.72`** | **`0.503`** | **`-0.022 s (-4.2%)`** | 3.47 | `-10.52%`（`-0.25 ms`） | **`+1.00%`** |
+| **`prose`** | 1 | `T=1.0, p=0.95` | **`250.1`** | **`250.1`** | `10.69 / 10.72` | **`0.526`** | **`-0.098 s (-15.7%)`** | 2.67 | **`+4.30%`** | `-2.00%`（`-0.64 ms`） |
+| **`counting`** | 8 | `T=1.0, p=0.95` | `2,180.6` | `272.6` | `21.34 / 21.33` | **`1.524`** | **`-0.191 s (-11.1%)`** | 5.88 | `-0.12%` | `-0.42%` |
+| **`code`** | 8 | `T=1.0, p=0.95` | `1,055.1` | `131.9` | `23.82 / 23.13` | **`1.627`** | **`-0.061 s (-3.6%)`** | 3.14 | `-0.39%` | `-2.85%` |
+| **`prose`** | 8 | `T=1.0, p=0.95` | `838.8` | `104.8` | `23.79 / 23.45` | **`1.637`** | **`-0.150 s (-8.4%)`** | 2.49 | `-0.39%` | `-0.44%` |
+| **`counting`** | **32** | **`T=0.0, p=1.00`** | **`4,036.9`** | **`126.2`** | `46.01 / 45.88` | `7.269`† | `+2.522 s`† | 5.88 | `-0.93%` | **`+1.93%`** |
+| **`counting`** | **32** | **`T=1.0, p=0.95`** | `3,987.6` | `124.6` | `46.55 / 46.52` | **`4.539`** | **`-0.077 s (-1.7%)`** | 5.88 | `-1.25%` | **`+1.63%`** |
+| **`code`** | **32** | **`T=0.0, p=1.00`** | `2,276.1` | `71.1` | **`44.53 / 38.02`** | **`4.823`** | **`-0.189 s (-3.8%)`** | 3.18 | `-1.35%`（**`-0.47/-0.66 ms`**） | **`+1.35%`** |
+| **`code`** | **32** | **`T=1.0, p=0.95`** | `2,096.7` | `65.5` | **`45.70 / 38.63`** | **`4.801`** | `-0.010 s (-0.2%)` | 3.00 | `-0.98%`（**`-0.88/-1.64 ms`**） | **`+0.34%`** |
+| **`prose`** | **32** | **`T=0.0, p=1.00`** | **`1,818.0`** | **`56.8`** | **`43.27 / 38.55`** | **`4.975`** | `-0.031 s (-0.6%)` | 2.47 | **`+0.96%`（`-0.72/-0.70 ms`）** | **`+3.92%`** |
+| **`prose`** | **32** | **`T=1.0, p=0.95`** | **`1,749.4`** | **`54.7`** | **`40.45 / 39.37`** | `4.919` | `+0.399 s` | 2.21 | **`+3.17%`（`-1.60/-0.13 ms`）** | **`+3.91%`** |
 
-### 3. 精确冷预填（`cached_tokens=0`, `running=0->0`, `ext_fin=0`, `HostKV=1`）—— 四档全线创历史新高（峰值 `15.56K`）！
+*†`counting C=32 T=0.0` 是 `C=8` 后首个 `C=32` 批次，含一次性冷 KV 表热身毛刺（`7.269 s`）；后续全部 `C=32` 批次均稳定在 `4.539–4.975 s`。*
 
-| 场景 | Prompt Tokens | `v0.6.0` | `v0.7.0`（冷机） | `v0.8.0` | **`v0.8.1`** | **TTFT (s)** | **相对 `v0.8.0`** | **相对 `v0.7.0` / `v0.6.0`** |
+### 3. 精确冷预填（`cached_tokens=0`, `running=0->0`, `ext_fin=0`, `HostKV=1`）—— 4/4 全线创历史新高（峰值 `15.80K`）！
+
+| 场景 | Prompt Tokens | `v0.7.0`（冷机） | `v0.8.0` | `v0.8.1` | **`v0.9.0`** | **TTFT (s)** | **相对 `v0.8.1`** | **相对 `v0.8.0` / `v0.7.0`** |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **32K 冷预填**（`c=1`） | 44,420 | 14,811.8（`2.999 s`） | 14,980.2（`2.965 s`） | 15,090.35（`2.943 s`） | **15,562.29** | **`2.854 s`** | **`+3.13%`（`-0.089 s`）** | **`+3.89%`** / **`+5.07%`** |
-| **64K 冷预填**（`c=1`） | 86,279 | 14,122.5（`6.109 s`） | 14,540.0（`5.934 s`） | 14,444.10（`5.974 s`） | **14,941.20** | **`5.775 s`** | **`+3.44%`（`-0.199 s`）** | **`+2.76%`** / **`+5.80%`** |
-| **128K 冷预填**（`c=1`） | 172,521 | 13,496.5（`12.783 s`） | 13,802.1（`12.499 s`） | 13,866.13（`12.442 s`） | **14,377.82** | **`11.999 s`** | **`+3.69%`（`-0.443 s`）** | **`+4.17%`** / **`+6.53%`** |
-| **256K 冷预填**（`c=1`） | 332,538 | 12,135.9（`27.401 s`） | 12,432.3（`26.748 s`） | 12,353.52（`26.919 s`） | **12,884.92** | **`25.808 s`** | **`+4.30%`（`-1.110 s`）** | **`+3.64%`** / **`+6.17%`** |
+| **32K 冷预填**（`c=1`） | 44,421 | 14,980.2（`2.965 s`） | 15,090.35（`2.943 s`） | 15,562.29（`2.854 s`） | **15,800.13** | **`2.811 s`** | **`+1.53%`（`-0.043 s`）** | **`+4.70%`** / **`+5.47%`** |
+| **64K 冷预填**（`c=1`） | 86,278 | 14,540.0（`5.934 s`） | 14,444.10（`5.974 s`） | 14,941.20（`5.775 s`） | **15,205.98** | **`5.674 s`** | **`+1.77%`（`-0.101 s`）** | **`+5.27%`** / **`+4.58%`** |
+| **128K 冷预填**（`c=1`） | 172,519 | 13,802.1（`12.499 s`） | 13,866.13（`12.442 s`） | 14,377.82（`11.999 s`） | **14,612.71** | **`11.806 s`** | **`+1.63%`（`-0.193 s`）** | **`+5.38%`** / **`+5.87%`** |
+| **256K 冷预填**（`c=1`） | 332,538 | 12,432.3（`26.748 s`） | 12,353.52（`26.919 s`） | 12,884.92（`25.808 s`） | **13,271.73** | **`25.056 s`** | **`+3.00%`（`-0.752 s`）** | **`+7.43%`** / **`+6.75%`** |
 
 ### 4. 质量、精度与稳定性门禁
-- **全核零溢出**：全部 **68/68** 个编译自研/定制 SM80 算子栈核（**50 个启用** + **18 个环境变量关闭**：HostKV `hisparse_gather_nv12_split` 1 + C `fp4` 2 + Track #5a `flat_int6` 2 + Track 4A `w2_reduce` 9 + 旧版 `v9_h1_int6` 2 + `v9_h1_int6_t2` 2；HostKV = `10 __global__ / 11 ptxas` 实例）外加 **10** 个独立负向验证核（合并写 Track 1 `v9 FD` 2 + Track 3 `dense wide` 8）= **`78/78` 全部经 `ptxas -v` 验证 `0 bytes stack frame / 0 bytes spill`**（已对 `v0.8.1` plain-`gen` `t2` / `coal` 复验）。
-- **自动化验证套件**：全部 **24 项宿主机独立 CPU 自检套件**（`verification/` 23 项 + `benchmarks/stress_32way_longctx.py --selftest`，另含容器内 `test_yoco_skip_tail.py` 共 25 项）开箱即跑全绿（`verify_v081_hardening.py` **`161/161`**、`patch_v081_out_safety.py` **`32/32`**、`verify_v080_overlap_moe.py` **`314/314`**、`patch_tp4_hybrid_moe.py` **`200/200`**、`verify_v080_engram_nv12.py` **`144/144`**、`patch_v080_engram_nv12.py` **`25/25`**、`verify_v080_hier_v9_coalesced.py` **`122 static + 12 patcher + 10 tile + 44 wire_sim`**、`patch_v080_hier_v9_coalesced.py` **`15 groups`**、`patch_v080_prefill_m0.py` **`109/109`**、`verify_indexer_v070.py` **`152/152`**、`bench_bf16tc_occ.py` **`243/243`**、`verify_dense_wide_m192.py` **`4,981`**、`verify_hier_v9_fd.py`、`verify_hier_v9_ext.py`、`verify_v060_ttft_indexer.py` **`116/116`**、`verify_host_kv_overlay.py` **`59/59`**、`verify_hostkv_sm80.py` **`13/13`**、`verify_h2_int6.py`、`patch_policy_270w.py`、`sweep_dense_ksplit.py` **`16/16`**、`patch_dense_tp4_ksplit.py` **`28/28`**、`verify_track_e_topp.py` **`32/32`**、`verify_track_e_prob_sample.py` **`119/119`**、`stress_32way_longctx.py` **`4/4`**）+ `v0.8.1` 4 卡 Engram（`M=1..4096`）与 HierNv12 合并/plain-`gen` `t2` 套件全过。
-- **线上生产门禁（`benchmarks/verify_1214_gates.py`）**：**`8/8` 全过**（`T=1.0` 思考+数学、并行 3-Tool Calling 与多轮合成、严格 JSON、原生视觉 `carrots.jpeg` + ViT 卸载、147K 冷预填 Needle **`10.13 s / 14,514 tok/s`**、147K 热复用 **`0.66 s / 99.6%`**、Seeded `T=1.0` `exact_match=True`, `A==B==C: True`）。
-- **硬件健康**：启动后空闲显存 **`1,059–1,111 MiB/GPU`**（`Graph capturing`: `1.40 GiB`, `46 s`），3.84M 重压静置后余 **`313–365 MiB/GPU`**（`47–51 °C`, `58.7–65.1 W` 空闲），**`0` OOM / `0` `_scales_ok` 捕获未命中 / `0` vLLM `ERROR/Traceback` / `0` LMCache `Session not found` / `0` 粘性 NV12 / `0` Xid / `0` 抢占**，**`48/48` NVLink Active（全程 `+0` 恢复/错误增量）**，`270.00 W` 功限不变。
+- **SM80 核资源审计（`cuobjdump -res-usage`）**：全部 **`77/77`** 个编译定制 SM80 算子栈核（**55 个启用** + **22 个环境变量关闭**；**`73/77` `STACK:0, LOCAL:0`** + `4/77` `v0.9.0` `coal_v2` `STACK:16, LOCAL:0` → **`77/77` 全零局部内存溢出**；线上 `hostshm_hier_nv12_379c33215f.so` `60/60` `LOCAL:0`）外加 **`10`** 个独立负向验证核 = **`87/87` 零局部溢出**。
+- **自动化验证套件**：全部 **`35/35` 宿主机独立 CPU 自检套件**（`verification/` 34 项 + `benchmarks/stress_32way_longctx.py --selftest`，另含容器内 `test_yoco_skip_tail.py` 共 36 项）开箱即跑全绿，并完成全部 `v0.9.0` GPU-0 与 4 卡实机验证套件。
+- **线上生产门禁（`benchmarks/verify_1214_gates.py`）**：**`8/8` 全过**（`T=1.0` 思考+数学 `0.28 s`、并行 3-Tool Calling `0.43 s` 与多轮合成 `0.33 s`、严格 JSON `0.21 s`、原生视觉 `carrots.jpeg` `0.44 s`、147K 冷预填 Needle **`10.08 s / 14,585 tok/s`** [启动初测 **`9.98 s / 14,738 tok/s`**]、147K 热复用 **`0.71 s / 99.6%`** [初测 `0.68 s`]、Seeded `T=1.0` `exact_match=True len=234` + `5/5` 确定性压测 `ALL_EQUAL: True`）。
+- **硬件健康**：启动空闲显存 **`1,155–1,207 MiB/GPU`**（`Graph capturing`: `1.38–1.40 GiB`, `41 s`），`333K + 32×120K` 重压静置后余 **`447–499 MiB/GPU`**（较 `v0.8.1` **`+134 MiB/GPU`**），**`0` OOM / `0` 抢占 / `0` vLLM `ERROR/Traceback` / `0` LMCache `Session not found` / `0` 粘性 NV12 / `0` Xid**，**`48/48` NVLink Active（全程 `+0` 恢复错误；压测期仅 Link-6 偶发 ECC replay `+1/+71`、CRC `+0/+5`）**，`270.00 W` 功限不变。
 
 ---
 
@@ -141,41 +141,23 @@ bash kernels/build.sh
 cp ops/env.example .env
 $EDITOR .env
 
-# 4. 一键启动 LMCache（64 GiB L1 + 120 GiB L2 LRU）+ vLLM TP4 v0.8.1 全栈
+# 4. 一键启动 LMCache（64 GiB L1 + 120 GiB L2 LRU）+ vLLM TP4 v0.9.0 全栈
 bash ops/start-tp4.sh
 
 # 5. 等待约 10 分钟完成权重加载与 CUDA Graph 捕获后运行 8/8 线上质量门禁
 VLLM_BASE_URL=http://127.0.0.1:8000 VLLM_API_KEY=<your-key> \
   python3 benchmarks/verify_1214_gates.py
 
-# 可选：本地零 GPU 运行全部 24 项宿主机独立 CPU 自检
-for s in \
-  verification/verify_v081_hardening.py \
-  verification/patch_v081_out_safety.py \
-  verification/verify_v080_overlap_moe.py \
-  verification/patch_tp4_hybrid_moe.py \
-  verification/verify_v080_engram_nv12.py \
-  verification/patch_v080_engram_nv12.py \
-  verification/verify_v080_hier_v9_coalesced.py \
-  verification/patch_v080_hier_v9_coalesced.py \
-  verification/patch_v080_prefill_m0.py \
-  verification/verify_indexer_v070.py \
-  verification/verify_hier_v9_fd.py \
-  verification/verify_dense_wide_m192.py \
-  verification/bench_bf16tc_occ.py \
-  verification/verify_host_kv_overlay.py \
-  verification/verify_hostkv_sm80.py \
-  verification/verify_h2_int6.py \
-  verification/verify_hier_v9_ext.py \
-  verification/verify_v060_ttft_indexer.py \
-  verification/patch_policy_270w.py \
-  verification/sweep_dense_ksplit.py \
-  verification/patch_dense_tp4_ksplit.py \
-  verification/verify_track_e_topp.py \
-  verification/verify_track_e_prob_sample.py; do
-  python3 "$s" --cpu-selftest
-done
-python3 benchmarks/stress_32way_longctx.py --selftest
+# 可选：本地零 GPU 运行全部 35 项宿主机独立 CPU 自检
+python3 - <<'PY'
+import glob, re, subprocess, sys
+scripts = [p for p in sorted(glob.glob("verification/*.py"))
+           if re.search(r"add_argument\([^)]*--cpu-selftest", open(p).read(), re.S)]
+for s in scripts:
+    subprocess.run([sys.executable, "-B", s, "--cpu-selftest"], check=True)
+subprocess.run([sys.executable, "-B", "benchmarks/stress_32way_longctx.py", "--selftest"], check=True)
+print(f"ALL {len(scripts) + 1}/{len(scripts) + 1} STANDALONE HOST CPU SELFTESTS PASSED")
+PY
 ```
 
 ---
@@ -184,12 +166,12 @@ python3 benchmarks/stress_32way_longctx.py --selftest
 
 ```text
 dsv41-tp4-nvlink-170hx/
-├── README.md                              # 英文主说明与 v0.8.1 基准表
+├── README.md                              # 英文主说明与 v0.9.0 基准表
 ├── README.zh-CN.md                        # 简体中文说明与全量基准
-├── CHANGELOG.md                           # 版本记录（v0.1.0 – v0.8.1）
+├── CHANGELOG.md                           # 版本记录（v0.1.0 – v0.9.0）
 ├── LICENSE                                # Apache License 2.0
 ├── NOTICE                                 # 上游归属声明（canoziia、pora1245/hdlab、vLLM、LMCache）
-├── assets/dsv41/                          # Hero 横幅、拓扑图与中英文基准 SVG（v0.8.1，CoreText 0 重叠）
+├── assets/dsv41/                          # Hero 横幅、拓扑图与中英文基准 SVG（v0.9.0，CoreText 0 重叠）
 ├── kernels/
 │   ├── build.sh                           # 一键 4 库 SM80 源码构建 + 严格 0-spill ptxas 门禁
 │   ├── hostkv_sm80_kernels.cu             # Dual-NV12 HostKV gather/dedup/零miss早退/gather_dev/岛内屏障（10 __global__ / 9 C exports）
@@ -198,31 +180,31 @@ dsv41-tp4-nvlink-170hx/
 │   └── hdlab_sm80/                        # 最小化 Apache-2.0 SM80 子集（pora1245/hdlab-vllm-sm80 + _ext ABI）
 ├── overlays/
 │   ├── SHA256SUMS                         # 全部 24 个只读 Python overlay 校验和
-│   ├── dsv4_mxfp4_decode.py               # defer_coeff 重叠 + 双写缓存 _scales_ok + 40 层延迟混合 MoE（THRESH=6, c11）
-│   ├── engram.py / model.py               # Dual-NV12 5x 分片 Engram（M>=1, 精确 BF16 + 捕获守卫）+ SPLIT_MOE=auto + M0=2560
-│   ├── host_shm_all_reduce.py             # HierNv12 v8.1 + v9 合并 13xuint4 INT6 + plain-gen T2 + kRowQ + H2_INT6 + ag_h1
+│   ├── dsv4_mxfp4_decode.py               # defer_coeff 重叠 + 双写缓存 _scales_ok + 40 层延迟混合 MoE（THRESH=6, c11/c11）
+│   ├── engram.py / model.py               # Dual-NV12 5x 分片 Engram（M>=1 + >2 MiB 单向 1->3 广播）+ SPLIT_MOE=auto + M0=2560
+│   ├── host_shm_all_reduce.py             # HierNv12 v8.1 + v9 coal_v2（QPI push, 64 CTAs, 0 B local spill）+ flat_ag_4_bytes + bcast + H2_INT6 + ag_h1
+│   ├── dsv41_dense_mxfp8.py               # 170HX 实测 TP=4 KSPLIT_NOBAR（M<=64）+ 27 项冷 L2 splitk_wide（M=72..192, 严格 return None）
+│   ├── ampere_indexer.py / mqa_logits.py  # BF16x2 解码 + 分组变长预填（group=8）+ _v090_k_gathered + 变长分组 + C=1 行分片 + ag_h1
+│   ├── lmcache_mp_connector.py / lmcache_mq.py # LMCache 本地覆盖 + MAX_GAP=960 + SKIP_BLOCK_ALLOC_REPORT=1 + L2 封顶
 │   ├── marlin_utils_fp8.py / attention.py # 零显存 cublasLt _ext + 全路径 out= 写入契约守卫
-│   ├── lmcache_mp_connector.py / lmcache_mq.py # LMCache 本地覆盖 + 跨块尾差 MAX_GAP 短路 + L2 封顶
-│   ├── dsv41_dense_mxfp8.py               # 170HX 实测 TP=4 KSPLIT_NOBAR 与 ksplit_nobarrier_split 调度表
 │   ├── host_kv_offload.py                 # NUMA 双镜像 + NV12 预填拆分 + 本卡安全解码 + 零同步 gather_dev + 岛内屏障
-│   ├── ampere_indexer.py / mqa_logits.py  # 位级精确 BF16x2 解码 + 防 UAF 连续局部变量 + 变长分组 + C=1 行分片 + ag_h1
 │   ├── model_runner.py / model_state.py   # 认证 TP 本地异步 top_p/top_k + prob_sample + 动态 YOCO skip-tail
 │   ├── dsv41_measured_policy.py / dflash_speculator.py / row_shard.py / cudagraph_utils.py
 │   └── cuda_communicator.py / ampere_mhc.py / mhc.py / marlin_moe.py / dspark.py / dspark_fp8_head.py
 ├── ops/
-│   ├── env.example                        # 脱敏的 v0.8.1 生产环境变量模板
+│   ├── env.example                        # 脱敏的 v0.9.0 生产环境变量模板
 │   ├── start-tp4.sh                       # 一键启动脚本（24 overlays + 4 编译库 + lmcache 就绪失败退出）
 │   └── cap-refresh.sh                     # 270W 功限持久化脚本
-├── verification/                          # v0.8.1 out=/加固 + v0.8.0 + v0.3–v0.7.1 全量校验套件（23 项宿主机 CPU 自检）
+├── verification/                          # v0.3–v0.9.0 全量补丁、扫描与校验套件（34 项宿主机 CPU 自检）
 ├── benchmarks/
 │   ├── verify_1214_gates.py               # 8/8 线上质量门禁（147K Needle、视觉、并发 Tool、确定性）
 │   ├── bench_longctx_decode.py            # 32×120K 独立前缀纯并发解码 + 热 TTFT 基准（含 SSE 聚簇告警）
 │   ├── stress_32way_longctx.py            # 32 路长上下文零排队/Passkey/零抢占压测工具
 │   ├── bench_track_e_steady.py            # 27 点 (t0, t1] 短上下文稳态 A/B 基准（含 SSE 聚簇告警）
-│   └── results/                           # summary.json 及提交的 v0.3.0 – v0.8.1 原始 JSON/JSONL
+│   └── results/                           # summary.json 及提交的 v0.3.0 – v0.9.0 原始 JSON/JSONL
 └── docs/
-    ├── OPTIMIZATION.md                    # 英文全量工程账本、双屋顶模型与负向实验（v0.1–v0.8.1）
-    └── OPTIMIZATION.zh-CN.md              # 显存账本、物理天花板归因、负向实验与硬件排坑详解（v0.1–v0.8.1）
+    ├── OPTIMIZATION.md                    # 英文全量工程账本、双屋顶模型与负向实验（v0.1–v0.9.0）
+    └── OPTIMIZATION.zh-CN.md              # 显存账本、物理天花板归因、负向实验与硬件排坑详解（v0.1–v0.9.0）
 ```
 
 ---
@@ -231,9 +213,9 @@ dsv41-tp4-nvlink-170hx/
 
 完整显存账本、负向实验与排坑记录见 [`docs/OPTIMIZATION.zh-CN.md`](docs/OPTIMIZATION.zh-CN.md)（[English](docs/OPTIMIZATION.md)）：
 
-- **为何 `v0.8.1` 同时突破 `15.5K` 冷预填、生产 `p=0.95` 短 `C=32` `5K` 与 `120K C=32` `4K`**：（1）将无损 Dual-NV12 分片 Engram 下探至 `M >= 1`（`2.97×–5.18×` 全区间提速），同时加快 `C=1..8` 解码与中等块预填；（2）自适应 `PREFILL_AR_SPLIT_MOE=auto` 在大块保持 `M0=2560` 不拆分，在中块/尾块自动恢复拆分重叠，四档冷预填普涨 `+3.13% ~ +4.30%`；（3）`VLLM_LMCACHE_SKIP_LOCAL_MAX_GAP_TOKENS=960` 消除 120K 跨 1024 块边界的冗余 ZMQ/NVMe 查询，直接将 120K `C=32` 热 TTFT 压降 `-16.4% ~ -20.2%` 且 `0` 告警。
-- **为何必须显式设置 `VLLM_DSV41_COST_MS_FUSED=tp4`（既不能是 `tp4_nv12` 也不能是 `0`）**：设 `0` 会覆盖 `VLLM_DSV41_OPT_PROFILE=auto` 退回单卡 `COST_MS_BASE`（`prose C=32` 回退 `-11.6%`），而更平缓的 `tp4_nv12` 会使 `prose C=32` 过度投机（`-4.5%`）；显式指定 `tp4` 可将 `prose C=32` 锁定在统一 `k=2` 满图（`v0.8.1` 稳在 `35.75–36.67 ms`）。
-- **270 W 物理天花板**：Broadwell-EP PCIe Gen3 + 4× CMP 170HX 在 `4096` 预填块下已顶满 `270 W` TDP（32K–64K `14.9–15.6K tok/s`、128K `14.4K`、256K `12.9K`），`C=32` 解码在 384 专家 MXFP4 HBM2e 带宽 + 80 次跨岛合并 `INT6` AllReduce 屋顶内推进至短上下文 **`5,069 / 5,004 tok/s`（`36.47–36.93 ms`）**与 120K **`4,075 / 4,038 tok/s`（`45.74–46.00 ms`）**。
+- **为何 `v0.9.0` 同步刷新 4/4 冷预填纪录、推破 `5,150 tok/s`（36 ms 内）生产 `C=32` 并净增 `+134 MiB/GPU` 显存余量**：分组变长预填 Indexer（`PREFILL_GROUP=8`, GPU-0 `1.24–1.48×`）叠加单向 `1→3` Engram `V` 宿主广播（`> 2 MiB`, `1.13–1.20×`）将四档冷预填推至 **`15,800 / 15,206 / 14,613 / 13,272 tok/s`**；`coal_v2` QPI-push 64-CTA INT6 解码通信（`M >= 80`）、27 项冷 L2 `splitk_wide` 调度表（严格 `return None`）与 `BM=32` 混合 MoE `COLD_W2_CFG=c11` 将生产 `counting C=32 p=0.95` 推至 **`5,151.8 tok/s`（`35.86 ms`）**、120K `prose C=32` 刷新至 **`1,818.0 / 1,749.4 tok/s`**；`flat_ag_4_bytes`（`7.46–8.71×`）+ `SKIP_BLOCK_ALLOC_REPORT=1` 将 120K `C=1/C=8` 热 TTFT 压至 **`0.503–0.526 s` / `1.524–1.637 s`**；同时保持负向/占显存赛道（`W6`, `2c`）关闭并将 `VLLM_KV_CACHE_MEMORY` 设为 `1500000000`（`3.20M–7.07M` 活跃 KV），使重压静置后空闲显存增至 **`447–499 MiB/GPU`**。
+- **为何必须显式设置 `VLLM_DSV41_COST_MS_FUSED=tp4`（既不能是 `tp4_nv12` 也不能是 `0`）**：设 `0` 会覆盖 `VLLM_DSV41_OPT_PROFILE=auto` 退回单卡 `COST_MS_BASE`（`prose C=32` 回退 `-11.6%`），而更平缓的 `tp4_nv12` 会使 `prose C=32` 过度投机（`-4.5%`）；显式指定 `tp4` 可将 `prose C=32` 锁定在统一 `k=2` 满图（`v0.9.0` 稳在 `35.31–37.08 ms`）。
+- **270 W 物理天花板**：Broadwell-EP PCIe Gen3 + 4× CMP 170HX 在 `4096` 预填块下已顶满 `270 W` TDP（32K–64K `15.2–15.8K tok/s`、128K `14.6K`、256K `13.3K`），`C=32` 解码在 384 专家 MXFP4 HBM2e 带宽 + 80 次跨岛合并 `INT6` AllReduce 屋顶内推进至短上下文生产 `p=0.95` **`5,152 tok/s`（`35.86 ms`）**与 120K **`4,037 / 3,988 tok/s`（`46.01–46.55 ms`）**。
 
 ---
 

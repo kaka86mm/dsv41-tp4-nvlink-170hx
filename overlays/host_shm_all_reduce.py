@@ -739,8 +739,11 @@ def _detect_dual_nv12_islands(world_size: int) -> bool:
         return False
 
 
-HIER_IPC_HEADER_BYTES = 128 * 1024
+HIER_IPC_HEADER_BYTES = 192 * 1024
 HIER_MAX_CHUNKS = 16
+# >>> HIER_V9_COAL_V2:py_consts BEGIN
+HIER_V9_COAL_MAX_BLOCKS = 64
+# <<< HIER_V9_COAL_V2:py_consts END
 
 HIER_CUDA_SRC = r"""
 #include <torch/extension.h>
@@ -773,9 +776,12 @@ namespace hiernv12 {
 
 constexpr int MAX_BLOCKS = 32;
 constexpr int MAX_CHUNKS = 16;
+// >>> HIER_V9_COAL_V2:consts BEGIN
+constexpr int V9_COAL_MAX_BLOCKS = 64;
+// <<< HIER_V9_COAL_V2:consts END
 constexpr int MAX_FD_TILES = 4;
 constexpr int64_t HEADER_BYTES = 256 * 1024;
-constexpr int64_t IPC_HEADER_BYTES = 128 * 1024;
+constexpr int64_t IPC_HEADER_BYTES = 192 * 1024;
 
 struct alignas(128) Flag {
   uint32_t v;
@@ -816,6 +822,10 @@ struct HostHeader {
   Flag ag_h1_ch0[2][MAX_BLOCKS];
   Flag ag_h1_ch1[2][MAX_BLOCKS];
   // <<< HIER_V9_EXT:host_flags END
+  // >>> HIER_V9_COAL_V2:host_flags BEGIN
+  Flag v9_coal_ch0[2][V9_COAL_MAX_BLOCKS];
+  Flag v9_coal_ch1[2][V9_COAL_MAX_BLOCKS];
+  // <<< HIER_V9_COAL_V2:host_flags END
 };
 static_assert(sizeof(HostHeader) <= HEADER_BYTES, "HostHeader too large");
 
@@ -840,6 +850,10 @@ struct IpcHeader {
   Flag ag_h1_nv12[2][MAX_BLOCKS];
   Flag ag_h1_done[2][MAX_BLOCKS];
   // <<< HIER_V9_EXT:ipc_flags END
+  // >>> HIER_V9_COAL_V2:ipc_flags BEGIN
+  Flag v9_coal_rs[2][V9_COAL_MAX_BLOCKS];
+  Flag v9_coal_ag[2][V9_COAL_MAX_BLOCKS];
+  // <<< HIER_V9_COAL_V2:ipc_flags END
 };
 static_assert(sizeof(IpcHeader) <= IPC_HEADER_BYTES, "IpcHeader too large");
 
@@ -974,8 +988,23 @@ __device__ __forceinline__ void record_err(HostHeader* h, int rank, uint32_t gen
 __device__ __forceinline__ void advance_seq_all(
     uint32_t* __restrict__ seq, int b, int nb, int tid, uint32_t gen) {
   if (tid == 0) seq[b] = gen;
-  if (b == 0 && tid >= nb && tid < MAX_BLOCKS) seq[tid] = gen;
+  if (b == 0 && tid >= nb && tid < V9_COAL_MAX_BLOCKS) seq[tid] = gen;
 }
+// >>> HIER_V9_COAL_V2:advance_seq_v9 BEGIN
+__device__ __forceinline__ void advance_seq_v9(
+    uint32_t* __restrict__ seq, int b, int nb, int tid, uint32_t gen,
+    int seq_len) {
+  if (tid == 0) seq[b] = gen;
+  if (b == 0 && tid >= nb && tid < V9_COAL_MAX_BLOCKS && tid < seq_len) {
+    seq[tid] = gen;
+  }
+}
+
+inline int hier_v9_cap_seq_len(int64_t numel) {
+  return static_cast<int>(
+      (numel < V9_COAL_MAX_BLOCKS) ? numel : V9_COAL_MAX_BLOCKS);
+}
+// <<< HIER_V9_COAL_V2:advance_seq_v9 END
 
 template <typename T, int N>
 __global__ void __launch_bounds__(512, 2)
@@ -2599,6 +2628,470 @@ hier_nv12_add_ag_int6(const Vec<__nv_bfloat16, 8>* __restrict__ my_slice_buf,
   advance_seq_all(seq_h2, b, nb, tid, gen);
 }
 // <<< H2_INT6_PATCH:kernels END
+// >>> V090_H2_ENGRAM_BCAST:kernels v1 BEGIN
+// =========================================================================
+// Track W4: H2_INT6 drop BF16 roundtrip + coalesced 13 x uint4 SMEM pack
+// + Engram 1-to-3 HierNv12 BF16 broadcast kernels.
+// 0 B extra VRAM, bd == 0: the fast INT6 kernels preserve the exact 208 B
+// superblock wire layout and the exact island addition order.
+// =========================================================================
+__global__ void __launch_bounds__(1024, 1)
+hier_nv12_rs_int6_fast(const Vec<__nv_bfloat16, 8>* __restrict__ inp,
+                       Vec<__nv_bfloat16, 8>* __restrict__ my_slice_buf,
+                       uint8_t* __restrict__ local_ipc,
+                       uint8_t* __restrict__ peer_ipc,
+                       uint8_t* __restrict__ my_host,
+                       uint32_t* __restrict__ seq_h2,
+                       int rank,
+                       int64_t nunits,
+                       int64_t split_u,
+                       int64_t ipc_h1_base,
+                       int64_t ipc_slot_bytes,
+                       unsigned long long spin_cycles) {
+  const int b = blockIdx.x;
+  const int nb = gridDim.x;
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+
+  const uint32_t gen = seq_h2[b] + 1u;
+  const int p = static_cast<int>(gen & 1u);
+  const int is_ch0 = rank & 1;
+
+  IpcHeader* lh = reinterpret_cast<IpcHeader*>(local_ipc);
+  IpcHeader* ph = reinterpret_cast<IpcHeader*>(peer_ipc);
+  HostHeader* mhh = reinterpret_cast<HostHeader*>(my_host);
+
+  const int64_t send_off = is_ch0 ? split_u : 0;
+  const int64_t send_len = is_ch0 ? (nunits - split_u) : split_u;
+  const int64_t my_off = is_ch0 ? 0 : split_u;
+  const int64_t my_len = is_ch0 ? split_u : (nunits - split_u);
+
+  const int64_t n_sb_s = send_len >> 5;
+  const int64_t sb_s_per = (n_sb_s + nb - 1) / nb;
+  const int64_t s_lo = (static_cast<int64_t>(b) * sb_s_per) << 5;
+  const int64_t s_hi_raw = (static_cast<int64_t>(b + 1) * sb_s_per) << 5;
+  const int64_t s_hi = s_hi_raw < send_len ? s_hi_raw : send_len;
+
+  Vec<__nv_bfloat16, 8>* dst_in = reinterpret_cast<Vec<__nv_bfloat16, 8>*>(
+      peer_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+  for (int64_t i = s_lo + tid; i < s_hi; i += nt) {
+    st_cg_16(&dst_in[i], inp[send_off + i]);
+  }
+
+  __shared__ int aborted;
+  if (tid == 0) aborted = 0;
+  __syncthreads();
+  if (tid == 0) {
+    st_rel(&ph->rs_ready[p][b].v, gen);
+    if (spin_eq_h2(&lh->rs_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    return;
+  }
+
+  const Vec<__nv_bfloat16, 8>* src_in = reinterpret_cast<const Vec<__nv_bfloat16, 8>*>(
+      local_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+  const int64_t n_sb = my_len >> 5;
+  const int64_t sb_per = (n_sb + nb - 1) / nb;
+  const int64_t sb_lo = static_cast<int64_t>(b) * sb_per;
+  const int64_t sb_hi = (sb_lo + sb_per) < n_sb ? (sb_lo + sb_per) : n_sb;
+  const int warp_in_blk = tid >> 5;
+  const int warps_per_blk = nt >> 5;
+  const int lane = tid & 31;
+  const int qsub = lane & 3;
+  const int qgrp = lane >> 2;
+  __shared__ uint4 s_pk[32][13];
+  uint8_t* q_base = reinterpret_cast<uint8_t*>(my_slice_buf) + my_len * 16;
+
+  for (int64_t sb = sb_lo + warp_in_blk; sb < sb_hi; sb += warps_per_blk) {
+    const int64_t i = (sb << 5) + lane;
+    Vec<__nv_bfloat16, 8> vp = src_in[i];
+    Vec<__nv_bfloat16, 8> vl = inp[my_off + i];
+    float f[8];
+    float amax = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      float v = up(vp.d[k]) + up(vl.d[k]);
+      f[k] = v;
+      amax = fmaxf(amax, fabsf(v));
+    }
+
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    const float amax_c = fminf(amax, 65504.0f * 31.0f);
+    const bool live = (amax_c > 1e-12f);
+    const float inv_sc = live ? (31.0f / amax_c) : 0.0f;
+    const __half sc_h = __float2half(live ? (amax_c / 31.0f) : 0.0f);
+    const float sc_q = __half2float(sc_h);
+
+    uint32_t lo = 0u;
+    uint32_t hi_u32 = 0u;
+    {
+      const uint32_t u0 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(f[0] * inv_sc))) + 31);
+      const uint32_t u1 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(f[1] * inv_sc))) + 31);
+      const uint32_t u2 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(f[2] * inv_sc))) + 31);
+      const uint32_t u3 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(f[3] * inv_sc))) + 31);
+      const uint32_t u4 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(f[4] * inv_sc))) + 31);
+      const uint32_t u5 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(f[5] * inv_sc))) + 31);
+      const uint32_t u6 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(f[6] * inv_sc))) + 31);
+      const uint32_t u7 = static_cast<uint32_t>(max(-31, min(31, __float2int_rn(f[7] * inv_sc))) + 31);
+      lo = u0 | (u1 << 6) | (u2 << 12) | (u3 << 18) | (u4 << 24) | ((u5 & 3u) << 30);
+      hi_u32 = (u5 >> 2) | (u6 << 4) | (u7 << 10);
+    }
+    // No BF16 roundtrip: the exact dequantized bytes are reconstructed from
+    // the packed 208 B superblock below; nothing is written to my_slice_buf[i].
+    const uint32_t lo_nxt = __shfl_down_sync(0xffffffffu, lo, 1, 4);
+    const uint32_t hi_nxt = __shfl_down_sync(0xffffffffu, hi_u32, 1, 4);
+    uint2* sp2 = reinterpret_cast<uint2*>(s_pk[warp_in_blk]);
+    if (qsub < 3) {
+      uint2 pk;
+      if (qsub == 0) {
+        pk.x = lo;
+        pk.y = hi_u32 | ((lo_nxt & 0xffffu) << 16);
+      } else if (qsub == 1) {
+        pk.x = (lo >> 16) | (hi_u32 << 16);
+        pk.y = lo_nxt;
+      } else {
+        pk.x = hi_u32 | ((lo_nxt & 0xffffu) << 16);
+        pk.y = (lo_nxt >> 16) | (hi_nxt << 16);
+      }
+      sp2[qgrp * 3 + qsub] = pk;
+    }
+    if (qsub == 0) {
+      reinterpret_cast<__half*>(&s_pk[warp_in_blk][12])[qgrp] = sc_h;
+    }
+    __syncwarp();
+    uint8_t* sb_ptr = q_base + sb * H2_Q6_SB_BYTES;
+    if (lane < 13) {
+      reinterpret_cast<uint4*>(sb_ptr)[lane] = s_pk[warp_in_blk][lane];
+    }
+    __syncwarp();
+  }
+}
+
+__global__ void __launch_bounds__(1024, 1)
+hier_nv12_add_ag_int6_fast(const uint8_t* __restrict__ my_slice_buf,
+                           const uint8_t* __restrict__ peer_q_buf,
+                           Vec<__nv_bfloat16, 8>* __restrict__ out,
+                           uint8_t* __restrict__ local_ipc,
+                           uint8_t* __restrict__ peer_ipc,
+                           uint8_t* __restrict__ my_host,
+                           uint32_t* __restrict__ seq_h2,
+                           int rank,
+                           int64_t nunits,
+                           int64_t split_u,
+                           int64_t ipc_h1_base,
+                           int64_t ipc_slot_bytes,
+                           unsigned long long spin_cycles) {
+  const int b = blockIdx.x;
+  const int nb = gridDim.x;
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+
+  const uint32_t gen = seq_h2[b] + 1u;
+  const int p = static_cast<int>(gen & 1u);
+  const int island = rank >> 1;
+  const int is_ch0 = rank & 1;
+
+  IpcHeader* lh = reinterpret_cast<IpcHeader*>(local_ipc);
+  IpcHeader* ph = reinterpret_cast<IpcHeader*>(peer_ipc);
+  HostHeader* mhh = reinterpret_cast<HostHeader*>(my_host);
+
+  const int64_t my_off = is_ch0 ? 0 : split_u;
+  const int64_t my_len = is_ch0 ? split_u : (nunits - split_u);
+  const int64_t p_off = is_ch0 ? split_u : 0;
+  const int64_t p_len = is_ch0 ? (nunits - split_u) : split_u;
+
+  const int64_t n_sb = my_len >> 5;
+  const int64_t sb_per = (n_sb + nb - 1) / nb;
+  const int64_t sb_lo = static_cast<int64_t>(b) * sb_per;
+  const int64_t sb_hi = (sb_lo + sb_per) < n_sb ? (sb_lo + sb_per) : n_sb;
+  const int warp_in_blk = tid >> 5;
+  const int warps_per_blk = nt >> 5;
+  const int lane = tid & 31;
+  const int qsub = lane & 3;
+  const int qgrp = lane >> 2;
+  __shared__ uint4 s_pk[32][13];
+  const uint8_t* my_q_buf = reinterpret_cast<const uint8_t*>(my_slice_buf) + my_len * 16;
+
+  Vec<__nv_bfloat16, 8>* dst_ag = reinterpret_cast<Vec<__nv_bfloat16, 8>*>(
+      peer_ipc + ipc_h1_base + static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+  for (int64_t sb = sb_lo + warp_in_blk; sb < sb_hi; sb += warps_per_blk) {
+    const int64_t i = (sb << 5) + lane;
+    const uint8_t* my_sb = my_q_buf + sb * H2_Q6_SB_BYTES;
+    if (lane < 13) {
+      s_pk[warp_in_blk][lane] = reinterpret_cast<const uint4*>(my_sb)[lane];
+    }
+    __syncwarp();
+    const uint2* sp2 = reinterpret_cast<const uint2*>(s_pk[warp_in_blk]);
+    const uint2 pk_m = (qsub < 3)
+        ? sp2[qgrp * 3 + qsub]
+        : make_uint2(0u, 0u);
+    const uint32_t prev_xm = __shfl_up_sync(0xffffffffu, pk_m.x, 1, 4);
+    const uint32_t prev_ym = __shfl_up_sync(0xffffffffu, pk_m.y, 1, 4);
+    uint32_t plo_m;
+    uint16_t phi_m;
+    if (qsub == 0) {
+      plo_m = pk_m.x;
+      phi_m = static_cast<uint16_t>(pk_m.y & 0xffffu);
+    } else if (qsub == 1) {
+      plo_m = (prev_ym >> 16) | ((pk_m.x & 0xffffu) << 16);
+      phi_m = static_cast<uint16_t>(pk_m.x >> 16);
+    } else if (qsub == 2) {
+      plo_m = prev_ym;
+      phi_m = static_cast<uint16_t>(pk_m.x & 0xffffu);
+    } else {
+      plo_m = (prev_xm >> 16) | ((prev_ym & 0xffffu) << 16);
+      phi_m = static_cast<uint16_t>(prev_ym >> 16);
+    }
+    const float sc_m = __half2float(
+        reinterpret_cast<const __half*>(&s_pk[warp_in_blk][12])[qgrp]);
+    const Vec<__nv_bfloat16, 8> vm = h2_q6_dequant(plo_m, phi_m, sc_m);
+    __syncwarp();
+
+    const uint8_t* peer_sb = peer_q_buf + sb * H2_Q6_SB_BYTES;
+    if (lane < 13) {
+      s_pk[warp_in_blk][lane] = reinterpret_cast<const uint4*>(peer_sb)[lane];
+    }
+    __syncwarp();
+    const uint2 pk_p = (qsub < 3)
+        ? sp2[qgrp * 3 + qsub]
+        : make_uint2(0u, 0u);
+    const uint32_t prev_xp = __shfl_up_sync(0xffffffffu, pk_p.x, 1, 4);
+    const uint32_t prev_yp = __shfl_up_sync(0xffffffffu, pk_p.y, 1, 4);
+    uint32_t plo_p;
+    uint16_t phi_p;
+    if (qsub == 0) {
+      plo_p = pk_p.x;
+      phi_p = static_cast<uint16_t>(pk_p.y & 0xffffu);
+    } else if (qsub == 1) {
+      plo_p = (prev_yp >> 16) | ((pk_p.x & 0xffffu) << 16);
+      phi_p = static_cast<uint16_t>(pk_p.x >> 16);
+    } else if (qsub == 2) {
+      plo_p = prev_yp;
+      phi_p = static_cast<uint16_t>(pk_p.x & 0xffffu);
+    } else {
+      plo_p = (prev_xp >> 16) | ((prev_yp & 0xffffu) << 16);
+      phi_p = static_cast<uint16_t>(prev_yp >> 16);
+    }
+    const float sc_p = __half2float(
+        reinterpret_cast<const __half*>(&s_pk[warp_in_blk][12])[qgrp]);
+    const Vec<__nv_bfloat16, 8> vp = h2_q6_dequant(plo_p, phi_p, sc_p);
+    __syncwarp();
+
+    Vec<__nv_bfloat16, 8> o;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+      down((island == 0) ? (up(vm.d[k]) + up(vp.d[k]))
+                         : (up(vp.d[k]) + up(vm.d[k])), &o.d[k]);
+    }
+    out[my_off + i] = o;
+    st_cg_16(&dst_ag[i], o);
+  }
+
+  __shared__ int aborted;
+  if (tid == 0) aborted = 0;
+  __syncthreads();
+  if (tid == 0) {
+    st_rel(&ph->ag_ready[p][b].v, gen);
+    if (spin_eq_h2(&lh->ag_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    advance_seq_all(seq_h2, b, nb, tid, gen);
+    return;
+  }
+
+  const Vec<__nv_bfloat16, 8>* src_ag = reinterpret_cast<const Vec<__nv_bfloat16, 8>*>(
+      local_ipc + ipc_h1_base + static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+  const int64_t n_sb_p = p_len >> 5;
+  const int64_t sb_p_per = (n_sb_p + nb - 1) / nb;
+  const int64_t p_lo = (static_cast<int64_t>(b) * sb_p_per) << 5;
+  const int64_t p_hi_raw = (static_cast<int64_t>(b + 1) * sb_p_per) << 5;
+  const int64_t p_hi = p_hi_raw < p_len ? p_hi_raw : p_len;
+  for (int64_t i = p_lo + tid; i < p_hi; i += nt) {
+    out[p_off + i] = src_ag[i];
+  }
+  advance_seq_all(seq_h2, b, nb, tid, gen);
+}
+
+// ---- Engram 1-to-3 BF16 broadcast: Stage 1 source-island NV12 split -------
+__global__ void __launch_bounds__(1024, 1)
+hier_nv12_bcast_stage1(const Vec<__nv_bfloat16, 8>* __restrict__ inp,
+                       Vec<__nv_bfloat16, 8>* __restrict__ out,
+                       uint8_t* __restrict__ local_ipc,
+                       uint8_t* __restrict__ peer_ipc,
+                       uint8_t* __restrict__ my_host,
+                       uint32_t* __restrict__ seq_h2,
+                       int rank,
+                       int src_rank,
+                       int64_t nunits,
+                       int64_t split_u,
+                       int64_t ipc_h1_base,
+                       int64_t ipc_slot_bytes,
+                       unsigned long long spin_cycles) {
+  const int island = rank >> 1;
+  const int src_island = src_rank >> 1;
+  if (island != src_island) return;
+  const int b = blockIdx.x;
+  const int nb = gridDim.x;
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+  const uint32_t gen = seq_h2[b] + 1u;
+  const int p = static_cast<int>(gen & 1u);
+  const int is_ch0 = rank & 1;
+
+  IpcHeader* lh = reinterpret_cast<IpcHeader*>(local_ipc);
+  IpcHeader* ph = reinterpret_cast<IpcHeader*>(peer_ipc);
+  HostHeader* mhh = reinterpret_cast<HostHeader*>(my_host);
+
+  const int64_t my_off = is_ch0 ? 0 : split_u;
+  const int64_t my_len = is_ch0 ? split_u : (nunits - split_u);
+  const int64_t p_off = is_ch0 ? split_u : 0;
+  const int64_t p_len = is_ch0 ? (nunits - split_u) : split_u;
+  const int64_t m_per = (my_len + nb - 1) / nb;
+  const int64_t m_lo = static_cast<int64_t>(b) * m_per;
+  const int64_t m_hi = (m_lo + m_per) < my_len ? (m_lo + m_per) : my_len;
+  const int64_t p_per = (p_len + nb - 1) / nb;
+  const int64_t p_lo = static_cast<int64_t>(b) * p_per;
+  const int64_t p_hi = (p_lo + p_per) < p_len ? (p_lo + p_per) : p_len;
+
+  Vec<__nv_bfloat16, 8>* dst_in = reinterpret_cast<Vec<__nv_bfloat16, 8>*>(
+      peer_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+  __shared__ int aborted;
+  if (tid == 0) aborted = 0;
+  __syncthreads();
+  if (rank == src_rank) {
+    for (int64_t i = p_lo + tid; i < p_hi; i += nt) {
+      st_cg_16(&dst_in[i], inp[p_off + i]);
+    }
+    if (out != inp) {
+      for (int64_t i = m_lo + tid; i < m_hi; i += nt) {
+        out[my_off + i] = inp[my_off + i];
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      st_rel(&ph->rs_ready[p][b].v, gen);
+    }
+  } else {
+    if (tid == 0) {
+      if (spin_eq_h2(&lh->rs_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+    }
+    __syncthreads();
+    if (aborted) {
+      record_err(mhh, rank, gen);
+      return;
+    }
+    const Vec<__nv_bfloat16, 8>* src_in = reinterpret_cast<const Vec<__nv_bfloat16, 8>*>(
+        local_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+    for (int64_t i = m_lo + tid; i < m_hi; i += nt) {
+      out[my_off + i] = src_in[i];
+    }
+  }
+}
+
+// ---- Engram 1-to-3 BF16 broadcast: Stage 3 dual-island NV12 finalize ------
+__global__ void __launch_bounds__(1024, 1)
+hier_nv12_bcast_stage3(const Vec<__nv_bfloat16, 8>* __restrict__ inp,
+                       Vec<__nv_bfloat16, 8>* __restrict__ out,
+                       uint8_t* __restrict__ local_ipc,
+                       uint8_t* __restrict__ peer_ipc,
+                       uint8_t* __restrict__ my_host,
+                       uint32_t* __restrict__ seq_h2,
+                       int rank,
+                       int src_rank,
+                       int64_t nunits,
+                       int64_t split_u,
+                       int64_t ipc_h1_base,
+                       int64_t ipc_slot_bytes,
+                       unsigned long long spin_cycles) {
+  const int b = blockIdx.x;
+  const int nb = gridDim.x;
+  const int tid = threadIdx.x;
+  const int nt = blockDim.x;
+  const uint32_t gen = seq_h2[b] + 1u;
+  const int p = static_cast<int>(gen & 1u);
+  const int island = rank >> 1;
+  const int src_island = src_rank >> 1;
+  const int is_ch0 = rank & 1;
+
+  IpcHeader* lh = reinterpret_cast<IpcHeader*>(local_ipc);
+  IpcHeader* ph = reinterpret_cast<IpcHeader*>(peer_ipc);
+  HostHeader* mhh = reinterpret_cast<HostHeader*>(my_host);
+
+  const int64_t my_off = is_ch0 ? 0 : split_u;
+  const int64_t my_len = is_ch0 ? split_u : (nunits - split_u);
+  const int64_t p_off = is_ch0 ? split_u : 0;
+  const int64_t p_len = is_ch0 ? (nunits - split_u) : split_u;
+  const int64_t m_per = (my_len + nb - 1) / nb;
+  const int64_t m_lo = static_cast<int64_t>(b) * m_per;
+  const int64_t m_hi = (m_lo + m_per) < my_len ? (m_lo + m_per) : my_len;
+  const int64_t p_per = (p_len + nb - 1) / nb;
+  const int64_t p_lo = static_cast<int64_t>(b) * p_per;
+  const int64_t p_hi = (p_lo + p_per) < p_len ? (p_lo + p_per) : p_len;
+
+  Vec<__nv_bfloat16, 8>* dst_ag = reinterpret_cast<Vec<__nv_bfloat16, 8>*>(
+      peer_ipc + ipc_h1_base + static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+  const Vec<__nv_bfloat16, 8>* src_ag = reinterpret_cast<const Vec<__nv_bfloat16, 8>*>(
+      local_ipc + ipc_h1_base + static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+  __shared__ int aborted;
+  if (tid == 0) aborted = 0;
+  __syncthreads();
+  if (island != src_island) {
+    for (int64_t i = m_lo + tid; i < m_hi; i += nt) {
+      st_cg_16(&dst_ag[i], out[my_off + i]);
+    }
+    __syncthreads();
+    if (tid == 0) {
+      st_rel(&ph->ag_ready[p][b].v, gen);
+      if (spin_eq_h2(&lh->ag_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+    }
+    __syncthreads();
+  } else if (rank == src_rank) {
+    for (int64_t i = m_lo + tid; i < m_hi; i += nt) {
+      st_cg_16(&dst_ag[i], inp[my_off + i]);
+    }
+    if (out != inp) {
+      for (int64_t i = p_lo + tid; i < p_hi; i += nt) {
+        out[p_off + i] = inp[p_off + i];
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      st_rel(&ph->ag_ready[p][b].v, gen);
+      if (spin_eq_h2(&lh->ag_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+    }
+    __syncthreads();
+  } else {
+    if (tid == 0) {
+      if (spin_eq_h2(&lh->ag_ready[p][b].v, gen, spin_cycles)) aborted = 1;
+    }
+    __syncthreads();
+    if (!aborted) {
+      for (int64_t i = p_lo + tid; i < p_hi; i += nt) {
+        out[p_off + i] = src_ag[i];
+      }
+    }
+    __syncthreads();
+    if (tid == 0) {
+      st_rel(&ph->ag_ready[p][b].v, gen);
+    }
+  }
+  if (aborted) {
+    record_err(mhh, rank, gen);
+  } else if (island != src_island) {
+    for (int64_t i = p_lo + tid; i < p_hi; i += nt) {
+      out[p_off + i] = src_ag[i];
+    }
+  }
+  advance_seq_all(seq_h2, b, nb, tid, gen);
+}
+
+// <<< V090_H2_ENGRAM_BCAST:kernels v1 END
 
 // =========================================================================
 // Track A: HierNv12-RS (quarter-sharded ReduceScatter) + HierNv12-AG-INT8.
@@ -3363,7 +3856,8 @@ hier_v9_flat_post_collapse(
     int64_t h1_base_off,
     int64_t h1_slot_bytes,
     float norm_eps,
-    unsigned long long spin_cycles) {
+    unsigned long long spin_cycles,
+    int seq_len) {
   const int b = blockIdx.x;
   const int nb = gridDim.x;
   const int tid = threadIdx.x;
@@ -3398,7 +3892,7 @@ hier_v9_flat_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -3428,7 +3922,7 @@ hier_v9_flat_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -3446,7 +3940,7 @@ hier_v9_flat_post_collapse(
 
   hier_v9_epilogue(post_mix, comb_mix, pre_mix, residual, norm_weight, streams,
                    layer_input, aux, r, u, norm_eps, xf, s_sums);
-  advance_seq_all(seq_h12, b, nb, tid, gen);
+  advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
 }
 
 // 20 warps == 20 INT8 superblocks per row, 32 lanes == 32 units per
@@ -3477,7 +3971,8 @@ hier_v9_h1_int8_post_collapse(
     int64_t h1_slot_bytes,
     float norm_eps,
     unsigned long long spin_cycles,
-    int nrows) {
+    int nrows,
+    int seq_len) {
   const int b = blockIdx.x;
   const int nb = gridDim.x;
   const int tid = threadIdx.x;
@@ -3544,7 +4039,7 @@ hier_v9_h1_int8_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -3615,7 +4110,7 @@ hier_v9_h1_int8_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -3658,7 +4153,7 @@ hier_v9_h1_int8_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -3674,7 +4169,7 @@ hier_v9_h1_int8_post_collapse(
     hier_v9_epilogue(post_mix, comb_mix, pre_mix, residual, norm_weight,
                      streams, layer_input, aux, r, u, norm_eps, xf, s_sums);
   }
-  advance_seq_all(seq_h12, b, nb, tid, gen);
+  advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
 }
 
 // =========================================================================
@@ -3774,7 +4269,8 @@ hier_v9_h1_int6_post_collapse(
     int64_t h1_slot_bytes,
     float norm_eps,
     unsigned long long spin_cycles,
-    int nrows) {
+    int nrows,
+    int seq_len) {
   const int b = blockIdx.x;
   const int nb = gridDim.x;
   const int tid = threadIdx.x;
@@ -3836,7 +4332,7 @@ hier_v9_h1_int6_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -3922,7 +4418,7 @@ hier_v9_h1_int6_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -3988,7 +4484,7 @@ hier_v9_h1_int6_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -4004,7 +4500,7 @@ hier_v9_h1_int6_post_collapse(
     hier_v9_epilogue(post_mix, comb_mix, pre_mix, residual, norm_weight,
                      streams, layer_input, aux, r, u, norm_eps, xf, s_sums);
   }
-  advance_seq_all(seq_h12, b, nb, tid, gen);
+  advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
 }
 
 template <bool kFinalize>
@@ -4033,7 +4529,8 @@ hier_v9_h1_fp4_post_collapse(
     int64_t h1_slot_bytes,
     float norm_eps,
     unsigned long long spin_cycles,
-    int nrows) {
+    int nrows,
+    int seq_len) {
   const int b = blockIdx.x;
   const int nb = gridDim.x;
   const int tid = threadIdx.x;
@@ -4095,7 +4592,7 @@ hier_v9_h1_fp4_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -4157,7 +4654,7 @@ hier_v9_h1_fp4_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -4203,7 +4700,7 @@ hier_v9_h1_fp4_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -4219,7 +4716,7 @@ hier_v9_h1_fp4_post_collapse(
     hier_v9_epilogue(post_mix, comb_mix, pre_mix, residual, norm_weight,
                      streams, layer_input, aux, r, u, norm_eps, xf, s_sums);
   }
-  advance_seq_all(seq_h12, b, nb, tid, gen);
+  advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
 }
 
 // =========================================================================
@@ -4285,6 +4782,112 @@ flat_ag_4(const uint4* __restrict__ inp,
   }
   if (tid == 0) seq_ag_flat[0] = gen;
 }
+
+// >>> V090_TINY_AG:kernel BEGIN
+// HierNv12 v5 Tiny-AG: arbitrary-byte all-gather reusing the existing
+// seq_ag_flat / ag_flat_arr ping-pong protocol and 16B-aligned IPC/host slots.
+// Byte tails are zero-padded and packed into 4-byte words for coalesced
+// st.global.cg.u32 writes (no PTX u8 stores), then read back byte-exactly.
+__global__ void __launch_bounds__(256, 2)
+flat_ag_4_bytes(const uint8_t* __restrict__ inp,
+                uint8_t* __restrict__ out,
+                uint8_t* __restrict__ local_ipc,
+                uint8_t* __restrict__ peer_ipc,
+                uint8_t* __restrict__ host0,
+                uint8_t* __restrict__ host1,
+                uint32_t* __restrict__ seq_ag_flat,
+                int rank, int64_t nbytes,
+                int64_t ipc_ag_flat_base, int64_t host_ag_flat_base,
+                int64_t ag_flat_slot,
+                unsigned long long spin_cycles) {
+  const int tid = threadIdx.x, nt = blockDim.x;
+  const uint32_t gen = seq_ag_flat[0] + 1u;
+  const int p = static_cast<int>(gen & 1u);
+  const int island = rank >> 1, local_idx = rank & 1;
+  HostHeader* h0 = reinterpret_cast<HostHeader*>(host0);
+  uint8_t* my_seg = (island == 0) ? host0 : host1;
+  uint8_t* peer_seg = (island == 0) ? host1 : host0;
+  uint8_t* mine = my_seg + host_ag_flat_base
+                + static_cast<int64_t>(p * 2 + local_idx) * ag_flat_slot;
+  uint8_t* dst_nv = peer_ipc + ipc_ag_flat_base
+                  + static_cast<int64_t>(p) * ag_flat_slot;
+  uint32_t* mine_u32 = reinterpret_cast<uint32_t*>(mine);
+  uint32_t* dst_nv_u32 = reinterpret_cast<uint32_t*>(dst_nv);
+  uint32_t* out_u32 = reinterpret_cast<uint32_t*>(out);
+  const bool aligned4 =
+      ((nbytes & 3) == 0) &&
+      ((reinterpret_cast<uintptr_t>(inp) & 3) == 0) &&
+      ((reinterpret_cast<uintptr_t>(out) & 3) == 0);
+
+  if (aligned4) {
+    const int64_t nw = nbytes >> 2;
+    const uint32_t* inp_u32 = reinterpret_cast<const uint32_t*>(inp);
+    for (int64_t i = tid; i < nw; i += nt) {
+      const uint32_t v = inp_u32[i];
+      st_cg_4(&mine_u32[i], v);
+      st_cg_4(&dst_nv_u32[i], v);
+      out_u32[static_cast<int64_t>(rank) * nw + i] = v;
+    }
+  } else {
+    const int64_t nwords = (nbytes + 3) >> 2;
+    for (int64_t w = tid; w < nwords; w += nt) {
+      const int64_t base = w << 2;
+      uint32_t v = 0u;
+      if (base + 0 < nbytes) v |= static_cast<uint32_t>(inp[base + 0]);
+      if (base + 1 < nbytes) v |= static_cast<uint32_t>(inp[base + 1]) << 8;
+      if (base + 2 < nbytes) v |= static_cast<uint32_t>(inp[base + 2]) << 16;
+      if (base + 3 < nbytes) v |= static_cast<uint32_t>(inp[base + 3]) << 24;
+      st_cg_4(&mine_u32[w], v);
+      st_cg_4(&dst_nv_u32[w], v);
+    }
+    for (int64_t i = tid; i < nbytes; i += nt) {
+      out[static_cast<int64_t>(rank) * nbytes + i] = inp[i];
+    }
+  }
+
+  __shared__ int aborted;
+  if (tid == 0) aborted = 0;
+  __syncthreads();
+  if (tid == 0) st_rel(&h0->ag_flat_arr[p][rank].v, gen);
+  if (tid < 4 && tid != rank) {
+    if (spin_eq(&h0->ag_flat_arr[p][tid].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(h0, rank, gen);
+    if (tid == 0) seq_ag_flat[0] = gen;
+    return;
+  }
+
+  const uint8_t* src_partner = local_ipc + ipc_ag_flat_base
+                             + static_cast<int64_t>(p) * ag_flat_slot;
+  const uint8_t* src_p0 = peer_seg + host_ag_flat_base
+                        + static_cast<int64_t>(p * 2 + 0) * ag_flat_slot;
+  const uint8_t* src_p1 = peer_seg + host_ag_flat_base
+                        + static_cast<int64_t>(p * 2 + 1) * ag_flat_slot;
+  const int partner = rank ^ 1;
+  const int rem0 = (1 - island) * 2;
+  const int rem1 = rem0 + 1;
+  if (aligned4) {
+    const int64_t nw = nbytes >> 2;
+    const uint32_t* sp_u32 = reinterpret_cast<const uint32_t*>(src_partner);
+    const uint32_t* s0_u32 = reinterpret_cast<const uint32_t*>(src_p0);
+    const uint32_t* s1_u32 = reinterpret_cast<const uint32_t*>(src_p1);
+    for (int64_t i = tid; i < nw; i += nt) {
+      out_u32[static_cast<int64_t>(partner) * nw + i] = sp_u32[i];
+      out_u32[static_cast<int64_t>(rem0) * nw + i] = s0_u32[i];
+      out_u32[static_cast<int64_t>(rem1) * nw + i] = s1_u32[i];
+    }
+  } else {
+    for (int64_t i = tid; i < nbytes; i += nt) {
+      out[static_cast<int64_t>(partner) * nbytes + i] = src_partner[i];
+      out[static_cast<int64_t>(rem0) * nbytes + i] = src_p0[i];
+      out[static_cast<int64_t>(rem1) * nbytes + i] = src_p1[i];
+    }
+  }
+  if (tid == 0) seq_ag_flat[0] = gen;
+}
+// <<< V090_TINY_AG:kernel END
 
 __global__ void __launch_bounds__(1024, 1)
 ag_stage1_nv12(const uint4* __restrict__ inp,
@@ -4582,7 +5185,8 @@ hier_v9_flat_int6_post_collapse(
     int64_t h1_base_off,
     int64_t h1_slot_bytes,
     float norm_eps,
-    unsigned long long spin_cycles) {
+    unsigned long long spin_cycles,
+    int seq_len) {
   const int b = blockIdx.x;
   const int nb = gridDim.x;
   const int tid = threadIdx.x;
@@ -4621,7 +5225,7 @@ hier_v9_flat_int6_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -4710,7 +5314,7 @@ hier_v9_flat_int6_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -4753,7 +5357,7 @@ hier_v9_flat_int6_post_collapse(
   }
   hier_v9_epilogue(post_mix, comb_mix, pre_mix, residual, norm_weight, streams,
                    layer_input, aux, r, u, norm_eps, xf, s_sums);
-  advance_seq_all(seq_h12, b, nb, tid, gen);
+  advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
 }
 
 // <<< HIER_V9_EXT:kernels END
@@ -4970,7 +5574,8 @@ hier_v9_h1_int6_coal_post_collapse(
     int64_t h1_slot_bytes,
     float norm_eps,
     unsigned long long spin_cycles,
-    int nrows) {
+    int nrows,
+    int seq_len) {
   const int b = blockIdx.x;
   const int nb = gridDim.x;
   const int tid = threadIdx.x;
@@ -5033,7 +5638,7 @@ hier_v9_h1_int6_coal_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -5063,7 +5668,7 @@ hier_v9_h1_int6_coal_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -5092,7 +5697,7 @@ hier_v9_h1_int6_coal_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -5108,7 +5713,7 @@ hier_v9_h1_int6_coal_post_collapse(
     hier_v9_epilogue(post_mix, comb_mix, pre_mix, residual, norm_weight,
                      streams, layer_input, aux, r, u, norm_eps, xf, s_sums);
   }
-  advance_seq_all(seq_h12, b, nb, tid, gen);
+  advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
 }
 
 template <bool kFinalize>
@@ -5137,7 +5742,8 @@ hier_v9_h1_int6_t2_post_collapse(
     int64_t h1_slot_bytes,
     float norm_eps,
     unsigned long long spin_cycles,
-    int nrows) {
+    int nrows,
+    int seq_len) {
   const int b = blockIdx.x;
   const int nb = gridDim.x;
   const int tid = threadIdx.x;
@@ -5209,7 +5815,7 @@ hier_v9_h1_int6_t2_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -5258,7 +5864,7 @@ hier_v9_h1_int6_t2_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -5292,7 +5898,7 @@ hier_v9_h1_int6_t2_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 #pragma unroll
@@ -5315,7 +5921,7 @@ hier_v9_h1_int6_t2_post_collapse(
   __syncthreads();
   if (aborted) {
     record_err(mhh, rank, gen);
-    advance_seq_all(seq_h12, b, nb, tid, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
     return;
   }
 
@@ -5331,10 +5937,381 @@ hier_v9_h1_int6_t2_post_collapse(
     hier_v9_epilogue(post_mix, comb_mix, pre_mix, residual, norm_weight,
                      streams, layer_input, aux, r, u, norm_eps, xf, s_sums);
   }
-  advance_seq_all(seq_h12, b, nb, tid, gen);
+  advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
 }
 
 // <<< HIER_V9_COAL:kernels END
+// >>> HIER_V9_COAL_V2:kernels BEGIN
+// =========================================================================
+// HIER_V9_COAL_V2: 64 B-aligned 192 B + 16 B wire layout, decoupled RX with
+// overlapped owned epilogues, and cross-QPI push/pull direction template.
+//
+// Row wire size remains exactly 4,160 B (20 warps):
+//   [0..3839]   20 warps x 12 uint4 = 192 B/warp (3 exact 64 B cache lines)
+//   [3840..4159] 20 warps x 1 uint4 = 16 B scales (64 B-aligned bank start)
+// =========================================================================
+constexpr int V9_Q6_COAL_V2_DATA_BYTES = V9_WARPS * 12 * 16;  // 3840 B
+constexpr int V9_Q6_COAL_V2_SC_BYTES = V9_WARPS * 16;         // 320 B
+constexpr int V9_Q6_COAL_V2_ROW_BYTES =
+    V9_Q6_COAL_V2_DATA_BYTES + V9_Q6_COAL_V2_SC_BYTES;        // 4160 B
+static_assert(V9_Q6_COAL_V2_DATA_BYTES == 3840,
+              "HIER_V9_COAL_V2 data bank must be 3840 B");
+static_assert(V9_Q6_COAL_V2_DATA_BYTES == V9_Q6_DATA_BYTES,
+              "HIER_V9_COAL_V2 data bank must match V9_Q6_DATA_BYTES");
+static_assert((V9_Q6_COAL_V2_DATA_BYTES % 64) == 0,
+              "HIER_V9_COAL_V2 data bank must be 64 B aligned");
+static_assert((V9_WARPS * 12 * 16) % 64 == 0,
+              "HIER_V9_COAL_V2 per-warp stride must stay 64 B aligned");
+static_assert(V9_Q6_COAL_V2_ROW_BYTES == V9_ROW_Q6_BYTES,
+              "HIER_V9_COAL_V2 row wire size must match V9_ROW_Q6_BYTES");
+static_assert(V9_Q6_COAL_V2_ROW_BYTES == 4160,
+              "HIER_V9_COAL_V2 row wire size must be 4160 B");
+
+template <bool kFinalize>
+__device__ __forceinline__ uint2 hier_v9_q6_coal_v2_tx_row(
+    const Vec<__nv_bfloat16, 8>* __restrict__ sublayer,
+    const float* __restrict__ route_w,
+    const Vec<__nv_bfloat16, 8>* __restrict__ shared,
+    const Vec<__nv_bfloat16, 8>* __restrict__ local_slot,
+    uint8_t* __restrict__ h_row,
+    int64_t r,
+    int u,
+    int warp,
+    int lane,
+    uint4* __restrict__ s_row) {
+  const int64_t unit = r * V9_UNITS + u;
+  const Vec<__nv_bfloat16, 8> v =
+      hier_v9_sublayer<kFinalize>(sublayer, route_w, shared, r, u);
+  const Vec<__nv_bfloat16, 8> vp = local_slot[unit];
+  float f[8];
+  float amax = 0.0f;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const float sv = up(v.d[e]) + up(vp.d[e]);
+    f[e] = sv;
+    amax = fmaxf(amax, fabsf(sv));
+  }
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+  amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+  const float amax_c = fminf(amax, 65504.0f * 31.0f);
+  const bool live = amax_c > 1e-12f;
+  const float inv_sc = live ? (31.0f / amax_c) : 0.0f;
+  const uint32_t sc_u = static_cast<uint32_t>(
+      __half_as_ushort(__float2half(live ? (amax_c / 31.0f) : 0.0f)));
+  {
+    const uint32_t sc_a = __shfl_sync(0xffffffffu, sc_u, (lane & 3) * 8);
+    const uint32_t sc_b = __shfl_sync(0xffffffffu, sc_u, (lane & 3) * 8 + 4);
+    if (lane < 4) {
+      reinterpret_cast<uint32_t*>(&s_row[12])[lane] = sc_a | (sc_b << 16);
+    }
+  }
+  uint32_t lo = 0u;
+  uint32_t hi_u32 = 0u;
+  {
+    const uint32_t u0 = static_cast<uint32_t>(
+        max(-31, min(31, __float2int_rn(f[0] * inv_sc))) + 31);
+    const uint32_t u1 = static_cast<uint32_t>(
+        max(-31, min(31, __float2int_rn(f[1] * inv_sc))) + 31);
+    const uint32_t u2 = static_cast<uint32_t>(
+        max(-31, min(31, __float2int_rn(f[2] * inv_sc))) + 31);
+    const uint32_t u3 = static_cast<uint32_t>(
+        max(-31, min(31, __float2int_rn(f[3] * inv_sc))) + 31);
+    const uint32_t u4 = static_cast<uint32_t>(
+        max(-31, min(31, __float2int_rn(f[4] * inv_sc))) + 31);
+    const uint32_t u5 = static_cast<uint32_t>(
+        max(-31, min(31, __float2int_rn(f[5] * inv_sc))) + 31);
+    const uint32_t u6 = static_cast<uint32_t>(
+        max(-31, min(31, __float2int_rn(f[6] * inv_sc))) + 31);
+    const uint32_t u7 = static_cast<uint32_t>(
+        max(-31, min(31, __float2int_rn(f[7] * inv_sc))) + 31);
+    lo = u0 | (u1 << 6) | (u2 << 12) | (u3 << 18) | (u4 << 24) |
+         ((u5 & 3u) << 30);
+    hi_u32 = (u5 >> 2) | (u6 << 4) | (u7 << 10);
+  }
+  const uint32_t lo_nxt = __shfl_down_sync(0xffffffffu, lo, 1, 4);
+  const uint32_t hi_nxt = __shfl_down_sync(0xffffffffu, hi_u32, 1, 4);
+  const int qsub = lane & 3;
+  const int qgrp = lane >> 2;
+  if (qsub < 3) {
+    uint2 pk;
+    if (qsub == 0) {
+      pk.x = lo;
+      pk.y = hi_u32 | ((lo_nxt & 0xffffu) << 16);
+    } else if (qsub == 1) {
+      pk.x = (lo >> 16) | (hi_u32 << 16);
+      pk.y = lo_nxt;
+    } else {
+      pk.x = hi_u32 | ((lo_nxt & 0xffffu) << 16);
+      pk.y = (lo_nxt >> 16) | (hi_nxt << 16);
+    }
+    reinterpret_cast<uint2*>(s_row)[qgrp * 3 + qsub] = pk;
+  }
+  __syncwarp();
+  if (lane < 12) {
+    const uint4 pk4 = s_row[lane];
+    st_cg_16(&reinterpret_cast<uint4*>(h_row)[warp * 12 + lane], pk4);
+  } else if (lane == 12) {
+    const uint4 sc4 = s_row[12];
+    st_cg_16(&reinterpret_cast<uint4*>(h_row + 3840)[warp], sc4);
+  }
+  __syncwarp();
+  return make_uint2(lo, hi_u32 | (sc_u << 16));
+}
+
+__device__ __forceinline__ void hier_v9_q6_coal_v2_rx_stage(
+    const uint8_t* __restrict__ p_row,
+    uint4* __restrict__ s_row,
+    int warp,
+    int lane) {
+  if (lane < 12) {
+    s_row[lane] = reinterpret_cast<const uint4*>(p_row)[warp * 12 + lane];
+  } else if (lane == 12) {
+    s_row[12] = reinterpret_cast<const uint4*>(p_row + 3840)[warp];
+  }
+  __syncwarp();
+}
+
+__device__ __forceinline__ Vec<__nv_bfloat16, 8> hier_v9_q6_coal_v2_rx_sum(
+    const uint8_t* __restrict__ p_row,
+    uint4* __restrict__ s_row,
+    int warp,
+    int lane,
+    uint32_t qlo,
+    uint32_t qhi_sc,
+    int island) {
+  hier_v9_q6_coal_v2_rx_stage(p_row, s_row, warp, lane);
+  const int qsub = lane & 3;
+  const int qgrp = lane >> 2;
+  uint2 pk = (qsub < 3)
+      ? reinterpret_cast<const uint2*>(s_row)[qgrp * 3 + qsub]
+      : make_uint2(0u, 0u);
+  const uint32_t prev_x = __shfl_up_sync(0xffffffffu, pk.x, 1, 4);
+  const uint32_t prev_y = __shfl_up_sync(0xffffffffu, pk.y, 1, 4);
+  uint32_t plo;
+  uint16_t phi;
+  if (qsub == 0) {
+    plo = pk.x;
+    phi = static_cast<uint16_t>(pk.y & 0xffffu);
+  } else if (qsub == 1) {
+    plo = (prev_y >> 16) | ((pk.x & 0xffffu) << 16);
+    phi = static_cast<uint16_t>(pk.x >> 16);
+  } else if (qsub == 2) {
+    plo = prev_y;
+    phi = static_cast<uint16_t>(pk.x & 0xffffu);
+  } else {
+    plo = (prev_x >> 16) | ((prev_y & 0xffffu) << 16);
+    phi = static_cast<uint16_t>(prev_y >> 16);
+  }
+  const float psc = __half2float(
+      reinterpret_cast<const __half*>(s_row + 12)[qgrp]);
+  __syncwarp();
+  const Vec<__nv_bfloat16, 8> pv = hier_v9_q6_dequant(plo, phi, psc);
+  const Vec<__nv_bfloat16, 8> sq = hier_v9_q6_dequant(
+      qlo, static_cast<uint16_t>(qhi_sc & 0xffffu),
+      __half2float(__ushort_as_half(static_cast<uint16_t>(qhi_sc >> 16))));
+  Vec<__nv_bfloat16, 8> tv;
+#pragma unroll
+  for (int e = 0; e < 8; ++e) {
+    const float mine = up(sq.d[e]);
+    const float peer = up(pv.d[e]);
+    const float tot = (island == 0) ? (mine + peer) : (peer + mine);
+    down(tot, &tv.d[e]);
+  }
+  return tv;
+}
+
+template <bool kFinalize, bool kPushToPeer>
+__global__ void __launch_bounds__(V9_UNITS, 1)
+hier_v9_h1_int6_coal_v2_post_collapse(
+    const Vec<__nv_bfloat16, 8>* __restrict__ sublayer,
+    const float* __restrict__ route_w,
+    const Vec<__nv_bfloat16, 8>* __restrict__ shared,
+    const Vec<__nv_bfloat16, 8>* __restrict__ residual,
+    const float* __restrict__ post_mix,
+    const float* __restrict__ comb_mix,
+    const float* __restrict__ pre_mix,
+    const Vec<__nv_bfloat16, 8>* __restrict__ norm_weight,
+    Vec<__nv_bfloat16, 8>* __restrict__ streams,
+    Vec<__nv_bfloat16, 8>* __restrict__ layer_input,
+    Vec<__nv_bfloat16, 8>* __restrict__ aux,
+    uint8_t* __restrict__ local_ipc,
+    uint8_t* __restrict__ peer_ipc,
+    uint8_t* __restrict__ my_host,
+    uint8_t* __restrict__ peer_host,
+    uint32_t* __restrict__ seq_h12,
+    int rank,
+    int64_t ipc_h1_base,
+    int64_t ipc_slot_bytes,
+    int64_t h1_base_off,
+    int64_t h1_slot_bytes,
+    float norm_eps,
+    unsigned long long spin_cycles,
+    int nrows,
+    int seq_len) {
+  const int b = blockIdx.x;
+  const int nb = gridDim.x;
+  const int tid = threadIdx.x;
+  const int u = tid;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+
+  const uint32_t gen = seq_h12[b] + 1u;
+  const int p = static_cast<int>(gen & 1u);
+  const int island = rank >> 1;
+  const int is_ch0 = rank & 1;
+
+  IpcHeader* lh = reinterpret_cast<IpcHeader*>(local_ipc);
+  IpcHeader* ph = reinterpret_cast<IpcHeader*>(peer_ipc);
+  HostHeader* mhh = reinterpret_cast<HostHeader*>(my_host);
+  HostHeader* phh = reinterpret_cast<HostHeader*>(peer_host);
+
+  const int m_ch0 = (nrows + 1) >> 1;
+  const int my_cnt = is_ch0 ? (nrows - m_ch0) : m_ch0;
+  const int pt_cnt = is_ch0 ? m_ch0 : (nrows - m_ch0);
+  const int my_base = is_ch0 ? m_ch0 : 0;
+  const int pt_base = is_ch0 ? 0 : m_ch0;
+  const int my_per = (my_cnt + nb - 1) / nb;
+  const int pt_per = (pt_cnt + nb - 1) / nb;
+  const int my_lo = b * my_per;
+  const int my_hi = (my_lo + my_per) < my_cnt ? (my_lo + my_per) : my_cnt;
+  const int pt_lo = b * pt_per;
+  const int pt_hi = (pt_lo + pt_per) < pt_cnt ? (pt_lo + pt_per) : pt_cnt;
+
+  const int64_t h_off =
+      h1_base_off + static_cast<int64_t>(p * 2 + is_ch0) * h1_slot_bytes;
+  uint8_t* tx_qh = kPushToPeer ? (peer_host + h_off) : (my_host + h_off);
+  const uint8_t* rx_qh = kPushToPeer ? (my_host + h_off) : (peer_host + h_off);
+
+  Vec<__nv_bfloat16, 8>* peer_slot =
+      reinterpret_cast<Vec<__nv_bfloat16, 8>*>(
+          peer_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+  const Vec<__nv_bfloat16, 8>* local_slot =
+      reinterpret_cast<const Vec<__nv_bfloat16, 8>*>(
+          local_ipc + ipc_h1_base + static_cast<int64_t>(p) * ipc_slot_bytes);
+
+  __shared__ int aborted;
+  __shared__ float s_sums[V9_WARPS];
+  __shared__ uint4 s_q6_pk[V9_WARPS][13];
+  if (tid == 0) aborted = 0;
+  __syncthreads();
+
+  for (int t = pt_lo; t < pt_hi; ++t) {
+    const int64_t r = static_cast<int64_t>(pt_base + t);
+    const Vec<__nv_bfloat16, 8> v =
+        hier_v9_sublayer<kFinalize>(sublayer, route_w, shared, r, u);
+    st_cg_16(&peer_slot[r * V9_UNITS + u], v);
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    st_rel(&ph->v9_coal_rs[p][b].v, gen);
+    if (spin_eq(&lh->v9_coal_rs[p][b].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
+    return;
+  }
+
+  uint32_t qlo[V9_MAX_PER_BLOCK];
+  uint32_t qhi_sc[V9_MAX_PER_BLOCK];
+#pragma unroll
+  for (int t = 0; t < V9_MAX_PER_BLOCK; ++t) {
+    const int rr = my_lo + t;
+    if (rr < my_hi) {
+      const int64_t r = static_cast<int64_t>(my_base + rr);
+      uint8_t* h_row = tx_qh + r * V9_ROW_Q6_BYTES;
+      const uint2 q = hier_v9_q6_coal_v2_tx_row<kFinalize>(
+          sublayer, route_w, shared, local_slot, h_row, r, u, warp, lane,
+          s_q6_pk[warp]);
+      qlo[t] = q.x;
+      qhi_sc[t] = q.y;
+    }
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    HostHeader* sig_hh = kPushToPeer ? phh : mhh;
+    HostHeader* wait_hh = kPushToPeer ? mhh : phh;
+    Flag* sf = is_ch0 ? &sig_hh->v9_coal_ch0[p][b]
+                      : &sig_hh->v9_coal_ch1[p][b];
+    Flag* wf = is_ch0 ? &wait_hh->v9_coal_ch0[p][b]
+                      : &wait_hh->v9_coal_ch1[p][b];
+    st_rel(&sf->v, gen);
+    if (spin_eq(&wf->v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
+    return;
+  }
+
+  Vec<__nv_bfloat16, 8>* dst_out =
+      reinterpret_cast<Vec<__nv_bfloat16, 8>*>(
+          peer_ipc + ipc_h1_base +
+          static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+
+  // Pass 3: register-resident RX + NV12 dst_out + inline owned epilogues
+  // (zero HBM stash roundtrip). Signal v9_coal_ag right after the
+  // last owned row's dst_out write so the NV12 partner wakes while this rank
+  // executes its final owned-row epilogue directly from registers.
+  if (my_lo >= my_hi) {
+    if (tid == 0) {
+      st_rel(&ph->v9_coal_ag[p][b].v, gen);
+    }
+  } else {
+#pragma unroll
+    for (int t = 0; t < V9_MAX_PER_BLOCK; ++t) {
+      const int rr = my_lo + t;
+      if (rr < my_hi) {
+        const int64_t r = static_cast<int64_t>(my_base + rr);
+        const uint8_t* p_row = rx_qh + r * V9_ROW_Q6_BYTES;
+        const Vec<__nv_bfloat16, 8> tv = hier_v9_q6_coal_v2_rx_sum(
+            p_row, s_q6_pk[warp], warp, lane, qlo[t], qhi_sc[t], island);
+        st_cg_16(&dst_out[r * V9_UNITS + u], tv);
+        if (rr == my_hi - 1) {
+          __syncthreads();
+          if (tid == 0) {
+            st_rel(&ph->v9_coal_ag[p][b].v, gen);
+          }
+        }
+        float xf[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) xf[e] = up(tv.d[e]);
+        hier_v9_epilogue(post_mix, comb_mix, pre_mix, residual, norm_weight,
+                         streams, layer_input, aux, r, u, norm_eps, xf, s_sums);
+      }
+    }
+  }
+
+  if (tid == 0) {
+    if (spin_eq(&lh->v9_coal_ag[p][b].v, gen, spin_cycles)) aborted = 1;
+  }
+  __syncthreads();
+  if (aborted) {
+    record_err(mhh, rank, gen);
+    advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
+    return;
+  }
+
+  const Vec<__nv_bfloat16, 8>* src_out =
+      reinterpret_cast<const Vec<__nv_bfloat16, 8>*>(
+          local_ipc + ipc_h1_base +
+          static_cast<int64_t>(2 + p) * ipc_slot_bytes);
+  for (int t = pt_lo; t < pt_hi; ++t) {
+    const int64_t r = static_cast<int64_t>(pt_base + t);
+    const Vec<__nv_bfloat16, 8> tv = src_out[r * V9_UNITS + u];
+    float xf[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) xf[e] = up(tv.d[e]);
+    hier_v9_epilogue(post_mix, comb_mix, pre_mix, residual, norm_weight,
+                     streams, layer_input, aux, r, u, norm_eps, xf, s_sums);
+  }
+  advance_seq_v9(seq_h12, b, nb, tid, gen, seq_len);
+}
+// <<< HIER_V9_COAL_V2:kernels END
 }  // namespace hiernv12
 
 int64_t err_offset() {
@@ -5855,6 +6832,382 @@ void launch_h2_pipelined(at::Tensor inp, at::Tensor out,
   CUDA_CHECK(cudaGetLastError());
 }
 // <<< H2_INT6_PATCH:launch_h2 END
+// >>> V090_H2_ENGRAM_BCAST:launch v1 BEGIN
+// =========================================================================
+// Track W4: H2_INT6 fast launcher (no BF16 roundtrip) + unidirectional
+// Engram 1-to-3 HierNv12 BF16 broadcast launcher.  0 B extra VRAM.
+// =========================================================================
+void launch_h2_int6_fast_pipelined(
+    at::Tensor inp, at::Tensor out,
+    at::Tensor my_slice_buf, at::Tensor peer_slice_buf,
+    int64_t local_ipc, int64_t peer_ipc,
+    int64_t my_host_ptr, int64_t peer_host_ptr,
+    int64_t my_host_dev, int64_t peer_host_dev,
+    at::Tensor seq_h2, int64_t rank,
+    int64_t host_gen, int64_t split_pct, int64_t nchunks,
+    int64_t ipc_h1_base, int64_t ipc_slot_bytes,
+    int64_t dma_base_off, int64_t dma_slot_bytes,
+    int64_t blocks, int64_t spin_cycles,
+    int64_t h2d_stream_raw, int64_t ev_rs_raw, int64_t ev_h2d_raw,
+    int64_t use_int8, int64_t use_fast) {
+  const int64_t nbytes = inp.numel() * inp.element_size();
+  const int64_t nunits = nbytes / 16;
+  int64_t split_u = (nunits * split_pct) / 100;
+  if ((use_int8 == 1 || use_int8 == 2) && inp.scalar_type() == at::kBFloat16 && (nunits & 31) == 0) {
+    split_u &= ~int64_t(31);
+  }
+  if (split_u < 1) split_u = 1;
+  if (split_u >= nunits) split_u = nunits - 1;
+  const int is_ch0 = static_cast<int>(rank & 1);
+  const int64_t my_len_u = is_ch0 ? split_u : (nunits - split_u);
+  const int64_t my_len_bytes = my_len_u * 16;
+  const int64_t send_len_bytes = (nunits - my_len_u) * 16;
+  const int64_t q6_len_bytes = (my_len_u >> 5) * 208;
+  const int64_t max_len_u = (split_u > (nunits - split_u)) ? split_u : (nunits - split_u);
+  const int64_t max_len_bytes = max_len_u * 16;
+  const int64_t max_q6_bytes = (max_len_u >> 5) * 208;
+  const int64_t my_slice_cap = static_cast<int64_t>(my_slice_buf.numel()) * my_slice_buf.element_size();
+  const int64_t peer_slice_cap = static_cast<int64_t>(peer_slice_buf.numel()) * peer_slice_buf.element_size();
+  const bool int6_active = (use_int8 == 2) && (use_fast != 0) &&
+      (inp.scalar_type() == at::kBFloat16) &&
+      ((nunits & 31) == 0) && (split_u >= 32) && ((nunits - split_u) >= 32) &&
+      ((max_len_bytes + max_q6_bytes) <= my_slice_cap) &&
+      (max_q6_bytes <= dma_slot_bytes);
+  if (!int6_active) {
+    launch_h2_pipelined(
+        inp, out, my_slice_buf, peer_slice_buf,
+        local_ipc, peer_ipc, my_host_ptr, peer_host_ptr,
+        my_host_dev, peer_host_dev, seq_h2, rank,
+        host_gen, split_pct, nchunks, ipc_h1_base, ipc_slot_bytes,
+        dma_base_off, dma_slot_bytes, blocks, spin_cycles,
+        h2d_stream_raw, ev_rs_raw, ev_h2d_raw, use_int8);
+    return;
+  }
+  TORCH_CHECK(my_len_bytes <= ipc_slot_bytes && send_len_bytes <= ipc_slot_bytes,
+              "HierNv12 H2_INT6 fast slice exceeds ipc_slot_bytes: ",
+              my_len_bytes, "/", send_len_bytes, " vs ", ipc_slot_bytes);
+  TORCH_CHECK(my_len_bytes <= my_slice_cap && my_len_bytes <= peer_slice_cap &&
+              my_len_bytes <= dma_slot_bytes,
+              "HierNv12 H2_INT6 fast slice exceeds slice/dma cap: ", my_len_bytes);
+  const int64_t xfer_bytes = q6_len_bytes;
+  const int64_t dma_off = dma_base_off + (is_ch0 ? 0 : dma_slot_bytes);
+  int K = static_cast<int>(nchunks);
+  if (K < 1) K = 1;
+  if (K > hiernv12::MAX_CHUNKS) K = hiernv12::MAX_CHUNKS;
+  int nb = static_cast<int>(blocks);
+  if (nb < 1) nb = 1;
+  if (nb > hiernv12::MAX_BLOCKS) nb = hiernv12::MAX_BLOCKS;
+
+  cudaStream_t stream_d2h = c10::cuda::getCurrentCUDAStream().stream();
+  cudaStream_t stream_h2d = reinterpret_cast<cudaStream_t>(h2d_stream_raw);
+  cudaEvent_t ev_rs = reinterpret_cast<cudaEvent_t>(ev_rs_raw);
+  cudaEvent_t ev_h2d = reinterpret_cast<cudaEvent_t>(ev_h2d_raw);
+
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  CUDA_CHECK(cudaStreamIsCapturing(stream_d2h, &cap_status));
+  const bool use_memop = (cap_status == cudaStreamCaptureStatusNone) && (host_gen > 0);
+
+  hiernv12::hier_nv12_rs_int6_fast<<<nb, 1024, 0, stream_d2h>>>(
+      reinterpret_cast<const hiernv12::Vec<__nv_bfloat16, 8>*>(inp.data_ptr()),
+      reinterpret_cast<hiernv12::Vec<__nv_bfloat16, 8>*>(my_slice_buf.data_ptr()),
+      reinterpret_cast<uint8_t*>(local_ipc),
+      reinterpret_cast<uint8_t*>(peer_ipc),
+      reinterpret_cast<uint8_t*>(my_host_dev),
+      reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+      static_cast<int>(rank), nunits, split_u, ipc_h1_base, ipc_slot_bytes,
+      static_cast<unsigned long long>(spin_cycles));
+  CUDA_CHECK(cudaEventRecord(ev_rs, stream_d2h));
+  CUDA_CHECK(cudaStreamWaitEvent(stream_h2d, ev_rs, 0));
+
+  uint8_t* my_h = reinterpret_cast<uint8_t*>(my_host_ptr) + dma_off;
+  const uint8_t* peer_h = reinterpret_cast<const uint8_t*>(peer_host_ptr) + dma_off;
+  const uint8_t* my_d = reinterpret_cast<const uint8_t*>(my_slice_buf.data_ptr()) + my_len_bytes;
+  uint8_t* peer_d = reinterpret_cast<uint8_t*>(peer_slice_buf.data_ptr());
+
+  if (use_memop) {
+    const uint32_t mgen = static_cast<uint32_t>(host_gen);
+    const int mp = static_cast<int>(mgen & 1u);
+    auto* mhh = reinterpret_cast<hiernv12::HostHeader*>(my_host_dev);
+    auto* phh = reinterpret_cast<hiernv12::HostHeader*>(peer_host_dev);
+    for (int c = 0; c < K; ++c) {
+      int64_t off_b = (c == 0) ? 0 : (((xfer_bytes * c) / K + 127) & ~int64_t(127));
+      int64_t end_b = (c == K - 1) ? xfer_bytes : (((xfer_bytes * (c + 1)) / K + 127) & ~int64_t(127));
+      if (off_b > xfer_bytes) off_b = xfer_bytes;
+      if (end_b > xfer_bytes) end_b = xfer_bytes;
+      const size_t len_b = (end_b > off_b) ? static_cast<size_t>(end_b - off_b) : 0;
+      CUdeviceptr my_arr = reinterpret_cast<CUdeviceptr>(
+          is_ch0 ? &mhh->memop_arr_ch0[mp][c].v : &mhh->memop_arr_ch1[mp][c].v);
+      CUdeviceptr peer_arr = reinterpret_cast<CUdeviceptr>(
+          is_ch0 ? &phh->memop_arr_ch0[mp][c].v : &phh->memop_arr_ch1[mp][c].v);
+      if (len_b > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(my_h + off_b, my_d + off_b, len_b,
+                                   cudaMemcpyDeviceToHost, stream_d2h));
+      }
+      CU_CHECK(cuStreamWriteValue32((CUstream)stream_d2h, my_arr, mgen, CU_STREAM_WRITE_VALUE_DEFAULT));
+      CU_CHECK(cuStreamWaitValue32((CUstream)stream_h2d, peer_arr, mgen, CU_STREAM_WAIT_VALUE_EQ));
+      if (len_b > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(peer_d + off_b, peer_h + off_b, len_b,
+                                   cudaMemcpyHostToDevice, stream_h2d));
+      }
+      if (c == K - 1) {
+        CUdeviceptr my_done = reinterpret_cast<CUdeviceptr>(
+            is_ch0 ? &mhh->memop_done_ch0[mp][c].v : &mhh->memop_done_ch1[mp][c].v);
+        CU_CHECK(cuStreamWriteValue32((CUstream)stream_h2d, my_done, mgen, CU_STREAM_WRITE_VALUE_DEFAULT));
+      }
+    }
+    CUdeviceptr peer_done = reinterpret_cast<CUdeviceptr>(
+        is_ch0 ? &phh->memop_done_ch0[mp][K - 1].v : &phh->memop_done_ch1[mp][K - 1].v);
+    CU_CHECK(cuStreamWaitValue32((CUstream)stream_d2h, peer_done, mgen, CU_STREAM_WAIT_VALUE_EQ));
+  } else {
+    for (int c = 0; c < K; ++c) {
+      int64_t off_b = (c == 0) ? 0 : (((xfer_bytes * c) / K + 127) & ~int64_t(127));
+      int64_t end_b = (c == K - 1) ? xfer_bytes : (((xfer_bytes * (c + 1)) / K + 127) & ~int64_t(127));
+      if (off_b > xfer_bytes) off_b = xfer_bytes;
+      if (end_b > xfer_bytes) end_b = xfer_bytes;
+      const size_t len_b = (end_b > off_b) ? static_cast<size_t>(end_b - off_b) : 0;
+      if (len_b > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(my_h + off_b, my_d + off_b, len_b,
+                                   cudaMemcpyDeviceToHost, stream_d2h));
+      }
+      hiernv12::pipe_signal_arr<<<1, 32, 0, stream_d2h>>>(
+          reinterpret_cast<uint8_t*>(my_host_dev),
+          reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+          static_cast<int>(rank), c);
+      hiernv12::pipe_wait_arr<<<1, 32, 0, stream_h2d>>>(
+          reinterpret_cast<uint8_t*>(my_host_dev),
+          reinterpret_cast<uint8_t*>(peer_host_dev),
+          reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+          static_cast<int>(rank), c, static_cast<unsigned long long>(spin_cycles));
+      if (len_b > 0) {
+        CUDA_CHECK(cudaMemcpyAsync(peer_d + off_b, peer_h + off_b, len_b,
+                                   cudaMemcpyHostToDevice, stream_h2d));
+      }
+      if (c == K - 1) {
+        hiernv12::pipe_signal_done<<<1, 32, 0, stream_h2d>>>(
+            reinterpret_cast<uint8_t*>(my_host_dev),
+            reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+            static_cast<int>(rank), c);
+      }
+    }
+    hiernv12::pipe_wait_done<<<1, 32, 0, stream_d2h>>>(
+        reinterpret_cast<uint8_t*>(my_host_dev),
+        reinterpret_cast<uint8_t*>(peer_host_dev),
+        reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+        static_cast<int>(rank), K - 1,
+        static_cast<unsigned long long>(spin_cycles));
+  }
+  CUDA_CHECK(cudaEventRecord(ev_h2d, stream_h2d));
+  CUDA_CHECK(cudaStreamWaitEvent(stream_d2h, ev_h2d, 0));
+
+  hiernv12::hier_nv12_add_ag_int6_fast<<<nb, 1024, 0, stream_d2h>>>(
+      reinterpret_cast<const uint8_t*>(my_slice_buf.data_ptr()),
+      reinterpret_cast<const uint8_t*>(peer_slice_buf.data_ptr()),
+      reinterpret_cast<hiernv12::Vec<__nv_bfloat16, 8>*>(out.data_ptr()),
+      reinterpret_cast<uint8_t*>(local_ipc),
+      reinterpret_cast<uint8_t*>(peer_ipc),
+      reinterpret_cast<uint8_t*>(my_host_dev),
+      reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+      static_cast<int>(rank), nunits, split_u, ipc_h1_base, ipc_slot_bytes,
+      static_cast<unsigned long long>(spin_cycles));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_hier_bcast_bf16(
+    at::Tensor inp, at::Tensor out,
+    int64_t local_ipc, int64_t peer_ipc,
+    int64_t my_host_ptr, int64_t peer_host_ptr,
+    int64_t my_host_dev, int64_t peer_host_dev,
+    at::Tensor seq_h2, int64_t rank, int64_t src_rank,
+    int64_t host_gen, int64_t split_pct, int64_t nchunks,
+    int64_t ipc_h1_base, int64_t ipc_slot_bytes,
+    int64_t dma_base_off, int64_t dma_slot_bytes,
+    int64_t blocks, int64_t spin_cycles,
+    int64_t h2d_stream_raw, int64_t ev_rs_raw, int64_t ev_h2d_raw) {
+  TORCH_CHECK(inp.is_cuda() && out.is_cuda(), "launch_hier_bcast_bf16 needs CUDA tensors");
+  TORCH_CHECK(inp.is_contiguous() && out.is_contiguous(),
+              "launch_hier_bcast_bf16 needs contiguous tensors");
+  TORCH_CHECK(inp.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16,
+              "launch_hier_bcast_bf16 is BF16 only");
+  TORCH_CHECK(inp.numel() == out.numel(), "launch_hier_bcast_bf16 shape mismatch");
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(inp.data_ptr()) & 15) == 0 &&
+              (reinterpret_cast<uintptr_t>(out.data_ptr()) & 15) == 0,
+              "launch_hier_bcast_bf16 needs 16-byte aligned tensors");
+  TORCH_CHECK(rank >= 0 && rank < 4 && src_rank >= 0 && src_rank < 4,
+              "launch_hier_bcast_bf16 rank out of range");
+  TORCH_CHECK(seq_h2.numel() >= hiernv12::MAX_BLOCKS,
+              "launch_hier_bcast_bf16 seq_h2 too small");
+  const int64_t nbytes = inp.numel() * inp.element_size();
+  TORCH_CHECK(nbytes >= 1024 && (nbytes % 16) == 0,
+              "launch_hier_bcast_bf16 needs nbytes >= 1024 and 16 B aligned, got ", nbytes);
+  const int64_t nunits = nbytes / 16;
+  int64_t split_u = (nunits * split_pct) / 100;
+  split_u &= ~int64_t(31);
+  TORCH_CHECK(split_u >= 32 && (nunits - split_u) >= 32,
+              "launch_hier_bcast_bf16 split too small: ", split_u, "/", nunits);
+  const int is_ch0 = static_cast<int>(rank & 1);
+  const int64_t my_off = is_ch0 ? 0 : split_u;
+  const int64_t my_len_u = is_ch0 ? split_u : (nunits - split_u);
+  const int64_t max_len_u = (split_u > (nunits - split_u)) ? split_u : (nunits - split_u);
+  const int64_t max_len_bytes = max_len_u * 16;
+  TORCH_CHECK(max_len_bytes <= ipc_slot_bytes,
+              "launch_hier_bcast_bf16 half exceeds ipc_slot_bytes: ", max_len_bytes);
+  TORCH_CHECK(max_len_bytes <= dma_slot_bytes,
+              "launch_hier_bcast_bf16 half exceeds dma_slot_bytes: ", max_len_bytes);
+  const int64_t xfer_bytes = my_len_u * 16;
+  const int64_t dma_off = dma_base_off + (is_ch0 ? 0 : dma_slot_bytes);
+  int K = static_cast<int>(nchunks);
+  if (K < 1) K = 1;
+  if (K > hiernv12::MAX_CHUNKS) K = hiernv12::MAX_CHUNKS;
+  int nb = static_cast<int>(blocks);
+  if (nb < 1) nb = 1;
+  if (nb > hiernv12::MAX_BLOCKS) nb = hiernv12::MAX_BLOCKS;
+
+  cudaStream_t stream_d2h = c10::cuda::getCurrentCUDAStream().stream();
+  cudaStream_t stream_h2d = reinterpret_cast<cudaStream_t>(h2d_stream_raw);
+  cudaEvent_t ev_rs = reinterpret_cast<cudaEvent_t>(ev_rs_raw);
+  cudaEvent_t ev_h2d = reinterpret_cast<cudaEvent_t>(ev_h2d_raw);
+  cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+  CUDA_CHECK(cudaStreamIsCapturing(stream_d2h, &cap_status));
+  const bool use_memop = (cap_status == cudaStreamCaptureStatusNone) && (host_gen > 0);
+
+  hiernv12::hier_nv12_bcast_stage1<<<nb, 1024, 0, stream_d2h>>>(
+      reinterpret_cast<const hiernv12::Vec<__nv_bfloat16, 8>*>(inp.data_ptr()),
+      reinterpret_cast<hiernv12::Vec<__nv_bfloat16, 8>*>(out.data_ptr()),
+      reinterpret_cast<uint8_t*>(local_ipc),
+      reinterpret_cast<uint8_t*>(peer_ipc),
+      reinterpret_cast<uint8_t*>(my_host_dev),
+      reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+      static_cast<int>(rank), static_cast<int>(src_rank),
+      nunits, split_u, ipc_h1_base, ipc_slot_bytes,
+      static_cast<unsigned long long>(spin_cycles));
+  CUDA_CHECK(cudaEventRecord(ev_rs, stream_d2h));
+  CUDA_CHECK(cudaStreamWaitEvent(stream_h2d, ev_rs, 0));
+
+  uint8_t* my_h = reinterpret_cast<uint8_t*>(my_host_ptr) + dma_off;
+  const uint8_t* peer_h = reinterpret_cast<const uint8_t*>(peer_host_ptr) + dma_off;
+  const int island = static_cast<int>(rank >> 1);
+  const int src_island = static_cast<int>(src_rank >> 1);
+  const bool is_src_island = (island == src_island);
+
+  if (is_src_island) {
+    // Source island: push its owned half to host (D2H only, ZERO H2D).
+    const at::Tensor& src_t = (rank == src_rank) ? inp : out;
+    const uint8_t* my_src_d = reinterpret_cast<const uint8_t*>(src_t.data_ptr()) + my_off * 16;
+    if (use_memop) {
+      const uint32_t mgen = static_cast<uint32_t>(host_gen);
+      const int mp = static_cast<int>(mgen & 1u);
+      auto* mhh = reinterpret_cast<hiernv12::HostHeader*>(my_host_dev);
+      auto* phh = reinterpret_cast<hiernv12::HostHeader*>(peer_host_dev);
+      for (int c = 0; c < K; ++c) {
+        int64_t off_b = (c == 0) ? 0 : (((xfer_bytes * c) / K + 127) & ~int64_t(127));
+        int64_t end_b = (c == K - 1) ? xfer_bytes : (((xfer_bytes * (c + 1)) / K + 127) & ~int64_t(127));
+        if (off_b > xfer_bytes) off_b = xfer_bytes;
+        if (end_b > xfer_bytes) end_b = xfer_bytes;
+        const size_t len_b = (end_b > off_b) ? static_cast<size_t>(end_b - off_b) : 0;
+        CUdeviceptr my_arr = reinterpret_cast<CUdeviceptr>(
+            is_ch0 ? &mhh->memop_arr_ch0[mp][c].v : &mhh->memop_arr_ch1[mp][c].v);
+        if (len_b > 0) {
+          CUDA_CHECK(cudaMemcpyAsync(my_h + off_b, my_src_d + off_b, len_b,
+                                     cudaMemcpyDeviceToHost, stream_d2h));
+        }
+        CU_CHECK(cuStreamWriteValue32((CUstream)stream_d2h, my_arr, mgen, CU_STREAM_WRITE_VALUE_DEFAULT));
+      }
+      CUdeviceptr peer_done = reinterpret_cast<CUdeviceptr>(
+          is_ch0 ? &phh->memop_done_ch0[mp][K - 1].v : &phh->memop_done_ch1[mp][K - 1].v);
+      CU_CHECK(cuStreamWaitValue32((CUstream)stream_d2h, peer_done, mgen, CU_STREAM_WAIT_VALUE_EQ));
+    } else {
+      for (int c = 0; c < K; ++c) {
+        int64_t off_b = (c == 0) ? 0 : (((xfer_bytes * c) / K + 127) & ~int64_t(127));
+        int64_t end_b = (c == K - 1) ? xfer_bytes : (((xfer_bytes * (c + 1)) / K + 127) & ~int64_t(127));
+        if (off_b > xfer_bytes) off_b = xfer_bytes;
+        if (end_b > xfer_bytes) end_b = xfer_bytes;
+        const size_t len_b = (end_b > off_b) ? static_cast<size_t>(end_b - off_b) : 0;
+        if (len_b > 0) {
+          CUDA_CHECK(cudaMemcpyAsync(my_h + off_b, my_src_d + off_b, len_b,
+                                     cudaMemcpyDeviceToHost, stream_d2h));
+        }
+        hiernv12::pipe_signal_arr<<<1, 32, 0, stream_d2h>>>(
+            reinterpret_cast<uint8_t*>(my_host_dev),
+            reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+            static_cast<int>(rank), c);
+      }
+      hiernv12::pipe_wait_done<<<1, 32, 0, stream_d2h>>>(
+          reinterpret_cast<uint8_t*>(my_host_dev),
+          reinterpret_cast<uint8_t*>(peer_host_dev),
+          reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+          static_cast<int>(rank), K - 1,
+          static_cast<unsigned long long>(spin_cycles));
+    }
+  } else {
+    // Receiver island: pull-only H2D (ZERO D2H from this island!).
+    uint8_t* out_my_d = reinterpret_cast<uint8_t*>(out.data_ptr()) + my_off * 16;
+    if (use_memop) {
+      const uint32_t mgen = static_cast<uint32_t>(host_gen);
+      const int mp = static_cast<int>(mgen & 1u);
+      auto* mhh = reinterpret_cast<hiernv12::HostHeader*>(my_host_dev);
+      auto* phh = reinterpret_cast<hiernv12::HostHeader*>(peer_host_dev);
+      for (int c = 0; c < K; ++c) {
+        int64_t off_b = (c == 0) ? 0 : (((xfer_bytes * c) / K + 127) & ~int64_t(127));
+        int64_t end_b = (c == K - 1) ? xfer_bytes : (((xfer_bytes * (c + 1)) / K + 127) & ~int64_t(127));
+        if (off_b > xfer_bytes) off_b = xfer_bytes;
+        if (end_b > xfer_bytes) end_b = xfer_bytes;
+        const size_t len_b = (end_b > off_b) ? static_cast<size_t>(end_b - off_b) : 0;
+        CUdeviceptr peer_arr = reinterpret_cast<CUdeviceptr>(
+            is_ch0 ? &phh->memop_arr_ch0[mp][c].v : &phh->memop_arr_ch1[mp][c].v);
+        CU_CHECK(cuStreamWaitValue32((CUstream)stream_h2d, peer_arr, mgen, CU_STREAM_WAIT_VALUE_EQ));
+        if (len_b > 0) {
+          CUDA_CHECK(cudaMemcpyAsync(out_my_d + off_b, peer_h + off_b, len_b,
+                                     cudaMemcpyHostToDevice, stream_h2d));
+        }
+        if (c == K - 1) {
+          CUdeviceptr my_done = reinterpret_cast<CUdeviceptr>(
+              is_ch0 ? &mhh->memop_done_ch0[mp][c].v : &mhh->memop_done_ch1[mp][c].v);
+          CU_CHECK(cuStreamWriteValue32((CUstream)stream_h2d, my_done, mgen, CU_STREAM_WRITE_VALUE_DEFAULT));
+        }
+      }
+    } else {
+      for (int c = 0; c < K; ++c) {
+        int64_t off_b = (c == 0) ? 0 : (((xfer_bytes * c) / K + 127) & ~int64_t(127));
+        int64_t end_b = (c == K - 1) ? xfer_bytes : (((xfer_bytes * (c + 1)) / K + 127) & ~int64_t(127));
+        if (off_b > xfer_bytes) off_b = xfer_bytes;
+        if (end_b > xfer_bytes) end_b = xfer_bytes;
+        const size_t len_b = (end_b > off_b) ? static_cast<size_t>(end_b - off_b) : 0;
+        hiernv12::pipe_wait_arr<<<1, 32, 0, stream_h2d>>>(
+            reinterpret_cast<uint8_t*>(my_host_dev),
+            reinterpret_cast<uint8_t*>(peer_host_dev),
+            reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+            static_cast<int>(rank), c,
+            static_cast<unsigned long long>(spin_cycles));
+        if (len_b > 0) {
+          CUDA_CHECK(cudaMemcpyAsync(out_my_d + off_b, peer_h + off_b, len_b,
+                                     cudaMemcpyHostToDevice, stream_h2d));
+        }
+        if (c == K - 1) {
+          hiernv12::pipe_signal_done<<<1, 32, 0, stream_h2d>>>(
+              reinterpret_cast<uint8_t*>(my_host_dev),
+              reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+              static_cast<int>(rank), c);
+        }
+      }
+    }
+  }
+  CUDA_CHECK(cudaEventRecord(ev_h2d, stream_h2d));
+  CUDA_CHECK(cudaStreamWaitEvent(stream_d2h, ev_h2d, 0));
+
+  hiernv12::hier_nv12_bcast_stage3<<<nb, 1024, 0, stream_d2h>>>(
+      reinterpret_cast<const hiernv12::Vec<__nv_bfloat16, 8>*>(inp.data_ptr()),
+      reinterpret_cast<hiernv12::Vec<__nv_bfloat16, 8>*>(out.data_ptr()),
+      reinterpret_cast<uint8_t*>(local_ipc),
+      reinterpret_cast<uint8_t*>(peer_ipc),
+      reinterpret_cast<uint8_t*>(my_host_dev),
+      reinterpret_cast<uint32_t*>(seq_h2.data_ptr()),
+      static_cast<int>(rank), static_cast<int>(src_rank),
+      nunits, split_u, ipc_h1_base, ipc_slot_bytes,
+      static_cast<unsigned long long>(spin_cycles));
+  CUDA_CHECK(cudaGetLastError());
+}
+
+// <<< V090_H2_ENGRAM_BCAST:launch v1 END
 
 // -------------------------------------------------------------------------
 // Track A launchers: HierNv12-RS + HierNv12-AG-INT8 (see the kernels above).
@@ -6197,7 +7550,9 @@ void hier_v9_launch(const void* sublayer, const void* route_w,
                     int64_t peer_host_dev, const void* seq_h12, int rank,
                     int64_t ipc_h1_base, int64_t ipc_slot_bytes,
                     int64_t h1_base_off, int64_t h1_slot_bytes,
-                    double norm_eps, int64_t spin_cycles) {
+                    double norm_eps, int64_t spin_cycles,
+                    int64_t seq_numel) {
+  const int seq_len = hiernv12::hier_v9_cap_seq_len(seq_numel);
   TORCH_CHECK(rows >= 1 && rows <= hiernv12::V9_CAPACITY,
               "hier v9 rows out of range: ", rows);
   TORCH_CHECK((reinterpret_cast<uintptr_t>(sublayer) & 15) == 0 &&
@@ -6279,32 +7634,37 @@ void hier_v9_launch(const void* sublayer, const void* route_w,
         sl, rw, sh, res, post, comb, pre, nw, strm, lin, ax, lipc, pipc, mh, ph,
         seq, rank, ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes,
         static_cast<float>(norm_eps),
-        static_cast<unsigned long long>(spin_cycles), static_cast<int>(rows));
+        static_cast<unsigned long long>(spin_cycles), static_cast<int>(rows),
+        seq_len);
   } else if constexpr (kQMode == 2) {
     hiernv12::hier_v9_h1_int6_post_collapse<kFinalize><<<nb, hiernv12::V9_UNITS, 0, stream>>>(
         sl, rw, sh, res, post, comb, pre, nw, strm, lin, ax, lipc, pipc, mh, ph,
         seq, rank, ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes,
         static_cast<float>(norm_eps),
-        static_cast<unsigned long long>(spin_cycles), static_cast<int>(rows));
+        static_cast<unsigned long long>(spin_cycles), static_cast<int>(rows),
+        seq_len);
   } else if constexpr (kQMode == 3) {
     hiernv12::hier_v9_h1_fp4_post_collapse<kFinalize><<<nb, hiernv12::V9_UNITS, 0, stream>>>(
         sl, rw, sh, res, post, comb, pre, nw, strm, lin, ax, lipc, pipc, mh, ph,
         seq, rank, ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes,
         static_cast<float>(norm_eps),
-        static_cast<unsigned long long>(spin_cycles), static_cast<int>(rows));
+        static_cast<unsigned long long>(spin_cycles), static_cast<int>(rows),
+        seq_len);
 // >>> HIER_V9_COAL:launch_branches BEGIN
   } else if constexpr (kQMode == 4) {
     hiernv12::hier_v9_h1_int6_coal_post_collapse<kFinalize><<<nb, hiernv12::V9_UNITS, 0, stream>>>(
         sl, rw, sh, res, post, comb, pre, nw, strm, lin, ax, lipc, pipc, mh, ph,
         seq, rank, ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes,
         static_cast<float>(norm_eps),
-        static_cast<unsigned long long>(spin_cycles), static_cast<int>(rows));
+        static_cast<unsigned long long>(spin_cycles), static_cast<int>(rows),
+        seq_len);
   } else if constexpr (kQMode == 5) {
     hiernv12::hier_v9_h1_int6_t2_post_collapse<kFinalize><<<nb, hiernv12::V9_UNITS, 0, stream>>>(
         sl, rw, sh, res, post, comb, pre, nw, strm, lin, ax, lipc, pipc, mh, ph,
         seq, rank, ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes,
         static_cast<float>(norm_eps),
-        static_cast<unsigned long long>(spin_cycles), static_cast<int>(rows));
+        static_cast<unsigned long long>(spin_cycles), static_cast<int>(rows),
+        seq_len);
 // <<< HIER_V9_COAL:launch_branches END
   } else {
     hiernv12::hier_v9_flat_post_collapse<kFinalize>
@@ -6312,7 +7672,7 @@ void hier_v9_launch(const void* sublayer, const void* route_w,
         sl, rw, sh, res, post, comb, pre, nw, strm, lin, ax, lipc, pipc, mh, ph,
         seq, rank, ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes,
         static_cast<float>(norm_eps),
-        static_cast<unsigned long long>(spin_cycles));
+        static_cast<unsigned long long>(spin_cycles), seq_len);
   }
   CUDA_CHECK(cudaGetLastError());
 }
@@ -6344,7 +7704,7 @@ void launch_hier_v9_flat_post_collapse(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
 void launch_hier_v9_flat_finalize(
@@ -6376,7 +7736,7 @@ void launch_hier_v9_flat_finalize(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
 void launch_hier_v9_int8_post_collapse(
@@ -6404,7 +7764,7 @@ void launch_hier_v9_int8_post_collapse(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
 void launch_hier_v9_int8_finalize(
@@ -6436,7 +7796,7 @@ void launch_hier_v9_int8_finalize(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
 void launch_hier_v9_int6_post_collapse(
@@ -6462,7 +7822,7 @@ void launch_hier_v9_int6_post_collapse(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
 void launch_hier_v9_int6_finalize(
@@ -6492,7 +7852,7 @@ void launch_hier_v9_int6_finalize(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
 void launch_hier_v9_fp4_post_collapse(
@@ -6518,7 +7878,7 @@ void launch_hier_v9_fp4_post_collapse(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
 void launch_hier_v9_fp4_finalize(
@@ -6548,30 +7908,54 @@ void launch_hier_v9_fp4_finalize(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
+// >>> V090_TINY_AG:launch BEGIN
 void launch_ag_flat(at::Tensor inp, at::Tensor out,
                     int64_t local_ipc, int64_t peer_ipc,
                     int64_t host0_dev, int64_t host1_dev,
                     at::Tensor seq_ag_flat, int64_t rank,
                     int64_t ipc_ag_flat_base, int64_t host_ag_flat_base,
                     int64_t ag_flat_slot, int64_t spin_cycles) {
-  const int64_t nunits = (inp.numel() * inp.element_size()) / 16;
+  const int64_t nbytes = inp.numel() * inp.element_size();
+  TORCH_CHECK(nbytes > 0 && nbytes <= ag_flat_slot,
+              "launch_ag_flat: invalid nbytes ", nbytes,
+              " (ag_flat_slot=", ag_flat_slot, ")");
   auto stream = c10::cuda::getCurrentCUDAStream();
-  hiernv12::flat_ag_4<<<1, 512, 0, stream>>>(
-      reinterpret_cast<const uint4*>(inp.data_ptr()),
-      reinterpret_cast<uint4*>(out.data_ptr()),
-      reinterpret_cast<uint8_t*>(local_ipc),
-      reinterpret_cast<uint8_t*>(peer_ipc),
-      reinterpret_cast<uint8_t*>(host0_dev),
-      reinterpret_cast<uint8_t*>(host1_dev),
-      reinterpret_cast<uint32_t*>(seq_ag_flat.data_ptr()),
-      static_cast<int>(rank), nunits,
-      ipc_ag_flat_base, host_ag_flat_base, ag_flat_slot,
-      static_cast<unsigned long long>(spin_cycles));
+  const bool aligned16 =
+      (nbytes % 16 == 0) &&
+      ((reinterpret_cast<uintptr_t>(inp.data_ptr()) % 16) == 0) &&
+      ((reinterpret_cast<uintptr_t>(out.data_ptr()) % 16) == 0);
+  if (aligned16) {
+    const int64_t nunits = nbytes / 16;
+    hiernv12::flat_ag_4<<<1, 512, 0, stream>>>(
+        reinterpret_cast<const uint4*>(inp.data_ptr()),
+        reinterpret_cast<uint4*>(out.data_ptr()),
+        reinterpret_cast<uint8_t*>(local_ipc),
+        reinterpret_cast<uint8_t*>(peer_ipc),
+        reinterpret_cast<uint8_t*>(host0_dev),
+        reinterpret_cast<uint8_t*>(host1_dev),
+        reinterpret_cast<uint32_t*>(seq_ag_flat.data_ptr()),
+        static_cast<int>(rank), nunits,
+        ipc_ag_flat_base, host_ag_flat_base, ag_flat_slot,
+        static_cast<unsigned long long>(spin_cycles));
+  } else {
+    hiernv12::flat_ag_4_bytes<<<1, 256, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(inp.data_ptr()),
+        reinterpret_cast<uint8_t*>(out.data_ptr()),
+        reinterpret_cast<uint8_t*>(local_ipc),
+        reinterpret_cast<uint8_t*>(peer_ipc),
+        reinterpret_cast<uint8_t*>(host0_dev),
+        reinterpret_cast<uint8_t*>(host1_dev),
+        reinterpret_cast<uint32_t*>(seq_ag_flat.data_ptr()),
+        static_cast<int>(rank), nbytes,
+        ipc_ag_flat_base, host_ag_flat_base, ag_flat_slot,
+        static_cast<unsigned long long>(spin_cycles));
+  }
   CUDA_CHECK(cudaGetLastError());
 }
+// <<< V090_TINY_AG:launch END
 
 void launch_ag_dma(at::Tensor inp, at::Tensor out,
                    int64_t local_ipc, int64_t peer_ipc,
@@ -6761,7 +8145,8 @@ void launch_hier_v9_flat_int6_post_collapse(
       reinterpret_cast<uint8_t*>(my_host_dev), reinterpret_cast<uint8_t*>(peer_host_dev),
       reinterpret_cast<uint32_t*>(seq_h12.data_ptr()), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes,
-      static_cast<float>(norm_eps), static_cast<unsigned long long>(spin_cycles));
+      static_cast<float>(norm_eps), static_cast<unsigned long long>(spin_cycles),
+      hiernv12::hier_v9_cap_seq_len(seq_h12.numel()));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -6810,7 +8195,8 @@ void launch_hier_v9_flat_int6_finalize(
       reinterpret_cast<uint8_t*>(my_host_dev), reinterpret_cast<uint8_t*>(peer_host_dev),
       reinterpret_cast<uint32_t*>(seq_h12.data_ptr()), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes,
-      static_cast<float>(norm_eps), static_cast<unsigned long long>(spin_cycles));
+      static_cast<float>(norm_eps), static_cast<unsigned long long>(spin_cycles),
+      hiernv12::hier_v9_cap_seq_len(seq_h12.numel()));
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -6840,7 +8226,7 @@ void launch_v9_h1_int6_coal_post_collapse(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
 void launch_v9_h1_int6_coal_finalize_post_collapse(
@@ -6871,7 +8257,7 @@ void launch_v9_h1_int6_coal_finalize_post_collapse(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
 void launch_v9_h1_int6_t2_post_collapse(
@@ -6898,7 +8284,7 @@ void launch_v9_h1_int6_t2_post_collapse(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 
 void launch_v9_h1_int6_t2_finalize_post_collapse(
@@ -6929,9 +8315,151 @@ void launch_v9_h1_int6_t2_finalize_post_collapse(
       streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
       my_host_dev, peer_host_dev, seq_h12.data_ptr(), static_cast<int>(rank),
       ipc_h1_base, ipc_slot_bytes, h1_base_off, h1_slot_bytes, norm_eps,
-      spin_cycles);
+      spin_cycles, seq_h12.numel());
 }
 // <<< HIER_V9_COAL:launchers END
+// >>> HIER_V9_COAL_V2:launchers BEGIN
+template <bool kFinalize>
+void hier_v9_coal_v2_launch(
+    const void* sublayer, const void* route_w, const void* shared,
+    int64_t rows, const void* residual, const void* post_mix,
+    const void* comb_mix, int64_t pre_ptr, const void* norm_weight,
+    void* streams, void* layer_input, int64_t aux_ptr, int64_t local_ipc,
+    int64_t peer_ipc, int64_t my_host_dev, int64_t peer_host_dev,
+    const void* seq_h12, int64_t seq_numel, int rank,
+    int64_t ipc_h1_base, int64_t ipc_slot_bytes, int64_t h1_base_off,
+    int64_t h1_slot_bytes, double norm_eps, int64_t spin_cycles,
+    int64_t qpi_push, int64_t max_blocks) {
+  TORCH_CHECK(rows >= 1 && rows <= hiernv12::V9_CAPACITY,
+              "hier v9 coal v2 rows out of range: ", rows);
+  TORCH_CHECK(max_blocks >= 1 && max_blocks <= hiernv12::V9_COAL_MAX_BLOCKS,
+              "hier v9 coal v2 max_blocks out of range: ", max_blocks);
+  TORCH_CHECK(seq_numel >= max_blocks,
+              "hier v9 coal v2 seq_h12 too small: ", seq_numel,
+              " < max_blocks=", max_blocks);
+  TORCH_CHECK((reinterpret_cast<uintptr_t>(sublayer) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(route_w) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(shared) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(residual) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(post_mix) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(comb_mix) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(norm_weight) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(streams) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(layer_input) & 15) == 0 &&
+                  (reinterpret_cast<uintptr_t>(seq_h12) & 15) == 0,
+              "hier v9 coal v2 device pointers must be 16-byte aligned");
+  TORCH_CHECK(rows * hiernv12::V9_ROW_Q6_BYTES <= h1_slot_bytes,
+              "hier v9 coal v2 rows exceed h1_slot_bytes: ", rows);
+  TORCH_CHECK(rows * hiernv12::V9_ROW_BYTES <= ipc_slot_bytes,
+              "hier v9 coal v2 rows exceed ipc_slot_bytes: ", rows);
+  const int m_ch0 = static_cast<int>((rows + 1) / 2);
+  const int m_ch1 = static_cast<int>(rows) - m_ch0;
+  const int half = (m_ch0 > m_ch1) ? m_ch0 : m_ch1;
+  const int mb = static_cast<int>(max_blocks);
+  const int nb = (half < mb) ? half : mb;
+  TORCH_CHECK(nb > 0 &&
+                  ((half + nb - 1) / nb <= hiernv12::V9_MAX_PER_BLOCK),
+              "hier v9 coal v2 rows per CTA exceed V9_MAX_PER_BLOCK: ",
+              nb > 0 ? ((half + nb - 1) / nb) : 0);
+  const int seq_len = hiernv12::hier_v9_cap_seq_len(seq_numel);
+  auto stream = c10::cuda::getCurrentCUDAStream();
+  const auto* sl =
+      reinterpret_cast<const hiernv12::Vec<__nv_bfloat16, 8>*>(sublayer);
+  const auto* rw = reinterpret_cast<const float*>(route_w);
+  const auto* sh =
+      reinterpret_cast<const hiernv12::Vec<__nv_bfloat16, 8>*>(shared);
+  const auto* res =
+      reinterpret_cast<const hiernv12::Vec<__nv_bfloat16, 8>*>(residual);
+  const auto* post = reinterpret_cast<const float*>(post_mix);
+  const auto* comb = reinterpret_cast<const float*>(comb_mix);
+  const auto* pre = reinterpret_cast<const float*>(pre_ptr);
+  const auto* nw =
+      reinterpret_cast<const hiernv12::Vec<__nv_bfloat16, 8>*>(norm_weight);
+  auto* strm = reinterpret_cast<hiernv12::Vec<__nv_bfloat16, 8>*>(streams);
+  auto* lin =
+      reinterpret_cast<hiernv12::Vec<__nv_bfloat16, 8>*>(layer_input);
+  auto* ax = reinterpret_cast<hiernv12::Vec<__nv_bfloat16, 8>*>(aux_ptr);
+  auto* lipc = reinterpret_cast<uint8_t*>(local_ipc);
+  auto* pipc = reinterpret_cast<uint8_t*>(peer_ipc);
+  auto* mh = reinterpret_cast<uint8_t*>(my_host_dev);
+  auto* ph = reinterpret_cast<uint8_t*>(peer_host_dev);
+  auto* seq = reinterpret_cast<uint32_t*>(const_cast<void*>(seq_h12));
+  if (qpi_push != 0) {
+    hiernv12::hier_v9_h1_int6_coal_v2_post_collapse<kFinalize, true>
+        <<<nb, hiernv12::V9_UNITS, 0, stream>>>(
+            sl, rw, sh, res, post, comb, pre, nw, strm, lin, ax, lipc, pipc,
+            mh, ph, seq, rank, ipc_h1_base, ipc_slot_bytes, h1_base_off,
+            h1_slot_bytes, static_cast<float>(norm_eps),
+            static_cast<unsigned long long>(spin_cycles),
+            static_cast<int>(rows), seq_len);
+  } else {
+    hiernv12::hier_v9_h1_int6_coal_v2_post_collapse<kFinalize, false>
+        <<<nb, hiernv12::V9_UNITS, 0, stream>>>(
+            sl, rw, sh, res, post, comb, pre, nw, strm, lin, ax, lipc, pipc,
+            mh, ph, seq, rank, ipc_h1_base, ipc_slot_bytes, h1_base_off,
+            h1_slot_bytes, static_cast<float>(norm_eps),
+            static_cast<unsigned long long>(spin_cycles),
+            static_cast<int>(rows), seq_len);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_hier_v9_h1_int6_coal_v2_post_collapse(
+    at::Tensor x, at::Tensor residual, at::Tensor post_mix,
+    at::Tensor comb_mix, int64_t pre_ptr, at::Tensor norm_weight,
+    at::Tensor streams, at::Tensor layer_input, int64_t aux_ptr,
+    int64_t local_ipc, int64_t peer_ipc, int64_t my_host_dev,
+    int64_t peer_host_dev, at::Tensor seq_h12, int64_t rank,
+    int64_t ipc_h1_base, int64_t ipc_slot_bytes, int64_t h1_base_off,
+    int64_t h1_slot_bytes, double norm_eps, int64_t spin_cycles,
+    int64_t qpi_push, int64_t max_blocks) {
+  hier_v9_check_bf16_hidden(x, "hier v9 coal v2 x");
+  hier_v9_check_bf16_hidden(residual, "hier v9 coal v2 residual");
+  hier_v9_check_bf16_hidden(norm_weight, "hier v9 coal v2 norm_weight");
+  hier_v9_check_bf16_hidden(streams, "hier v9 coal v2 streams");
+  hier_v9_check_bf16_hidden(layer_input, "hier v9 coal v2 layer_input");
+  hier_v9_check_tensor(post_mix, "hier v9 coal v2 post_mix");
+  hier_v9_check_tensor(comb_mix, "hier v9 coal v2 comb_mix");
+  hier_v9_check_tensor(seq_h12, "hier v9 coal v2 seq_h12");
+  hier_v9_coal_v2_launch<false>(
+      x.data_ptr(), nullptr, nullptr, x.size(0), residual.data_ptr(),
+      post_mix.data_ptr(), comb_mix.data_ptr(), pre_ptr, norm_weight.data_ptr(),
+      streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
+      my_host_dev, peer_host_dev, seq_h12.data_ptr(), seq_h12.numel(),
+      static_cast<int>(rank), ipc_h1_base, ipc_slot_bytes, h1_base_off,
+      h1_slot_bytes, norm_eps, spin_cycles, qpi_push, max_blocks);
+}
+
+void launch_hier_v9_h1_int6_coal_v2_finalize(
+    at::Tensor routes, at::Tensor route_weights, at::Tensor shared,
+    at::Tensor residual, at::Tensor post_mix, at::Tensor comb_mix,
+    int64_t pre_ptr, at::Tensor norm_weight, at::Tensor streams,
+    at::Tensor layer_input, int64_t aux_ptr, int64_t local_ipc,
+    int64_t peer_ipc, int64_t my_host_dev, int64_t peer_host_dev,
+    at::Tensor seq_h12, int64_t rank, int64_t ipc_h1_base,
+    int64_t ipc_slot_bytes, int64_t h1_base_off, int64_t h1_slot_bytes,
+    double norm_eps, int64_t spin_cycles, int64_t qpi_push,
+    int64_t max_blocks) {
+  hier_v9_check_bf16_hidden(routes, "hier v9 coal v2 routes");
+  hier_v9_check_tensor(route_weights, "hier v9 coal v2 route_weights");
+  hier_v9_check_bf16_hidden(shared, "hier v9 coal v2 shared");
+  hier_v9_check_bf16_hidden(residual, "hier v9 coal v2 residual");
+  hier_v9_check_bf16_hidden(norm_weight, "hier v9 coal v2 norm_weight");
+  hier_v9_check_bf16_hidden(streams, "hier v9 coal v2 streams");
+  hier_v9_check_bf16_hidden(layer_input, "hier v9 coal v2 layer_input");
+  hier_v9_check_tensor(post_mix, "hier v9 coal v2 post_mix");
+  hier_v9_check_tensor(comb_mix, "hier v9 coal v2 comb_mix");
+  hier_v9_check_tensor(seq_h12, "hier v9 coal v2 seq_h12");
+  hier_v9_coal_v2_launch<true>(
+      routes.data_ptr(), route_weights.data_ptr(), shared.data_ptr(),
+      shared.size(0), residual.data_ptr(), post_mix.data_ptr(),
+      comb_mix.data_ptr(), pre_ptr, norm_weight.data_ptr(),
+      streams.data_ptr(), layer_input.data_ptr(), aux_ptr, local_ipc, peer_ipc,
+      my_host_dev, peer_host_dev, seq_h12.data_ptr(), seq_h12.numel(),
+      static_cast<int>(rank), ipc_h1_base, ipc_slot_bytes, h1_base_off,
+      h1_slot_bytes, norm_eps, spin_cycles, qpi_push, max_blocks);
+}
+// <<< HIER_V9_COAL_V2:launchers END
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("err_offset", &err_offset);
   m.def("host_register", &host_register);
@@ -6952,6 +8480,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("launch_h1_int8_fd_v7", &launch_h1_int8_fd_v7);
   m.def("launch_h1_bf16_fd_v7", &launch_h1_bf16_fd_v7);
   m.def("launch_h2_pipelined", &launch_h2_pipelined);
+  // >>> V090_H2_ENGRAM_BCAST:pybind v1 BEGIN
+  m.def("launch_h2_int6_fast_pipelined", &launch_h2_int6_fast_pipelined);
+  m.def("launch_hier_bcast_bf16", &launch_hier_bcast_bf16);
+  // <<< V090_H2_ENGRAM_BCAST:pybind v1 END
   m.def("launch_hier_rs_pipelined", &launch_hier_rs_pipelined);
   m.def("launch_hier_ag_int8_pipelined", &launch_hier_ag_int8_pipelined);
   m.def("launch_ag_flat", &launch_ag_flat);
@@ -6985,6 +8517,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("launch_v9_h1_int6_t2_finalize_post_collapse",
         &launch_v9_h1_int6_t2_finalize_post_collapse);
   // <<< HIER_V9_COAL:pybind END
+  // >>> HIER_V9_COAL_V2:pybind BEGIN
+  m.def("launch_hier_v9_h1_int6_coal_v2_post_collapse",
+        &launch_hier_v9_h1_int6_coal_v2_post_collapse);
+  m.def("launch_hier_v9_h1_int6_coal_v2_finalize",
+        &launch_hier_v9_h1_int6_coal_v2_finalize);
+  // <<< HIER_V9_COAL_V2:pybind END
 }
 """
 
@@ -7230,6 +8768,37 @@ class HierNv12AmpereAdapter:
             _adapter_t2_min = _adapter_env_t2_min
         self.v9_int6_t2_min_rows = max(1, min(192, _adapter_t2_min))
         # <<< HIER_V9_COAL:adapter_env END
+        # >>> HIER_V9_COAL_V2:adapter_env BEGIN
+        self.v9_int6_coal_v2 = bool(
+            getattr(
+                comm,
+                "hier_v9_int6_coal_v2",
+                _v9_adapter_bool_env("VLLM_HIER_V9_INT6_COAL_V2", True),
+            )
+        )
+        self.v9_coal_qpi_push = bool(
+            getattr(
+                comm,
+                "hier_v9_coal_qpi_push",
+                _v9_adapter_bool_env("VLLM_HIER_V9_COAL_QPI_PUSH", False),
+            )
+        )
+        try:
+            _adapter_env_max_blocks = int(
+                os.environ.get("VLLM_HIER_V9_COAL_MAX_BLOCKS", "32")
+            )
+        except (TypeError, ValueError):
+            _adapter_env_max_blocks = 32
+        try:
+            _adapter_max_blocks = int(
+                getattr(comm, "hier_v9_coal_max_blocks", _adapter_env_max_blocks)
+            )
+        except (TypeError, ValueError):
+            _adapter_max_blocks = _adapter_env_max_blocks
+        if _adapter_max_blocks not in (32, 64):
+            _adapter_max_blocks = 64 if _adapter_max_blocks > 32 else 32
+        self.v9_coal_max_blocks = _adapter_max_blocks
+        # <<< HIER_V9_COAL_V2:adapter_env END
 
     # -- AmpereAllReduce's surface ----------------------------------------
     def supports(self, x: torch.Tensor) -> bool:
@@ -7588,6 +9157,38 @@ class HostShmAllreduce:
                 self.hier_v9_int6_t2_min_rows,
             )
             # <<< HIER_V9_COAL:init_env END
+            # >>> HIER_V9_COAL_V2:init_env BEGIN
+            self.hier_v9_int6_coal_v2 = _v9_coal_bool_env(
+                "VLLM_HIER_V9_INT6_COAL_V2", True
+            )
+            self.hier_v9_coal_qpi_push = _v9_coal_bool_env(
+                "VLLM_HIER_V9_COAL_QPI_PUSH", False
+            )
+            try:
+                _v9_coal_max_blocks = int(
+                    os.environ.get("VLLM_HIER_V9_COAL_MAX_BLOCKS", "32")
+                )
+            except (TypeError, ValueError):
+                _v9_coal_max_blocks = 32
+            if _v9_coal_max_blocks not in (32, 64):
+                _v9_coal_max_blocks = 64 if _v9_coal_max_blocks > 32 else 32
+            self.hier_v9_coal_max_blocks = _v9_coal_max_blocks
+            try:
+                _v9_coal_v2_min_rows = int(
+                    os.environ.get("VLLM_HIER_V9_COAL_V2_MIN_ROWS", "1")
+                )
+            except (TypeError, ValueError):
+                _v9_coal_v2_min_rows = 1
+            self.hier_v9_coal_v2_min_rows = max(1, _v9_coal_v2_min_rows)
+            logger.info_once(
+                "Host-shm all-reduce: HierNv12 v9 INT6 coal v2=%s qpi_push=%s "
+                "max_blocks=%d min_rows=%d",
+                self.hier_v9_int6_coal_v2,
+                self.hier_v9_coal_qpi_push,
+                self.hier_v9_coal_max_blocks,
+                self.hier_v9_coal_v2_min_rows,
+            )
+            # <<< HIER_V9_COAL_V2:init_env END
             # Track A: HierNv12-RS / HierNv12-AG-INT8 (prefill row shard).
             self.hier_rs_int8 = os.environ.get("VLLM_HIER_RS_INT8", "1") == "1"
             self.hier_rs_blocks = int(os.environ.get("VLLM_HIER_RS_BLOCKS", "32"))
@@ -8092,6 +9693,58 @@ class HostShmAllreduce:
                     else self.mod.launch_v9_h1_int6_coal_post_collapse
                 )
         # <<< HIER_V9_COAL:v9_coal_gate END
+        # >>> HIER_V9_COAL_V2:v9_coal_gate BEGIN
+        _coal_v2_active = False
+        _coal_v2_env = getattr(self, "hier_v9_int6_coal_v2", None)
+        if _coal_v2_env is None:
+            _raw_v2 = os.environ.get("VLLM_HIER_V9_INT6_COAL_V2")
+            _coal_v2_env = True if _raw_v2 is None else (
+                _raw_v2.strip().lower() in ("1", "true", "yes", "on")
+            )
+        _coal_v2_on = bool(_coal_v2_env)
+        _coal_v2_min_rows = getattr(self, "hier_v9_coal_v2_min_rows", None)
+        if _coal_v2_min_rows is None:
+            try:
+                _coal_v2_min_rows = int(
+                    os.environ.get("VLLM_HIER_V9_COAL_V2_MIN_ROWS", "1")
+                )
+            except (TypeError, ValueError):
+                _coal_v2_min_rows = 1
+        _coal_v2_min_rows = max(1, int(_coal_v2_min_rows))
+        _coal_prev_on = bool(getattr(self, "hier_v9_int6_coalesced", True))
+        _coal_prev_t2 = bool(getattr(self, "hier_v9_int6_coalesced_t2", False))
+        _coal_prev_t2_min = int(getattr(self, "hier_v9_int6_t2_min_rows", 128))
+        if (
+            family != 1
+            and not locals().get("_fd_active", False)
+            and (_coal_ar_dt == "int6" or (_coal_ar_dt == "fp4_moe" and not finalize))
+            and _coal_v2_on
+            and int(rows) >= _coal_v2_min_rows
+            and _coal_prev_on
+            and not (_coal_prev_t2 and int(rows) >= _coal_prev_t2_min)
+        ):
+            _coal_v2_active = True
+            launch = (
+                self.mod.launch_hier_v9_h1_int6_coal_v2_finalize
+                if finalize
+                else self.mod.launch_hier_v9_h1_int6_coal_v2_post_collapse
+            )
+            if getattr(self, "hier_v9_coal_qpi_push", None) is None:
+                _raw_push = os.environ.get("VLLM_HIER_V9_COAL_QPI_PUSH", "0")
+                self.hier_v9_coal_qpi_push = (
+                    _raw_push.strip().lower() in ("1", "true", "yes", "on")
+                )
+            if getattr(self, "hier_v9_coal_max_blocks", None) is None:
+                try:
+                    _mb_env = int(
+                        os.environ.get("VLLM_HIER_V9_COAL_MAX_BLOCKS", "32")
+                    )
+                except (TypeError, ValueError):
+                    _mb_env = 32
+                if _mb_env not in (32, 64):
+                    _mb_env = 64 if _mb_env > 32 else 32
+                self.hier_v9_coal_max_blocks = _mb_env
+        # <<< HIER_V9_COAL_V2:v9_coal_gate END
         tail = (
             residual,
             post,
@@ -8114,10 +9767,16 @@ class HostShmAllreduce:
             float(norm_eps),
             self.spin_cycles,
         )
+        _coal_v2_extra = ()
+        if locals().get("_coal_v2_active", False):
+            _coal_v2_extra = (
+                int(bool(getattr(self, "hier_v9_coal_qpi_push", False))),
+                int(getattr(self, "hier_v9_coal_max_blocks", 32)),
+            )
         if finalize:
-            launch(routes, route_weights, shared, *tail)
+            launch(routes, route_weights, shared, *tail, *_coal_v2_extra)
         else:
-            launch(x, *tail)
+            launch(x, *tail, *_coal_v2_extra)
         self.calls += 1
         if self.calls % self.check_every == 0:
             self._check_error_flags()
@@ -8515,38 +10174,165 @@ class HostShmAllreduce:
             else:
                 h2_int8 = 0
             # <<< H2_INT6_PATCH:call_h2 END
-            self.mod.launch_h2_pipelined(
-                src,
-                out,
-                self._hier_my_slice,
-                self._hier_peer_slice,
-                self._hier_local_ipc,
-                self._hier_peer_ipc,
-                self._hier_my_host_ptr,
-                self._hier_peer_host_ptr,
-                self._hier_my_host_dev,
-                self._hier_peer_host_dev,
-                self._hier_seq_h12,
-                self.rank,
-                self._hier_h2_host_gen,
-                self.hier_split_pct,
-                chunks,
-                self.hier_ipc_h1_base,
-                self.hier_ipc_slot_bytes,
-                self.hier_dma_base_off,
-                self.hier_dma_slot_bytes,
-                self.hier_h2_blocks,
-                self.spin_cycles,
-                self._hier_h2d_stream,
-                self._hier_ev_rs,
-                self._hier_ev_h2d,
-                h2_int8,
+            # >>> V090_H2_ENGRAM_BCAST:call_h2_fast v1 BEGIN
+            _h2_no_bf16_buf = (
+                os.environ.get("VLLM_HIER_AR_H2_INT6_NO_BF16_BUF", "0").strip()
+                == "1"
             )
+            if h2_int8 == 2 and _h2_no_bf16_buf:
+                self.mod.launch_h2_int6_fast_pipelined(
+                    src,
+                    out,
+                    self._hier_my_slice,
+                    self._hier_peer_slice,
+                    self._hier_local_ipc,
+                    self._hier_peer_ipc,
+                    self._hier_my_host_ptr,
+                    self._hier_peer_host_ptr,
+                    self._hier_my_host_dev,
+                    self._hier_peer_host_dev,
+                    self._hier_seq_h12,
+                    self.rank,
+                    self._hier_h2_host_gen,
+                    self.hier_split_pct,
+                    chunks,
+                    self.hier_ipc_h1_base,
+                    self.hier_ipc_slot_bytes,
+                    self.hier_dma_base_off,
+                    self.hier_dma_slot_bytes,
+                    self.hier_h2_blocks,
+                    self.spin_cycles,
+                    self._hier_h2d_stream,
+                    self._hier_ev_rs,
+                    self._hier_ev_h2d,
+                    h2_int8,
+                    1,
+                )
+            else:
+                self.mod.launch_h2_pipelined(
+                    src,
+                    out,
+                    self._hier_my_slice,
+                    self._hier_peer_slice,
+                    self._hier_local_ipc,
+                    self._hier_peer_ipc,
+                    self._hier_my_host_ptr,
+                    self._hier_peer_host_ptr,
+                    self._hier_my_host_dev,
+                    self._hier_peer_host_dev,
+                    self._hier_seq_h12,
+                    self.rank,
+                    self._hier_h2_host_gen,
+                    self.hier_split_pct,
+                    chunks,
+                    self.hier_ipc_h1_base,
+                    self.hier_ipc_slot_bytes,
+                    self.hier_dma_base_off,
+                    self.hier_dma_slot_bytes,
+                    self.hier_h2_blocks,
+                    self.spin_cycles,
+                    self._hier_h2d_stream,
+                    self._hier_ev_rs,
+                    self._hier_ev_h2d,
+                    h2_int8,
+                )
+            # <<< V090_H2_ENGRAM_BCAST:call_h2_fast v1 END
         self.calls += 1
         if self.calls % self.check_every == 0:
             self._check_error_flags()
         return out
 
+    # >>> V090_H2_ENGRAM_BCAST:bcast_methods v1 BEGIN
+    def should_host_bcast(self, inp: torch.Tensor, src_rank: int = 3) -> bool:
+        """Whether a BF16 1-to-3 broadcast rides HierNv12 host DMA.
+
+        Pure function of dtype/bytes/split/src_rank, so all four ranks agree
+        on the branch and the in-kernel handshakes can never split.
+        """
+        if self.disabled or not self._hier_mode or not inp.is_cuda:
+            return False
+        if inp.dtype != torch.bfloat16:
+            return False
+        if not (0 <= src_rank < 4):
+            return False
+        nbytes = inp.numel() * inp.element_size()
+        if nbytes <= self.hier_h1_max or nbytes < 1024:
+            return False
+        if nbytes > self.host_cap or (nbytes % 16) != 0:
+            return False
+        nunits = nbytes // 16
+        split_u = (nunits * int(self.hier_split_pct)) // 100
+        split_u &= ~31
+        if split_u < 32 or (nunits - split_u) < 32:
+            return False
+        max_half_bytes = max(split_u, nunits - split_u) * 16
+        if max_half_bytes > min(
+            self.hier_ipc_slot_bytes, self.hier_dma_slot_bytes
+        ):
+            return False
+        return True
+
+    def host_broadcast(
+        self,
+        inp: torch.Tensor,
+        src_rank: int,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Bit-exact 1-to-3 BF16 broadcast through HierNv12 host DMA.
+
+        Source island: NVLink split then unidirectional D2H chunks; receiver
+        island: unidirectional H2D chunks (zero bytes sent by receivers); then
+        dual-island NVLink finalize.  Reuses seq_h2, ipc slots 0..3, DMA slot p
+        and rs_ready/ag_ready: 0 B extra VRAM, CUDA-graph capturable.
+        """
+        if not inp.is_contiguous():
+            inp = inp.contiguous()
+        src = self._aligned(inp)
+        if out is None:
+            out = src
+        else:
+            assert (
+                out.is_cuda
+                and out.device == src.device
+                and out.is_contiguous()
+                and out.dtype is inp.dtype
+                and out.numel() == inp.numel()
+                and (out.data_ptr() % 16) == 0
+            ), "HostShmAllreduce.host_broadcast needs a CUDA contiguous same-shape out"
+        assert src.is_cuda and (src.data_ptr() % 16) == 0
+        assert 0 <= src_rank < 4
+        self._hier_h2_host_gen += 1
+        self.mod.launch_hier_bcast_bf16(
+            src,
+            out,
+            self._hier_local_ipc,
+            self._hier_peer_ipc,
+            self._hier_my_host_ptr,
+            self._hier_peer_host_ptr,
+            self._hier_my_host_dev,
+            self._hier_peer_host_dev,
+            self._hier_seq_h12,
+            self.rank,
+            int(src_rank),
+            self._hier_h2_host_gen,
+            self.hier_split_pct,
+            self.hier_h2_chunks,
+            self.hier_ipc_h1_base,
+            self.hier_ipc_slot_bytes,
+            self.hier_dma_base_off,
+            self.hier_dma_slot_bytes,
+            self.hier_h2_blocks,
+            self.spin_cycles,
+            self._hier_h2d_stream,
+            self._hier_ev_rs,
+            self._hier_ev_h2d,
+        )
+        self.calls += 1
+        if self.calls % self.check_every == 0:
+            self._check_error_flags()
+        return out
+
+    # <<< V090_H2_ENGRAM_BCAST:bcast_methods v1 END
     def should_host_rs(self, inp: torch.Tensor) -> bool:
         """Whether HierNv12-RS serves this `[4*S, H]` prefill activation.
 
@@ -8714,6 +10500,7 @@ class HostShmAllreduce:
         """
         return HierNv12PrefillDmaAdapter(self)
 
+    # >>> V090_TINY_AG:py_route BEGIN
     def should_host_ag(self, inp: torch.Tensor) -> bool:
         """Whether HierNv12 AllGather serves this rank-local shard."""
         if self.disabled or not self._hier_mode or not inp.is_cuda:
@@ -8721,6 +10508,11 @@ class HostShmAllreduce:
         if os.environ.get("VLLM_HIER_AG_DISABLE", "0") == "1":
             return False
         nbytes = inp.numel() * inp.element_size()
+        if (
+            0 < nbytes <= self.hier_ag_flat_max
+            and os.environ.get("VLLM_HIER_AG_TINY_BYTES", "1").strip() != "0"
+        ):
+            return True
         return 0 < nbytes <= self.hier_ag_max and (nbytes % 16 == 0)
 
     def host_all_gather(self, inp: torch.Tensor) -> torch.Tensor:
@@ -8728,10 +10520,13 @@ class HostShmAllreduce:
         Bit-exact byte copy, CUDA-graph capturable, zero host sync."""
         if not inp.is_contiguous():
             inp = inp.contiguous()
-        src = self._aligned(inp)
+        nbytes = inp.numel() * inp.element_size()
+        if nbytes > self.hier_ag_flat_max or (nbytes % 16) == 0:
+            src = self._aligned(inp)
+        else:
+            src = inp
         out = torch.empty((self.world_size,) + tuple(inp.shape),
                           dtype=inp.dtype, device=inp.device)
-        nbytes = inp.numel() * inp.element_size()
         if nbytes <= self.hier_ag_flat_max:
             self.mod.launch_ag_flat(
                 src, out,
@@ -8774,6 +10569,7 @@ class HostShmAllreduce:
         if self.calls % self.check_every == 0:
             self._check_error_flags()
         return out
+    # <<< V090_TINY_AG:py_route END
 
     # -- HierNv12 collective setup ----------------------------------------
     def _setup_hier(self) -> bool:
@@ -8907,12 +10703,12 @@ class HostShmAllreduce:
             self._hier_seq_flat = torch.zeros(4, dtype=torch.int32, device=self.device)
             self._hier_seq_flat_v7 = torch.zeros(4, dtype=torch.int32, device=self.device)
             self._hier_seq_flat_v8 = torch.zeros(16, dtype=torch.int32, device=self.device)
-            self._hier_seq_h12 = torch.zeros(MAX_BLOCKS, dtype=torch.int32, device=self.device)
+            self._hier_seq_h12 = torch.zeros(HIER_V9_COAL_MAX_BLOCKS, dtype=torch.int32, device=self.device)
             self._hier_seq_ag_flat = torch.zeros(4, dtype=torch.int32, device=self.device)
-            self._hier_seq_ag_dma = torch.zeros(MAX_BLOCKS, dtype=torch.int32, device=self.device)
+            self._hier_seq_ag_dma = torch.zeros(HIER_V9_COAL_MAX_BLOCKS, dtype=torch.int32, device=self.device)
             # >>> HIER_V9_EXT:ag_h1_seq BEGIN
             self._hier_seq_ag_h1 = torch.zeros(
-                MAX_BLOCKS, dtype=torch.int32, device=self.device
+                HIER_V9_COAL_MAX_BLOCKS, dtype=torch.int32, device=self.device
             )
             # <<< HIER_V9_EXT:ag_h1_seq END
             self._scratch: dict[tuple, torch.Tensor] = {}

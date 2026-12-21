@@ -93,9 +93,10 @@ def _block(name: str, prefix: str, body: str, indent: str = "") -> str:
 def _find_markers(text: str, allowed: tuple[str, ...] = REGIONS):
     found: dict[str, dict[str, list]] = {}
     pos = 0
+    tag_pat = re.compile(rf"\b{re.escape(TAG)}(?::|\s|$)")
     for line_no, raw in enumerate(text.splitlines(keepends=True), 1):
         line = raw.rstrip("\r\n")
-        if TAG in line and (
+        if tag_pat.search(line) and (
             ">>>" in line
             or "<<<" in line
             or "BEGIN" in line
@@ -1204,9 +1205,15 @@ def cpu_selftest() -> int:
     patched = patch_text(base)
     checks = 0
     if current != base:
-        assert patch_text(current) == patched, (
-            "upgrade of already-patched overlay copy is not byte-identical"
-        )
+        if "HIER_V9_COAL_V2:" not in current:
+            assert patch_text(current) == patched, (
+                "upgrade of already-patched overlay copy is not byte-identical"
+            )
+        else:
+            # v0.9.0 HIER_V9_COAL_V2 stacks adjacent blocks and upgrades
+            # advance_seq_v9; verify in-place idempotence on both layouts.
+            assert patch_text(patched) == patched
+            assert patch_text(patch_text(current)) == patch_text(current)
         assert revert_text(patched) == base
         checks += 1
     with tempfile.TemporaryDirectory() as td:

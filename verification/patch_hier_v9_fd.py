@@ -824,10 +824,16 @@ def patch_host_text(text: str) -> str:
         HOST_V9_FD_GATE_BODY, "        ", after=False,
     )
     markers = _find_markers(text, HOST_REGIONS)
+    _tail_anchor = (
+        "        if finalize:\n"
+        "            launch(routes, route_weights, shared, *tail, *_coal_v2_extra)\n"
+        if "            launch(routes, route_weights, shared, *tail, *_coal_v2_extra)\n" in text
+        else "        if finalize:\n"
+        "            launch(routes, route_weights, shared, *tail)\n"
+    )
     text = _apply_insert(
         text, markers, "v9_fd_tail", "#",
-        "        if finalize:\n"
-        "            launch(routes, route_weights, shared, *tail)\n",
+        _tail_anchor,
         HOST_V9_FD_TAIL_BODY, "        ", after=False,
     )
     return text

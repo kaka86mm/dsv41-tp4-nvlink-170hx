@@ -1,0 +1,720 @@
+{
+  "gpu": "NVIDIA CMP 170HX",
+  "kind": "splitk_wide",
+  "normal": {
+    "M112": {
+      "1280,8192": {
+        "base_cfg": 122,
+        "base_split": 3,
+        "base_us": 44.032,
+        "best_us": 30.72,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.4333,
+        "split": 1
+      },
+      "2048,5120": {
+        "base_cfg": 122,
+        "base_split": 3,
+        "base_us": 35.84,
+        "best_us": 31.744,
+        "cfg": 84,
+        "cos": 1.0,
+        "speedup": 1.129,
+        "split": 3
+      },
+      "5120,1792": {
+        "base_cfg": 124,
+        "base_split": 8,
+        "base_us": 28.672,
+        "best_us": 25.6,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.12,
+        "split": 8
+      },
+      "6144,6400": {
+        "base_cfg": 122,
+        "base_split": 5,
+        "base_us": 84.992,
+        "best_us": 64.512,
+        "cfg": 162,
+        "cos": 1.0,
+        "speedup": 1.3175,
+        "split": 5
+      }
+    },
+    "M128": {
+      "2048,5120": {
+        "base_cfg": 84,
+        "base_split": 3,
+        "base_us": 32.768,
+        "best_us": 27.648,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.1852,
+        "split": 3
+      },
+      "5120,1792": {
+        "base_cfg": 164,
+        "base_split": 8,
+        "base_us": 29.696,
+        "best_us": 26.624,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.1154,
+        "split": 8
+      },
+      "576,5120": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 25.6,
+        "best_us": 19.456,
+        "cfg": 164,
+        "cos": 1.0,
+        "speedup": 1.3158,
+        "split": 3
+      },
+      "6144,6400": {
+        "base_cfg": 162,
+        "base_split": 5,
+        "base_us": 67.584,
+        "best_us": 66.56,
+        "cfg": 164,
+        "cos": 1.0,
+        "speedup": 1.0154,
+        "split": 5
+      }
+    },
+    "M144": {
+      "1280,8192": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 37.888,
+        "best_us": 35.84,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0571,
+        "split": 1
+      },
+      "5120,1792": {
+        "base_cfg": 122,
+        "base_split": 8,
+        "base_us": 30.72,
+        "best_us": 29.696,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0345,
+        "split": 6
+      },
+      "576,5120": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 16.384,
+        "best_us": 14.336,
+        "cfg": 84,
+        "cos": 1.0,
+        "speedup": 1.1429,
+        "split": 1
+      },
+      "6144,6400": {
+        "base_cfg": 122,
+        "base_split": 2,
+        "base_us": 92.16,
+        "best_us": 90.112,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0227,
+        "split": 5
+      }
+    },
+    "M160": {
+      "1280,8192": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 37.888,
+        "best_us": 36.864,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0278,
+        "split": 1
+      },
+      "576,5120": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 15.36,
+        "best_us": 14.336,
+        "cfg": 84,
+        "cos": 1.0,
+        "speedup": 1.0714,
+        "split": 1
+      },
+      "6144,6400": {
+        "base_cfg": 122,
+        "base_split": 2,
+        "base_us": 93.184,
+        "best_us": 91.136,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0225,
+        "split": 5
+      }
+    },
+    "M176": {
+      "1280,8192": {
+        "base_cfg": 84,
+        "base_split": 1,
+        "base_us": 38.912,
+        "best_us": 36.864,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0556,
+        "split": 1
+      }
+    },
+    "M192": {
+      "1280,8192": {
+        "base_cfg": 84,
+        "base_split": 1,
+        "base_us": 38.912,
+        "best_us": 36.864,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0556,
+        "split": 1
+      }
+    },
+    "M72": {
+      "1280,8192": {
+        "base_cfg": 122,
+        "base_split": 3,
+        "base_us": 30.72,
+        "best_us": 28.672,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0714,
+        "split": 2
+      },
+      "5120,1792": {
+        "base_cfg": 122,
+        "base_split": 5,
+        "base_us": 37.888,
+        "best_us": 27.648,
+        "cfg": 164,
+        "cos": 1.0,
+        "speedup": 1.3704,
+        "split": 8
+      },
+      "6144,6400": {
+        "base_cfg": 122,
+        "base_split": 2,
+        "base_us": 62.464,
+        "best_us": 48.128,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.2979,
+        "split": 5
+      }
+    },
+    "M80": {
+      "1280,8192": {
+        "base_cfg": 122,
+        "base_split": 3,
+        "base_us": 30.72,
+        "best_us": 28.672,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0714,
+        "split": 2
+      }
+    },
+    "M96": {
+      "1280,8192": {
+        "base_cfg": 122,
+        "base_split": 3,
+        "base_us": 32.768,
+        "best_us": 28.672,
+        "cfg": 162,
+        "cos": 1.0,
+        "speedup": 1.1429,
+        "split": 2
+      }
+    }
+  },
+  "normal_rejected": {
+    "M112": {
+      "576,5120": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 25.6,
+        "best_us": 25.6,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      }
+    },
+    "M128": {
+      "1280,8192": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 30.72,
+        "best_us": 30.72,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      }
+    },
+    "M144": {
+      "2048,5120": {
+        "base_cfg": 124,
+        "base_split": 3,
+        "base_us": 31.744,
+        "best_us": 31.744,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 3
+      }
+    },
+    "M160": {
+      "2048,5120": {
+        "base_cfg": 124,
+        "base_split": 3,
+        "base_us": 32.768,
+        "best_us": 32.768,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 2
+      },
+      "5120,1792": {
+        "base_cfg": 122,
+        "base_split": 8,
+        "base_us": 30.72,
+        "best_us": 30.72,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 6
+      }
+    },
+    "M176": {
+      "2048,5120": {
+        "base_cfg": 84,
+        "base_split": 1,
+        "base_us": 33.792,
+        "best_us": 33.792,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 2
+      },
+      "5120,1792": {
+        "base_cfg": 84,
+        "base_split": 6,
+        "base_us": 36.864,
+        "best_us": 36.864,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 6
+      },
+      "576,5120": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 15.36,
+        "best_us": 15.36,
+        "cfg": 84,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      },
+      "6144,6400": {
+        "base_cfg": 122,
+        "base_split": 2,
+        "base_us": 94.208,
+        "best_us": 94.208,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 5
+      }
+    },
+    "M192": {
+      "2048,5120": {
+        "base_cfg": 84,
+        "base_split": 1,
+        "base_us": 33.792,
+        "best_us": 33.792,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      },
+      "5120,1792": {
+        "base_cfg": 84,
+        "base_split": 6,
+        "base_us": 36.864,
+        "best_us": 36.864,
+        "cfg": 84,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 6
+      },
+      "576,5120": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 15.36,
+        "best_us": 15.36,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      },
+      "6144,6400": {
+        "base_cfg": 122,
+        "base_split": 2,
+        "base_us": 96.256,
+        "best_us": 96.256,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 2
+      }
+    },
+    "M72": {
+      "2048,5120": {
+        "base_cfg": 124,
+        "base_split": 5,
+        "base_us": 29.696,
+        "best_us": 29.696,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 3
+      },
+      "576,5120": {
+        "base_cfg": 84,
+        "base_split": 1,
+        "base_us": 25.6,
+        "best_us": 25.6,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      }
+    },
+    "M80": {
+      "2048,5120": {
+        "base_cfg": 122,
+        "base_split": 3,
+        "base_us": 29.696,
+        "best_us": 29.696,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 3
+      },
+      "5120,1792": {
+        "base_cfg": 124,
+        "base_split": 8,
+        "base_us": 23.552,
+        "best_us": 23.552,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 8
+      },
+      "576,5120": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 25.6,
+        "best_us": 25.6,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      },
+      "6144,6400": {
+        "base_cfg": 122,
+        "base_split": 5,
+        "base_us": 48.128,
+        "best_us": 48.128,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 5
+      }
+    },
+    "M96": {
+      "2048,5120": {
+        "base_cfg": 122,
+        "base_split": 3,
+        "base_us": 30.72,
+        "best_us": 30.72,
+        "cfg": 84,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 3
+      },
+      "5120,1792": {
+        "base_cfg": 124,
+        "base_split": 8,
+        "base_us": 24.576,
+        "best_us": 24.576,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 8
+      },
+      "576,5120": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 25.6,
+        "best_us": 25.6,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      },
+      "6144,6400": {
+        "base_cfg": 122,
+        "base_split": 5,
+        "base_us": 50.176,
+        "best_us": 56.32,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 0.8909,
+        "split": 5
+      }
+    }
+  },
+  "sm_count": 128,
+  "split": {
+    "M80": {
+      "1280,12288": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 32.768,
+        "best_us": 29.696,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.1034,
+        "split": 1
+      }
+    },
+    "M96": {
+      "1280,12288": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 32.768,
+        "best_us": 29.696,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.1034,
+        "split": 1
+      }
+    }
+  },
+  "split_rejected": {
+    "M112": {
+      "1280,12288": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 33.792,
+        "best_us": 33.792,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      }
+    },
+    "M128": {
+      "1280,12288": {
+        "base_cfg": 82,
+        "base_split": 1,
+        "base_us": 33.792,
+        "best_us": 33.792,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      }
+    },
+    "M144": {
+      "1280,12288": {
+        "base_cfg": 122,
+        "base_split": 1,
+        "base_us": 38.912,
+        "best_us": 38.912,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      }
+    },
+    "M160": {
+      "1280,12288": {
+        "base_cfg": 122,
+        "base_split": 1,
+        "base_us": 38.912,
+        "best_us": 38.912,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      }
+    },
+    "M176": {
+      "1280,12288": {
+        "base_cfg": 122,
+        "base_split": 1,
+        "base_us": 39.936,
+        "best_us": 39.936,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      }
+    },
+    "M192": {
+      "1280,12288": {
+        "base_cfg": 122,
+        "base_split": 1,
+        "base_us": 39.936,
+        "best_us": 39.936,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      }
+    },
+    "M72": {
+      "1280,12288": {
+        "base_cfg": 122,
+        "base_split": 2,
+        "base_us": 29.696,
+        "best_us": 29.696,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 1
+      }
+    }
+  },
+  "swiglu": {
+    "M112": {
+      "5120,1152": {
+        "base_cfg": 122,
+        "base_split": 10,
+        "base_us": 26.624,
+        "best_us": 23.552,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.1304,
+        "split": 6
+      }
+    },
+    "M176": {
+      "5120,1152": {
+        "base_cfg": 84,
+        "base_split": 8,
+        "base_us": 32.768,
+        "best_us": 31.744,
+        "cfg": 84,
+        "cos": 1.0,
+        "speedup": 1.0323,
+        "split": 8
+      }
+    },
+    "M192": {
+      "5120,1152": {
+        "base_cfg": 84,
+        "base_split": 8,
+        "base_us": 32.768,
+        "best_us": 28.672,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.1429,
+        "split": 6
+      }
+    }
+  },
+  "swiglu_rejected": {
+    "M128": {
+      "5120,1152": {
+        "base_cfg": 82,
+        "base_split": 6,
+        "base_us": 24.576,
+        "best_us": 24.576,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 6
+      }
+    },
+    "M144": {
+      "5120,1152": {
+        "base_cfg": 82,
+        "base_split": 8,
+        "base_us": 26.624,
+        "best_us": 26.624,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 8
+      }
+    },
+    "M160": {
+      "5120,1152": {
+        "base_cfg": 82,
+        "base_split": 8,
+        "base_us": 26.624,
+        "best_us": 26.624,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 8
+      }
+    },
+    "M72": {
+      "5120,1152": {
+        "base_cfg": 124,
+        "base_split": 10,
+        "base_us": 22.528,
+        "best_us": 22.528,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 10
+      }
+    },
+    "M80": {
+      "5120,1152": {
+        "base_cfg": 122,
+        "base_split": 10,
+        "base_us": 22.528,
+        "best_us": 22.528,
+        "cfg": 122,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 10
+      }
+    },
+    "M96": {
+      "5120,1152": {
+        "base_cfg": 122,
+        "base_split": 10,
+        "base_us": 23.552,
+        "best_us": 23.552,
+        "cfg": 82,
+        "cos": 1.0,
+        "speedup": 1.0,
+        "split": 6
+      }
+    }
+  },
+  "version": 1
+}

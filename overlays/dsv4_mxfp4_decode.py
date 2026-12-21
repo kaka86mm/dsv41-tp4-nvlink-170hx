@@ -1349,7 +1349,24 @@ def _try_run_v2(
                         "c13": (13, 1),
                     }[_h_cold_w13]
                 # Empty/unrecognized values fail closed to _tp4_w13_cfg().
+                # <<< OPT_TP4_HYBRID_COLD_W2_BEGIN
                 _h_w2_cfg = _tp4_w2_cfg(M)
+                _h_cold_w2 = os.environ.get(
+                    "VLLM_OPT_TP4_HYBRID_COLD_W2_CFG", ""
+                ).strip().lower()
+                if _h_cold_w2:
+                    _h_cold_w2_map = {
+                        "c2": 2, "2": 2,
+                        "c4": 4, "4": 4,
+                        "c5": 5, "5": 5,
+                        "c11": 11, "11": 11,
+                        "c12": 12, "12": 12,
+                        "c13": 13, "13": 13,
+                    }
+                    _h_cold_w2_id = _h_cold_w2_map.get(_h_cold_w2)
+                    if _h_cold_w2_id is not None:
+                        _h_w2_cfg = _h_cold_w2_id
+                # >>> OPT_TP4_HYBRID_COLD_W2_END
                 _h_part = (
                     torch.empty(1, dtype=torch.float32, device=dev)
                     if _h_w13_ks <= 1

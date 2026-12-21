@@ -3800,12 +3800,11 @@ class Engram(nn.Module):
                 and getattr(_ampere_ar, "ring_broadcast_kernel", None) is not None
             ):
                 v_buf = _ampere_ar.broadcast(v_buf, tp_size - 1)
+            # >>> V090_H2_ENGRAM_BCAST:engram_bcast_a v1 BEGIN
             elif (
                 getattr(_ampere_ar, "is_hier_v9", False)
                 and getattr(_ampere_ar, "_comm", None) is not None
             ):
-                if tp_rank != tp_size - 1:
-                    v_buf.zero_()
                 _exact_v = (
                     True
                     if _v_mode in ("hier_bf16", "nccl_bcast")
@@ -3816,10 +3815,25 @@ class Engram(nn.Module):
                         != "0"
                     )
                 )
-                if _exact_v:
-                    v_buf = _ampere_ar._comm.host_all_reduce(v_buf, use_int8=False)
+                _bcast_comm = _ampere_ar._comm
+                if (
+                    os.environ.get("VLLM_DSV41_ENGRAM_V_1TO3_BCAST", "1").strip()
+                    != "0"
+                    and _v_mode in ("auto", "hier_bf16", "hier_bcast")
+                    and _exact_v
+                    and callable(getattr(_bcast_comm, "should_host_bcast", None))
+                    and callable(getattr(_bcast_comm, "host_broadcast", None))
+                    and _bcast_comm.should_host_bcast(v_buf)
+                ):
+                    v_buf = _bcast_comm.host_broadcast(v_buf, src_rank=tp_size - 1)
                 else:
-                    v_buf = _ampere_ar(v_buf)
+                    if tp_rank != tp_size - 1:
+                        v_buf.zero_()
+                    if _exact_v:
+                        v_buf = _bcast_comm.host_all_reduce(v_buf, use_int8=False)
+                    else:
+                        v_buf = _ampere_ar(v_buf)
+            # <<< V090_H2_ENGRAM_BCAST:engram_bcast_a v1 END
             else:
                 if tp_rank != tp_size - 1:
                     v_buf.zero_()
@@ -3834,21 +3848,44 @@ class Engram(nn.Module):
                     "hostshm_comm",
                     None,
                 )
-            if (
-                hostshm_comm is not None
-                and not hostshm_comm.disabled
-                and hostshm_comm.should_host_ar(v_buf)
-            ):
-                if tp_rank != tp_size - 1:
-                    v_buf.zero_()
-                v_buf = hostshm_comm.host_all_reduce(
-                    v_buf,
-                    use_int8=(False if _v_mode in ("hier_bf16", "nccl_bcast") else None),
+            # >>> V090_H2_ENGRAM_BCAST:engram_bcast_b v1 BEGIN
+            if hostshm_comm is not None and not hostshm_comm.disabled:
+                _exact_v = (
+                    True
+                    if _v_mode in ("hier_bf16", "hier_bcast")
+                    else False
+                    if _v_mode == "hier_ar"
+                    else (
+                        os.environ.get("VLLM_DSV41_ENGRAM_V_EXACT_BF16", "1").strip()
+                        != "0"
+                    )
                 )
+                if (
+                    os.environ.get("VLLM_DSV41_ENGRAM_V_1TO3_BCAST", "1").strip()
+                    != "0"
+                    and _v_mode in ("auto", "hier_bf16", "hier_bcast")
+                    and _exact_v
+                    and callable(getattr(hostshm_comm, "should_host_bcast", None))
+                    and callable(getattr(hostshm_comm, "host_broadcast", None))
+                    and hostshm_comm.should_host_bcast(v_buf)
+                ):
+                    v_buf = hostshm_comm.host_broadcast(v_buf, src_rank=tp_size - 1)
+                elif hostshm_comm.should_host_ar(v_buf):
+                    if tp_rank != tp_size - 1:
+                        v_buf.zero_()
+                    v_buf = hostshm_comm.host_all_reduce(
+                        v_buf,
+                        use_int8=(False if _v_mode in ("hier_bf16", "nccl_bcast") else None),
+                    )
+                else:
+                    dist.broadcast(
+                        v_buf, src=tp_group.ranks[tp_size - 1], group=tp_group.device_group
+                    )
             else:
                 dist.broadcast(
                     v_buf, src=tp_group.ranks[tp_size - 1], group=tp_group.device_group
                 )
+            # <<< V090_H2_ENGRAM_BCAST:engram_bcast_b v1 END
         # <<< V080_ENGRAM_NV12:post_wkv_sharded v1 END
 
         mask = token_mask if token_mask is not None else hidden_states

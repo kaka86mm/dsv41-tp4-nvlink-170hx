@@ -495,6 +495,7 @@ _CONST_MAP = {
     "MAX_CHUNKS": 16,
     "MAX_FD_TILES": 4,
     "MAX_RANKS": 4,
+    "V9_COAL_MAX_BLOCKS": 64,
 }
 
 
@@ -571,8 +572,12 @@ def static_checks(host_text: str, idx_text: str) -> int:
     # Header bank sizes and field ordering.
     host_bytes = _struct_flag_bytes(host_text, "HostHeader")
     ipc_bytes = _struct_flag_bytes(host_text, "IpcHeader")
-    assert host_bytes <= 256 * 1024, f"HostHeader={host_bytes} > 256 KiB"
-    assert ipc_bytes <= 128 * 1024, f"IpcHeader={ipc_bytes} > 128 KiB"
+    m_hdr = re.search(r"constexpr\s+int(?:64_t)?\s+HEADER_BYTES\s*=\s*(\d+)\s*\*\s*1024", host_text)
+    m_ihdr = re.search(r"constexpr\s+int(?:64_t)?\s+IPC_HEADER_BYTES\s*=\s*(\d+)\s*\*\s*1024", host_text)
+    hdr_cap = int(m_hdr.group(1)) * 1024 if m_hdr else 256 * 1024
+    ihdr_cap = int(m_ihdr.group(1)) * 1024 if m_ihdr else 128 * 1024
+    assert host_bytes <= hdr_cap, f"HostHeader={host_bytes} > {hdr_cap}"
+    assert ipc_bytes <= ihdr_cap, f"IpcHeader={ipc_bytes} > {ihdr_cap}"
     assert host_bytes > 0 and ipc_bytes > 0
     checks += 1
     assert host_text.index("Flag err[4];") < host_text.index("Flag ag_h1_ch0[2][MAX_BLOCKS];"), (
