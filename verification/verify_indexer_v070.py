@@ -75,6 +75,37 @@ def _load_patcher():
     return mod
 
 
+def _load_sibling_patcher(mod_name: str, file_name: str):
+    path = HERE / file_name
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _strip_v092_patches(mqa_text: str, amp_text: str) -> tuple[str, str]:
+    """Revert later v0.9.2 patches on temp copies so v0.7.0 lifecycle runs
+    against its own canonical baseline (and v0.9.2 additions cannot skew
+    static token counts)."""
+    if "MQA_LOGITS_V092_PATCH" in mqa_text:
+        mod = _load_sibling_patcher(
+            "patch_v092_mqa_prefill", "patch_v092_mqa_prefill.py"
+        )
+        if mod is not None and hasattr(mod, "revert_mqa_text"):
+            mqa_text = mod.revert_mqa_text(mqa_text)
+    if "AMPERE_INDEXER_V092_PATCH" in amp_text:
+        mod = _load_sibling_patcher(
+            "patch_v092_prefill_indexer", "patch_v092_prefill_indexer.py"
+        )
+        if mod is not None and hasattr(mod, "revert_ampere_text"):
+            amp_text = mod.revert_ampere_text(amp_text)
+    return mqa_text, amp_text
+
+
 # ---------------------------------------------------------------------------
 # 1. Patcher tests on temp copies of overlays-1214
 # ---------------------------------------------------------------------------
@@ -95,6 +126,13 @@ def test_patchers(c: Checks, overlays: Path) -> tuple[str, str]:
         shutil.copyfile(amp_src, amp_p)
         os.chmod(mqa_p, 0o751)
         os.chmod(amp_p, 0o640)
+        mqa_cur = mqa_p.read_text()
+        amp_cur = amp_p.read_text()
+        mqa_stripped, amp_stripped = _strip_v092_patches(mqa_cur, amp_cur)
+        if mqa_stripped != mqa_cur:
+            mqa_p.write_text(mqa_stripped)
+        if amp_stripped != amp_cur:
+            amp_p.write_text(amp_stripped)
         orig = {mqa_p: mqa_p.read_text(), amp_p: amp_p.read_text()}
 
         args = ["--only", "all", "--mqa-src", str(mqa_p),

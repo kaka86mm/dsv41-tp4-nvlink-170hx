@@ -1425,7 +1425,9 @@ class DSV41HostKVOffloadManager:
                     )
                 except ValueError:
                     _raw_stg_mb = 48
-                _nv12_stg_mb = max(16, min(64, _raw_stg_mb))
+                # >>> HOSTKV_V092_PATCH:staging_cap v1 BEGIN
+                _nv12_stg_mb = max(16, min(256, _raw_stg_mb))
+                # <<< HOSTKV_V092_PATCH:staging_cap v1 END
                 _max_rows = (_nv12_stg_mb * 1024 * 1024) // NVFP4_RECORD_BYTES
                 _blk_sz = 1
                 for _lid in _layer_ids:
@@ -1520,6 +1522,7 @@ class DSV41HostKVOffloadManager:
             else:
                 _sync_pre_h = None
 
+            # >>> HOSTKV_V092_PATCH:staging_ipc_local v1 BEGIN
             _local: dict[str, Any] = {
                 "slabs": {},
                 "sync_dec": _sync_dec_h,
@@ -1529,7 +1532,9 @@ class DSV41HostKVOffloadManager:
                     if getattr(self, "_prefill_staging", None) is not None
                     else None
                 ),
+                "staging_rows": int(getattr(self, "_prefill_staging_rows", 0) or (self._prefill_staging.shape[0] if getattr(self, "_prefill_staging", None) is not None else 0)),
             }
+            # <<< HOSTKV_V092_PATCH:staging_ipc_local v1 END
             _want_decode = _nvlink_decode_enabled()
             if _want_decode:
                 for _lid in _layer_ids:
@@ -1644,7 +1649,18 @@ class DSV41HostKVOffloadManager:
                 and self._nv12_peer_prefill_staging != 0
                 and self._nv12_peer_sync_pre != 0
             )
+            # >>> HOSTKV_V092_PATCH:staging_ipc_check v1 BEGIN
+            if _prefill_ok and _peer.get("staging_rows") not in (None, _local["staging_rows"]):
+                logger.warning(
+                    "HostKV NV12 IPC staging_rows mismatch "
+                    "(rank=%d local=%s peer=%s); failing closed",
+                    int(getattr(self, "tp_rank", -1)),
+                    _local["staging_rows"],
+                    _peer.get("staging_rows"),
+                )
+                _prefill_ok = False
             _agree: list[Any] = [None] * 4
+            # <<< HOSTKV_V092_PATCH:staging_ipc_check v1 END
             try:
                 dist.all_gather_object(
                     _agree,
@@ -2978,7 +2994,16 @@ def estimate_host_kv_offload_gpu_bytes(vllm_config: Any) -> int:
         total += hot_bytes + tail_bytes + meta_bytes
 
     # Reserve 48 MiB for peak sparse prefill staging buffer
-    total += 48 * 1024 * 1024
+    # >>> HOSTKV_V092_PATCH:staging_reserve v1 BEGIN
+    try:
+        _est_stg_mb = int(
+            os.environ.get("VLLM_DSV41_HOST_KV_NV12_STAGING_MB", "48").strip()
+        )
+    except Exception:
+        _est_stg_mb = 48
+    _est_stg_mb = max(16, min(256, _est_stg_mb))
+    total += _est_stg_mb * 1024 * 1024
+    # <<< HOSTKV_V092_PATCH:staging_reserve v1 END
     return total
 
 

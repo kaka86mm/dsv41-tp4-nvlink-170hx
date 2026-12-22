@@ -503,12 +503,18 @@ def test_ampere(c: Checks, patched_amp: str, patched_mqa: str) -> None:
         "chunk.cu_seq_lens[1:]",
         ".clamp_(0, chunk.block_table.shape[0] - 1)",
         "candidate_next_n = 1",
-        'candidate_kwargs["row_req_ids"] = chunk_row_req_ids[rows]',
         "VLLM_DSV41_INDEXER_C1_SHARD",
         "VLLM_DSV41_INDEXER_VARLEN_GROUP",
         "_indexer_logits_supports_row_req_ids",
     ):
         c.ok(needle in patched_amp, f"patched ampere contains {needle[:34]!r}")
+    c.ok(
+        'candidate_kwargs["row_req_ids"] = chunk_row_req_ids[rows]'
+        in patched_amp
+        or 'candidate_kwargs["row_req_ids"] = run_row_req_ids[rows]'
+        in patched_amp,
+        "patched ampere contains 'candidate_kwargs[\"row_req_ids\"] = '",
+    )
 
     tree = ast.parse(patched_amp)
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef)

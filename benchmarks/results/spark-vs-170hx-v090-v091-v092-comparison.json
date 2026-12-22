@@ -1,0 +1,493 @@
+{
+  "schema_version": "1.1",
+  "generated_at": "2026-12-22T01:04:50.037626Z",
+  "reference": {
+    "path": "baselines/4x_dgx_spark_lossless.json",
+    "label": "4x-DGX-Spark-lossless"
+  },
+  "devices": [
+    {
+      "path": "baselines/4x_dgx_spark_lossless.json",
+      "label": "4x-DGX-Spark-lossless",
+      "is_reference": true,
+      "metadata": {
+        "device_name": "4x-DGX-Spark-lossless",
+        "hardware": "4x NVIDIA DGX Spark (GB10 sm_121a, 128 GiB LPDDR5X/node, 200G CX-7 ASIC Hairpin RoCEv2)",
+        "engine": "dsv41-tp4-dgx-spark v1.0.1 (CUDA 13.5 Full-LTO + dsfront)",
+        "model": "deepseek-v4.1-flash",
+        "url": "http://<cluster-host>:8000/v1",
+        "quantization": "100% Pure-FP8 E4M3 (BF16 embed/head & TP/L2 reduction)",
+        "kv_quant": "FP8 E4M3 window + MXFP4 compressed KV (native 1214)",
+        "spec_decode": "DSpark 3-block MTP + Consensus PLD=12 + CF-MLP + CERT=2",
+        "power_watts": 0.0,
+        "notes": "Default lossless production mode (224 slots + 1x1M slot, GLP-40 armed, base model). Measured live on 4x DGX Spark production cluster (pure OpenAI HTTP client): C1 Think OFF 104.90 tok/s med, Think ON 97.98 tok/s med; Concurrency C1..C64 (633.8 agg / 723.7 overlap tok/s); Cold Prefill 4K..1M (998,252 tok @ 12,470 tok/s, warm 100.0% in 0.88s); Hard-20 20/20 OFF & ON; Structured 100% 1K & 64K.",
+        "available_models": [
+          "deepseek-v4.1-flash",
+          "deepseek-v4.1-flash-weightless"
+        ],
+        "thinking_param_resolved": "both",
+        "thinking_probe": {
+          "ok": true,
+          "leaked": false,
+          "detail": "candidate=both; content='42'"
+        },
+        "telemetry_baseline": {}
+      },
+      "fairness": {
+        "thinking_leak_count": 0,
+        "cold_cache_violations": 0,
+        "usage_missing_count": 0,
+        "warnings": []
+      },
+      "fairness_flags": {
+        "model_differs": false,
+        "quantization_differs": false,
+        "thinking_leak_count": 0,
+        "cold_cache_violations": 0,
+        "usage_missing_count": 0,
+        "warnings": [],
+        "has_violation": false
+      },
+      "c1_think_off_pure_decode_med": 104.90024598451774,
+      "peak_agg_tok_s": 633.7987915100084,
+      "logprobs_vs_ref": {
+        "status": "OK",
+        "top_logprobs": 20,
+        "matched_prefix_tokens": 1836,
+        "items_compared": 18,
+        "exact_prefix_match_mean_tok": 102.0,
+        "forward_kl_nats": 0.0,
+        "jsd_nats": 0.0,
+        "first_tok_kl_nats": 0.0,
+        "top1_match_pct": 100.0,
+        "ref_ppl": 1.1044125532752815,
+        "cand_ppl": 1.1044125532752815,
+        "ppl_delta": 0.0,
+        "verdict": "Lossless/Near-Exact",
+        "by_category": {
+          "en_short": {
+            "items": 10,
+            "matched_prefix_tokens": 997,
+            "forward_kl_nats": 0.0,
+            "jsd_nats": 0.0,
+            "first_tok_kl_nats": 0.0,
+            "top1_match_pct": 100.0,
+            "exact_prefix_match_mean_tok": 99.7,
+            "verdict": "Lossless/Near-Exact"
+          },
+          "long_16k": {
+            "items": 4,
+            "matched_prefix_tokens": 351,
+            "forward_kl_nats": 0.0,
+            "jsd_nats": 0.0,
+            "first_tok_kl_nats": 0.0,
+            "top1_match_pct": 100.0,
+            "exact_prefix_match_mean_tok": 87.75,
+            "verdict": "Lossless/Near-Exact"
+          },
+          "zh_short": {
+            "items": 4,
+            "matched_prefix_tokens": 488,
+            "forward_kl_nats": 0.0,
+            "jsd_nats": 0.0,
+            "first_tok_kl_nats": 0.0,
+            "top1_match_pct": 100.0,
+            "exact_prefix_match_mean_tok": 122.0,
+            "verdict": "Lossless/Near-Exact"
+          }
+        },
+        "tokenizer_normalized": false,
+        "top_logprobs_mismatch": false,
+        "ref_top_logprobs": 20,
+        "cand_top_logprobs": 20
+      }
+    },
+    {
+      "path": "benchmarks/tp4-270w-1214-v090-spark-standard.json",
+      "label": "4x-CMP-170HX-v0.9.0",
+      "is_reference": false,
+      "metadata": {
+        "device_name": "4x-CMP-170HX-v0.9.0",
+        "hardware": "4x NVIDIA CMP 170HX 80GB (GA100 sm_80, 270W PL, Dual-NV12 NVLink 0-1 & 2-3 + PCIe Gen4x16 + 2x NUMA RAM)",
+        "engine": "dsv41-tp4-nvlink-170hx v0.9.0 (vLLM nightly-87d2ad0e + Dual-NV12 HierNv12 INT6-Coal-v2 + HostKV NUMA-2x + LMCache MP)",
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "url": "http://127.0.0.1:8000/v1",
+        "quantization": "Native DeepSeek-V4.1-Flash-1214 (MXFP4 MoE + MXFP8 dense/attn ue8m0, BF16 embed/head, INT8 lm_head, INT6/INT8 Dual-NV12 AR)",
+        "kv_quant": "FP8 E4M3 window + MXFP4 compressed KV (native 1214) + HostKV 2x NUMA mirror + LMCache 240GiB",
+        "spec_decode": "DSpark MTP k=5 + Adaptive Verification (decay=0.95) + TP-Local Top-p/Argmax",
+        "power_watts": 0.0,
+        "notes": "Production v0.9.0 at 270W PL (max_num_seqs=32, max_num_batched_tokens=4096, 3.20M-7.07M active GPU/HostKV tokens, 1M max_model_len, pure OpenAI HTTP client on localhost:8000).",
+        "available_models": [
+          "deepseek-ai/DeepSeek-V4.1-Flash"
+        ],
+        "thinking_param_resolved": "both",
+        "thinking_probe": {
+          "ok": true,
+          "leaked": false,
+          "detail": "candidate=both; content='42'"
+        },
+        "telemetry_baseline": {
+          "mode": "local",
+          "timestamp": "2026-12-21T22:50:58Z",
+          "memory": {
+            "total_bytes": 536332820480,
+            "used_bytes": 330991529984,
+            "available_bytes": 205341290496
+          },
+          "gpus": [
+            {
+              "index": 0,
+              "memory_used_mb": 80703.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 124.18
+            },
+            {
+              "index": 1,
+              "memory_used_mb": 80755.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 74.76
+            },
+            {
+              "index": 2,
+              "memory_used_mb": 80755.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 117.95
+            },
+            {
+              "index": 3,
+              "memory_used_mb": 80703.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 61.59
+            }
+          ]
+        }
+      },
+      "fairness": {
+        "thinking_leak_count": 0,
+        "cold_cache_violations": 0,
+        "usage_missing_count": 0,
+        "warnings": []
+      },
+      "fairness_flags": {
+        "model_differs": true,
+        "quantization_differs": true,
+        "thinking_leak_count": 0,
+        "cold_cache_violations": 0,
+        "usage_missing_count": 0,
+        "warnings": [],
+        "has_violation": false
+      },
+      "c1_think_off_pure_decode_med": 301.7506018695557,
+      "peak_agg_tok_s": 1592.8526858155387,
+      "logprobs_vs_ref": {
+        "status": "OK",
+        "top_logprobs": 20,
+        "matched_prefix_tokens": 703,
+        "items_compared": 18,
+        "exact_prefix_match_mean_tok": 38.27777777777778,
+        "forward_kl_nats": 0.013872259912438336,
+        "jsd_nats": 0.0031830455917925176,
+        "first_tok_kl_nats": 0.10078635094274917,
+        "top1_match_pct": 98.00853485064012,
+        "ref_ppl": 1.1044125532752815,
+        "cand_ppl": 1.0933432135049963,
+        "ppl_delta": -0.011069339770285236,
+        "verdict": "Mild Quant Shift",
+        "by_category": {
+          "en_short": {
+            "items": 10,
+            "matched_prefix_tokens": 339,
+            "forward_kl_nats": 0.010062321434181686,
+            "jsd_nats": 0.002456085108369531,
+            "first_tok_kl_nats": 0.047053735809143654,
+            "top1_match_pct": 97.34513274336283,
+            "exact_prefix_match_mean_tok": 33.0,
+            "verdict": "Mild Quant Shift"
+          },
+          "long_16k": {
+            "items": 4,
+            "matched_prefix_tokens": 129,
+            "forward_kl_nats": 0.030238740433065233,
+            "jsd_nats": 0.00657138330420664,
+            "first_tok_kl_nats": 0.2954813325882411,
+            "top1_match_pct": 98.44961240310077,
+            "exact_prefix_match_mean_tok": 31.75,
+            "verdict": "Noticeable Drift"
+          },
+          "zh_short": {
+            "items": 4,
+            "matched_prefix_tokens": 235,
+            "forward_kl_nats": 0.010384145686770832,
+            "jsd_nats": 0.0023717436300009025,
+            "first_tok_kl_nats": 0.04042290713127098,
+            "top1_match_pct": 98.72340425531915,
+            "exact_prefix_match_mean_tok": 58.0,
+            "verdict": "Mild Quant Shift"
+          }
+        },
+        "tokenizer_normalized": false,
+        "top_logprobs_mismatch": false,
+        "ref_top_logprobs": 20,
+        "cand_top_logprobs": 20
+      }
+    },
+    {
+      "path": "benchmarks/tp4-270w-1214-v091-spark-standard.json",
+      "label": "4x-CMP-170HX-v0.9.1",
+      "is_reference": false,
+      "metadata": {
+        "device_name": "4x-CMP-170HX-v0.9.1",
+        "hardware": "4x NVIDIA CMP 170HX 80GB (GA100 sm_80, 270W PL, Dual-NV12 NVLink 0-1 & 2-3 + PCIe Gen3x16 + 2x NUMA RAM)",
+        "engine": "dsv41-tp4-nvlink-170hx v0.9.1 (vLLM nightly-87d2ad0e + Dual-NV12 HierNv12 INT6-Coal-v2 + HostKV NUMA-2x + Compact Indexer >=52K + Parallel BPE Tokenizer)",
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "url": "http://127.0.0.1:8000/v1",
+        "quantization": "Native DeepSeek-V4.1-Flash-1214 (MXFP4 MoE + MXFP8 dense/attn ue8m0, BF16 embed/head, INT8 lm_head, INT6/INT8 Dual-NV12 AR)",
+        "kv_quant": "FP8 E4M3 window + MXFP4 compressed KV (native 1214) + HostKV 2x NUMA mirror + LMCache 64GiB L1 + 120GiB L2",
+        "spec_decode": "DSpark MTP k=5 + Adaptive Verification (decay=0.95) + TP-Local Top-p/Argmax",
+        "power_watts": 0.0,
+        "notes": "Production v0.9.1 at 270W PL: adds bit-exact parallel BPE tokenizer (32ch Rayon) + WRITER_FAST=1/READER_COMPACT=1 (READER_MIN_N=53248, 28.3x faster L24..L36 reader @ 1M). max_num_seqs=32, 3.20M-7.07M active KV, 1M context.",
+        "available_models": [
+          "deepseek-ai/DeepSeek-V4.1-Flash"
+        ],
+        "thinking_param_resolved": "both",
+        "thinking_probe": {
+          "ok": true,
+          "leaked": false,
+          "detail": "candidate=both; content='42'"
+        },
+        "telemetry_baseline": {
+          "mode": "local",
+          "timestamp": "2026-12-21T23:47:16Z",
+          "memory": {
+            "total_bytes": 536332820480,
+            "used_bytes": 323541524480,
+            "available_bytes": 212791296000
+          },
+          "gpus": [
+            {
+              "index": 0,
+              "memory_used_mb": 79995.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 114.51
+            },
+            {
+              "index": 1,
+              "memory_used_mb": 80027.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 128.93
+            },
+            {
+              "index": 2,
+              "memory_used_mb": 80047.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 96.35
+            },
+            {
+              "index": 3,
+              "memory_used_mb": 80015.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 114.61
+            }
+          ]
+        }
+      },
+      "fairness": {
+        "thinking_leak_count": 0,
+        "cold_cache_violations": 0,
+        "usage_missing_count": 0,
+        "warnings": []
+      },
+      "fairness_flags": {
+        "model_differs": true,
+        "quantization_differs": true,
+        "thinking_leak_count": 0,
+        "cold_cache_violations": 0,
+        "usage_missing_count": 0,
+        "warnings": [],
+        "has_violation": false
+      },
+      "c1_think_off_pure_decode_med": 299.0663306742572,
+      "peak_agg_tok_s": 1590.1036600554758,
+      "logprobs_vs_ref": {
+        "status": "OK",
+        "top_logprobs": 20,
+        "matched_prefix_tokens": 532,
+        "items_compared": 18,
+        "exact_prefix_match_mean_tok": 28.72222222222222,
+        "forward_kl_nats": 0.014064755622627257,
+        "jsd_nats": 0.003204865865926967,
+        "first_tok_kl_nats": 0.07199835183940755,
+        "top1_match_pct": 97.18045112781955,
+        "ref_ppl": 1.1044125532752815,
+        "cand_ppl": 1.1016866403573897,
+        "ppl_delta": -0.002725912917891815,
+        "verdict": "Mild Quant Shift",
+        "by_category": {
+          "en_short": {
+            "items": 10,
+            "matched_prefix_tokens": 238,
+            "forward_kl_nats": 0.01800057142789167,
+            "jsd_nats": 0.004189884231300439,
+            "first_tok_kl_nats": 0.02288528922971623,
+            "top1_match_pct": 95.7983193277311,
+            "exact_prefix_match_mean_tok": 22.8,
+            "verdict": "Mild Quant Shift"
+          },
+          "long_16k": {
+            "items": 4,
+            "matched_prefix_tokens": 101,
+            "forward_kl_nats": 0.012039360045861964,
+            "jsd_nats": 0.0026732590507340006,
+            "first_tok_kl_nats": 0.23152175207710207,
+            "top1_match_pct": 98.01980198019803,
+            "exact_prefix_match_mean_tok": 24.75,
+            "verdict": "Mild Quant Shift"
+          },
+          "zh_short": {
+            "items": 4,
+            "matched_prefix_tokens": 193,
+            "forward_kl_nats": 0.01027118459464984,
+            "jsd_nats": 0.0022683783911891637,
+            "first_tok_kl_nats": 0.03525760812594132,
+            "top1_match_pct": 98.44559585492227,
+            "exact_prefix_match_mean_tok": 47.5,
+            "verdict": "Mild Quant Shift"
+          }
+        },
+        "tokenizer_normalized": false,
+        "top_logprobs_mismatch": false,
+        "ref_top_logprobs": 20,
+        "cand_top_logprobs": 20
+      }
+    },
+    {
+      "path": "benchmarks/tp4-270w-1214-v092-spark-standard.json",
+      "label": "4x-CMP-170HX-v0.9.2",
+      "is_reference": false,
+      "metadata": {
+        "device_name": "4x-CMP-170HX-v0.9.2",
+        "hardware": "4x NVIDIA CMP 170HX 80GB (GA100 sm_80, 270W PL, Dual-NV12 NVLink 0-1 & 2-3 + PCIe Gen3x16 + 2x NUMA RAM)",
+        "engine": "dsv41-tp4-nvlink-170hx v0.9.2 (vLLM nightly-87d2ad0e + MqaLogits (4,2,1)+PrefillDB+T976 + Indexer CoalescedReader+L20Subcand+256MiB + HostKV NV12-96MiB + Parallel BPE)",
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "url": "http://127.0.0.1:8000/v1",
+        "quantization": "Native DeepSeek-V4.1-Flash-1214 (MXFP4 MoE + MXFP8 dense/attn ue8m0, BF16 embed/head, INT8 lm_head, INT6/INT8 Dual-NV12 AR)",
+        "kv_quant": "FP8 E4M3 window + MXFP4 compressed KV (native 1214) + HostKV 2x NUMA mirror + LMCache 64GiB L1 + 120GiB L2",
+        "spec_decode": "DSpark MTP k=5 + Adaptive Verification (decay=0.95) + TP-Local Top-p/Argmax",
+        "power_watts": 0.0,
+        "notes": "Production v0.9.2 at 270W PL: adds bit-exact (4,2,1) warp-tiled MqaLogits ragged prefill + prefill-only double-buf + TARGET_CTAS=976, coalesced compact reader, prefill L20 subcand top-k (>=64K), MAX_LOGITS_MB=256, NV12_STAGING_MB=96. max_num_seqs=32, 3.20M-7.07M active KV, 1M context.",
+        "available_models": [
+          "deepseek-ai/DeepSeek-V4.1-Flash"
+        ],
+        "thinking_param_resolved": "both",
+        "thinking_probe": {
+          "ok": true,
+          "leaked": false,
+          "detail": "candidate=both; content='42'"
+        },
+        "telemetry_baseline": {
+          "mode": "local",
+          "timestamp": "2026-12-22T00:57:01Z",
+          "memory": {
+            "total_bytes": 536332820480,
+            "used_bytes": 328870518784,
+            "available_bytes": 207462301696
+          },
+          "gpus": [
+            {
+              "index": 0,
+              "memory_used_mb": 80865.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 102.71
+            },
+            {
+              "index": 1,
+              "memory_used_mb": 80897.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 80.89
+            },
+            {
+              "index": 2,
+              "memory_used_mb": 80897.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 154.56
+            },
+            {
+              "index": 3,
+              "memory_used_mb": 80885.0,
+              "memory_total_mb": 81920.0,
+              "power_w": 62.48
+            }
+          ]
+        }
+      },
+      "fairness": {
+        "thinking_leak_count": 0,
+        "cold_cache_violations": 0,
+        "usage_missing_count": 0,
+        "warnings": []
+      },
+      "fairness_flags": {
+        "model_differs": true,
+        "quantization_differs": true,
+        "thinking_leak_count": 0,
+        "cold_cache_violations": 0,
+        "usage_missing_count": 0,
+        "warnings": [],
+        "has_violation": false
+      },
+      "c1_think_off_pure_decode_med": 302.2991753501625,
+      "peak_agg_tok_s": 1629.788299333232,
+      "logprobs_vs_ref": {
+        "status": "OK",
+        "top_logprobs": 20,
+        "matched_prefix_tokens": 535,
+        "items_compared": 18,
+        "exact_prefix_match_mean_tok": 28.88888888888889,
+        "forward_kl_nats": 0.013145762511764806,
+        "jsd_nats": 0.0030739711921368906,
+        "first_tok_kl_nats": 0.11116334461302614,
+        "top1_match_pct": 97.19626168224299,
+        "ref_ppl": 1.1044125532752815,
+        "cand_ppl": 1.1003695051344862,
+        "ppl_delta": -0.004043048140795369,
+        "verdict": "Mild Quant Shift",
+        "by_category": {
+          "en_short": {
+            "items": 10,
+            "matched_prefix_tokens": 201,
+            "forward_kl_nats": 0.014306457226706608,
+            "jsd_nats": 0.0034318118170030016,
+            "first_tok_kl_nats": 0.0685151857015149,
+            "top1_match_pct": 95.02487562189054,
+            "exact_prefix_match_mean_tok": 19.1,
+            "verdict": "Mild Quant Shift"
+          },
+          "long_16k": {
+            "items": 4,
+            "matched_prefix_tokens": 99,
+            "forward_kl_nats": 0.015183743509283892,
+            "jsd_nats": 0.0035026359083285105,
+            "first_tok_kl_nats": 0.28300570026308286,
+            "top1_match_pct": 97.97979797979798,
+            "exact_prefix_match_mean_tok": 24.25,
+            "verdict": "Mild Quant Shift"
+          },
+          "zh_short": {
+            "items": 4,
+            "matched_prefix_tokens": 235,
+            "forward_kl_nats": 0.01129444439917889,
+            "jsd_nats": 0.0025873168410685625,
+            "first_tok_kl_nats": 0.04594138624174756,
+            "top1_match_pct": 98.72340425531915,
+            "exact_prefix_match_mean_tok": 58.0,
+            "verdict": "Mild Quant Shift"
+          }
+        },
+        "tokenizer_normalized": false,
+        "top_logprobs_mismatch": false,
+        "ref_top_logprobs": 20,
+        "cand_top_logprobs": 20
+      }
+    }
+  ]
+}

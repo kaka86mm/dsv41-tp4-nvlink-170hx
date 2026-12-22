@@ -175,9 +175,43 @@ def _ragged_prefill_group(heads: int, rows: int) -> int:
     return group
 
 
+# >>> MQA_LOGITS_V092_PATCH:mqa_helpers v1 BEGIN
+def _prefill_mma_4x2_enabled() -> bool:
+    """Whether ragged prefill uses the (4,2,1) warp-tiled MMA (Track C)."""
+    return os.environ.get("VLLM_DSV41_INDEXER_PREFILL_MMA_4X2", "0").strip() == "1"
+
+
+def _prefill_double_buf_enabled() -> bool:
+    """Whether ragged prefill enables double-buffered sK (Track C).
+
+    Explicit VLLM_DSV41_INDEXER_PREFILL_DOUBLE_BUF overrides global
+    VLLM_DSV41_INDEXER_DOUBLE_BUF so decode occupancy stays unaffected."""
+    raw = os.environ.get("VLLM_DSV41_INDEXER_PREFILL_DOUBLE_BUF", "").strip()
+    if raw == "1":
+        return True
+    if raw == "0":
+        return False
+    return _double_buf_enabled()
+
+
+def _prefill_target_ctas() -> int:
+    """Target CTAs per ragged prefill launch (0: stock TILES_PER_CTA)."""
+    raw = os.environ.get("VLLM_DSV41_INDEXER_PREFILL_TARGET_CTAS", "0").strip()
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return 0
+    if value <= 0:
+        return 0
+    return min(65536, max(128, value))
+
+
 def _ragged_prefill_splits(max_len: int, groups: int) -> int:
     """CTA splits per row group, keeping small group counts busy."""
     tiles = (max_len + KEYS - 1) // KEYS
+    target_ctas = _prefill_target_ctas()
+    if target_ctas > 0:
+        return min(tiles, max(1, (target_ctas + max(groups, 1) - 1) // max(groups, 1)))
     return min(
         tiles,
         max(
@@ -186,6 +220,7 @@ def _ragged_prefill_splits(max_len: int, groups: int) -> int:
             (128 + max(groups, 1) - 1) // max(groups, 1),
         ),
     )
+# <<< MQA_LOGITS_V092_PATCH:mqa_helpers v1 END
 
 
 class MqaLogits:
@@ -205,8 +240,11 @@ class MqaLogits:
         fast_decode: bool = True,
         emit_block_max: bool = False,
         double_buf: bool = True,
+        # >>> MQA_LOGITS_V092_PATCH:mqa_init_sig v1 BEGIN
         cand_hoist: bool = True,
+        mma_4x2: bool = False,
     ):
+        # <<< MQA_LOGITS_V092_PATCH:mqa_init_sig v1 END
         assert heads % 16 == 0 and heads <= MAX_HEADS
         assert group == 1 or (candidate_block == 0 and group * heads <= THREADS)
         assert candidate_block == 0 or (
@@ -230,8 +268,20 @@ class MqaLogits:
         self.emit_block_max = emit_block_max
         # Double-buffer sK/sScale (2a), compile-time kernel specialization.
         self.double_buf = double_buf
+        # >>> MQA_LOGITS_V092_PATCH:mqa_init_attr v1 BEGIN
         # Warp-level candidate/page hoist for block > 0 (2b-1).
         self.cand_hoist = cand_hoist
+        # Warp-tiled (4,2,1) prefill MMA (Track C), fail-closed.
+        self.mma_4x2 = bool(
+            mma_4x2
+            and not paged
+            and candidate_block == 0
+            and group == 8
+            and heads == 32
+            and fast_decode
+            and not fp8
+        )
+        # <<< MQA_LOGITS_V092_PATCH:mqa_init_attr v1 END
         if double_buf:
             @cute.struct
             class Storage:
@@ -308,9 +358,16 @@ class MqaLogits:
             cute.make_layout((16, 16), stride=(16, 1)),
             cute.make_layout((1, 8)),
         )
-        tiled_mma = cute.make_tiled_mma(
-            warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (1, WARPS, 1)
-        )
+        # >>> MQA_LOGITS_V092_PATCH:mqa_call_mma v1 BEGIN
+        if cutlass.const_expr(self.mma_4x2):
+            tiled_mma = cute.make_tiled_mma(
+                warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (4, 2, 1)
+            )
+        else:
+            tiled_mma = cute.make_tiled_mma(
+                warp.MmaF16BF16Op(BFloat16, Float32, (16, 8, 16)), (1, WARPS, 1)
+            )
+        # <<< MQA_LOGITS_V092_PATCH:mqa_call_mma v1 END
         self.kernel(
             q_values,
             q_scales,
@@ -1502,6 +1559,7 @@ class MqaLogits:
                         hoist_ok = Int32(1)
             # <<< MQA_LOGITS_V090_PATCH:mqa_kernel_setup_main v1 END
 
+                # >>> MQA_LOGITS_V092_PATCH:mqa_kernel_qload v1 BEGIN
                 thr_store = store.get_slice(tid)
                 chunk = tid % 16
                 # ---- the rows' queries, row r's heads at r * heads ----
@@ -1510,12 +1568,14 @@ class MqaLogits:
                 q_items = group * heads // 16
                 q_codes_buf = cute.make_rmem_tensor(cute.make_layout(q_items), Uint32)
                 q_scales_buf = cute.make_rmem_tensor(cute.make_layout(q_items), Uint32)
-                if cutlass.const_expr(self.fast_decode and not self.fp8):
-                    for m in cutlass.range_constexpr(group * heads // 16):
-                        item = Int64(row) * heads + tid // 16 + 16 * m
+                if cutlass.const_expr(self.mma_4x2):
+                    for m in cutlass.range_constexpr(16):
+                        r_perm = (m // 8) * 4 + (m % 4)
+                        half_perm = (m // 4) % 2
+                        item = Int64(row + r_perm) * 32 + Int64(half_perm * 16 + tid // 16)
                         q_codes_buf[m] = issue_u32(q_values + item * 64 + chunk * 4)
                         q_scales_buf[m] = issue_u32(q_scales + item * 4)
-                    for m in cutlass.range_constexpr(group * heads // 16):
+                    for m in cutlass.range_constexpr(16):
                         _decode_mxfp4_words(
                             q_codes_buf[m],
                             q_scales_buf[m],
@@ -1523,25 +1583,67 @@ class MqaLogits:
                             rQ[None, m, None],
                         )
                 else:
-                    for m in cutlass.range_constexpr(group * heads // 16):
-                        item = Int64(row) * heads + tid // 16 + 16 * m
-                        if cutlass.const_expr(self.fp8):
-                            _decode_e4m3_chunk(
-                                q_values + item * DIM, chunk, rQ[None, m, None]
-                            )
-                        else:
-                            _decode_mxfp4_chunk(
-                                q_values + item * 64,
-                                q_scales + item * 4,
+                    if cutlass.const_expr(self.fast_decode and not self.fp8):
+                        for m in cutlass.range_constexpr(group * heads // 16):
+                            item = Int64(row) * heads + tid // 16 + 16 * m
+                            q_codes_buf[m] = issue_u32(q_values + item * 64 + chunk * 4)
+                            q_scales_buf[m] = issue_u32(q_scales + item * 4)
+                        for m in cutlass.range_constexpr(group * heads // 16):
+                            _decode_mxfp4_words(
+                                q_codes_buf[m],
+                                q_scales_buf[m],
                                 chunk,
                                 rQ[None, m, None],
                             )
+                    else:
+                        for m in cutlass.range_constexpr(group * heads // 16):
+                            item = Int64(row) * heads + tid // 16 + 16 * m
+                            if cutlass.const_expr(self.fp8):
+                                _decode_e4m3_chunk(
+                                    q_values + item * DIM, chunk, rQ[None, m, None]
+                                )
+                            else:
+                                _decode_mxfp4_chunk(
+                                    q_values + item * 64,
+                                    q_scales + item * 4,
+                                    chunk,
+                                    rQ[None, m, None],
+                                )
                 cute.copy(store, rQ, tQsQ)
-                if tid < group * heads:
+                if cutlass.const_expr(self.mma_4x2):
+                    warp_id = tid // 32
+                    warp_m = warp_id % 4
+                    warp_n = warp_id // 4
+                    lane = tid % 32
                     gW = cute.make_tensor(
-                        weights + Int64(row) * heads, cute.make_layout(group * heads)
+                        weights + Int64(row) * heads,
+                        cute.make_layout(group * heads),
                     )
-                    sW[tid] = Float32(gW[tid])
+                    w_reg = cute.make_rmem_tensor(cute.make_layout(8), Float32)
+                    for local_r in cutlass.range_constexpr(2):
+                        real_r = local_r * 4 + warp_m
+                        for half_w in cutlass.range_constexpr(2):
+                            wi = local_r * 2 + half_w
+                            w_reg[wi * 2] = Float32(
+                                gW[real_r * 32 + half_w * 16 + (lane // 4)]
+                            )
+                            w_reg[wi * 2 + 1] = Float32(
+                                gW[real_r * 32 + half_w * 16 + (lane // 4) + 8]
+                            )
+                    my_len0 = Int32(0)
+                    my_len1 = Int32(0)
+                    for r in cutlass.range_constexpr(8):
+                        if r == warp_m:
+                            my_len0 = row_lengths[r]
+                        if r == warp_m + 4:
+                            my_len1 = row_lengths[r]
+                else:
+                    if tid < group * heads:
+                        gW = cute.make_tensor(
+                            weights + Int64(row) * heads, cute.make_layout(group * heads)
+                        )
+                        sW[tid] = Float32(gW[tid])
+                # <<< MQA_LOGITS_V092_PATCH:mqa_kernel_qload v1 END
 
                 thr_mma = tiled_mma.get_slice(tid)
                 tSrQ = thr_mma.make_fragment_A(thr_mma.partition_A(sQ))
@@ -1622,8 +1724,18 @@ class MqaLogits:
                                 rf_tiles = (pass_len + KEYS - 1) // KEYS
                                 rf_tile_begin = tile_begin
                                 rf_tile_end = cutlass.min(tile_end, rf_tiles)
+                                # >>> MQA_LOGITS_V092_PATCH:mqa_kernel_multi_mask v1 BEGIN
                                 if rf_tile_begin < rf_tile_end:
+                                    if cutlass.const_expr(self.mma_4x2):
+                                        my_mask0 = Int32(0)
+                                        my_mask1 = Int32(0)
+                                        for rf_r in cutlass.range_constexpr(8):
+                                            if rf_r == warp_m:
+                                                my_mask0 = row_mask[rf_r]
+                                            if rf_r == warp_m + 4:
+                                                my_mask1 = row_mask[rf_r]
                                     for rf_tile in cutlass.range(rf_tile_begin, rf_tile_end, unroll=1):
+                                # <<< MQA_LOGITS_V092_PATCH:mqa_kernel_multi_mask v1 END
                                         for rf_m in cutlass.range_constexpr(KEYS // 16):
                                             rf_key = rf_tile * KEYS + tid // 16 + 16 * rf_m
                                             if rf_key < pass_len:
@@ -1645,47 +1757,106 @@ class MqaLogits:
                                                 rf_keys.fill(0)
                                         cute.copy(store, rK, tKsK)
                                         cute.arch.barrier()
-                                        rf_acc = cute.make_rmem_tensor(
-                                            thr_mma.partition_shape_C((group * heads, KEYS)), Float32
-                                        )
-                                        rf_acc.fill(0.0)
-                                        for rf_k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
-                                            cute.copy(copy_a, tSsQ[None, None, rf_k], tSrQ_view[None, None, rf_k])
-                                            cute.copy(copy_b, tSsK[None, None, rf_k], tSrK_view[None, None, rf_k])
-                                            cute.gemm(tiled_mma, rf_acc, tSrQ[None, None, rf_k], tSrK[None, None, rf_k], rf_acc)
-                                        rf_sums = cute.make_rmem_tensor(cute.make_layout(2 * group), Float32)
-                                        rf_sums.fill(0.0)
-                                        for rf_i in cutlass.range_constexpr(cute.size(rf_acc)):
-                                            rf_head, rf_column = tScS[rf_i]
-                                            rf_r = (rf_i // 4) * 16 // heads
-                                            rf_score = cute.arch.fmax(rf_acc[rf_i], Float32(0.0)) * sW[rf_head]
-                                            rf_sums[2 * rf_r + rf_column % 2] = rf_sums[2 * rf_r + rf_column % 2] + rf_score
-                                        for rf_r in cutlass.range_constexpr(group):
-                                            rf_mval = Float32(float("-inf"))
-                                            for rf_j in cutlass.range_constexpr(2):
-                                                rf_total = rf_sums[2 * rf_r + rf_j]
-                                                for rf_off in cutlass.range_constexpr(3):
-                                                    rf_total = rf_total + cute.arch.shuffle_sync_bfly(
-                                                        rf_total, offset=4 << rf_off
-                                                    )
-                                                rf_key = rf_tile * KEYS + (tid // 32) * 8 + (lane % 4) * 2 + rf_j
-                                                if row_mask[rf_r] == 1 and lane < 4 and rf_key < row_lengths[rf_r]:
-                                                    gOut[rf_r, rf_key] = rf_total
+                                        # >>> MQA_LOGITS_V092_PATCH:mqa_kernel_multi_mma v1 BEGIN
+                                        if cutlass.const_expr(self.mma_4x2):
+                                            acc = cute.make_rmem_tensor(
+                                                thr_mma.partition_shape_C((group * heads, KEYS)), Float32
+                                            )
+                                            acc.fill(0.0)
+                                            for k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
+                                                cute.copy(copy_a, tSsQ[None, None, k], tSrQ_view[None, None, k])
+                                                cute.copy(copy_b, tSsK[None, None, k], tSrK_view[None, None, k])
+                                                cute.gemm(tiled_mma, acc, tSrQ[None, None, k], tSrK[None, None, k], acc)
+                                            sums = cute.make_rmem_tensor(cute.make_layout(16), Float32)
+                                            sums.fill(0.0)
+                                            for i in cutlass.range_constexpr(cute.size(acc)):
+                                                m_iter = (i // 4) % 4
+                                                n_iter = i // 16
+                                                h_sub = (i % 4) // 2
+                                                j = i % 2
+                                                local_r = m_iter // 2
+                                                w_idx = m_iter * 2 + h_sub
+                                                s_idx = local_r * 8 + n_iter * 2 + j
+                                                score = cute.arch.fmax(acc[i], Float32(0.0)) * w_reg[w_idx]
+                                                sums[s_idx] = sums[s_idx] + score
+                                            for local_r in cutlass.range_constexpr(2):
+                                                real_r = local_r * 4 + warp_m
+                                                r_len = my_len0
+                                                if cutlass.const_expr(local_r == 1):
+                                                    r_len = my_len1
+                                                r_mask = my_mask0
+                                                if cutlass.const_expr(local_r == 1):
+                                                    r_mask = my_mask1
+                                                for n_iter in cutlass.range_constexpr(4):
+                                                    n_blk = n_iter * 2 + warp_n
+                                                    mval = Float32(float("-inf"))
+                                                    for j in cutlass.range_constexpr(2):
+                                                        total = sums[local_r * 8 + n_iter * 2 + j]
+                                                        for offset in cutlass.range_constexpr(3):
+                                                            total = total + cute.arch.shuffle_sync_bfly(
+                                                                total, offset=4 << offset
+                                                            )
+                                                        key = rf_tile * KEYS + n_blk * 8 + (lane % 4) * 2 + j
+                                                        if r_mask == 1 and lane < 4 and key < r_len:
+                                                            gOut[real_r, key] = total
+                                                            if cutlass.const_expr(self.emit_block_max):
+                                                                mval = cute.arch.fmax(mval, total)
                                                     if cutlass.const_expr(self.emit_block_max):
-                                                        rf_mval = cute.arch.fmax(rf_mval, rf_total)
-                                            if cutlass.const_expr(self.emit_block_max):
-                                                rf_mval = cute.arch.fmax(
-                                                    rf_mval, cute.arch.shuffle_sync_bfly(rf_mval, offset=1)
-                                                )
-                                                rf_mval = cute.arch.fmax(
-                                                    rf_mval, cute.arch.shuffle_sync_bfly(rf_mval, offset=2)
-                                                )
-                                                rf_blk = rf_tile * 8 + tid // 32
-                                                rf_num_blks = (row_lengths[rf_r] + 7) // 8
-                                                if lane == 0 and row_mask[rf_r] == 1 and rf_blk < rf_num_blks:
-                                                    if rf_blk == rf_num_blks - 1:
-                                                        rf_mval = Float32(float("inf"))
-                                                    gBlockMax[rf_r, rf_blk] = rf_mval
+                                                        mval = cute.arch.fmax(
+                                                            mval, cute.arch.shuffle_sync_bfly(mval, offset=1)
+                                                        )
+                                                        mval = cute.arch.fmax(
+                                                            mval, cute.arch.shuffle_sync_bfly(mval, offset=2)
+                                                        )
+                                                        blk = rf_tile * 8 + n_blk
+                                                        num_blks = (r_len + 7) // 8
+                                                        if r_mask == 1 and lane == 0 and blk < num_blks:
+                                                            if blk == num_blks - 1:
+                                                                mval = Float32(float("inf"))
+                                                            gBlockMax[real_r, blk] = mval
+                                        else:
+                                            rf_acc = cute.make_rmem_tensor(
+                                                thr_mma.partition_shape_C((group * heads, KEYS)), Float32
+                                            )
+                                            rf_acc.fill(0.0)
+                                            for rf_k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
+                                                cute.copy(copy_a, tSsQ[None, None, rf_k], tSrQ_view[None, None, rf_k])
+                                                cute.copy(copy_b, tSsK[None, None, rf_k], tSrK_view[None, None, rf_k])
+                                                cute.gemm(tiled_mma, rf_acc, tSrQ[None, None, rf_k], tSrK[None, None, rf_k], rf_acc)
+                                            rf_sums = cute.make_rmem_tensor(cute.make_layout(2 * group), Float32)
+                                            rf_sums.fill(0.0)
+                                            for rf_i in cutlass.range_constexpr(cute.size(rf_acc)):
+                                                rf_head, rf_column = tScS[rf_i]
+                                                rf_r = (rf_i // 4) * 16 // heads
+                                                rf_score = cute.arch.fmax(rf_acc[rf_i], Float32(0.0)) * sW[rf_head]
+                                                rf_sums[2 * rf_r + rf_column % 2] = rf_sums[2 * rf_r + rf_column % 2] + rf_score
+                                            for rf_r in cutlass.range_constexpr(group):
+                                                rf_mval = Float32(float("-inf"))
+                                                for rf_j in cutlass.range_constexpr(2):
+                                                    rf_total = rf_sums[2 * rf_r + rf_j]
+                                                    for rf_off in cutlass.range_constexpr(3):
+                                                        rf_total = rf_total + cute.arch.shuffle_sync_bfly(
+                                                            rf_total, offset=4 << rf_off
+                                                        )
+                                                    rf_key = rf_tile * KEYS + (tid // 32) * 8 + (lane % 4) * 2 + rf_j
+                                                    if row_mask[rf_r] == 1 and lane < 4 and rf_key < row_lengths[rf_r]:
+                                                        gOut[rf_r, rf_key] = rf_total
+                                                        if cutlass.const_expr(self.emit_block_max):
+                                                            rf_mval = cute.arch.fmax(rf_mval, rf_total)
+                                                if cutlass.const_expr(self.emit_block_max):
+                                                    rf_mval = cute.arch.fmax(
+                                                        rf_mval, cute.arch.shuffle_sync_bfly(rf_mval, offset=1)
+                                                    )
+                                                    rf_mval = cute.arch.fmax(
+                                                        rf_mval, cute.arch.shuffle_sync_bfly(rf_mval, offset=2)
+                                                    )
+                                                    rf_blk = rf_tile * 8 + tid // 32
+                                                    rf_num_blks = (row_lengths[rf_r] + 7) // 8
+                                                    if lane == 0 and row_mask[rf_r] == 1 and rf_blk < rf_num_blks:
+                                                        if rf_blk == rf_num_blks - 1:
+                                                            rf_mval = Float32(float("inf"))
+                                                        gBlockMax[rf_r, rf_blk] = rf_mval
+                                        # <<< MQA_LOGITS_V092_PATCH:mqa_kernel_multi_mma v1 END
                                         cute.arch.barrier()
                         tile_end = tile_begin
                 if cutlass.const_expr(
@@ -1695,54 +1866,76 @@ class MqaLogits:
                     tSsK1 = thr_copy_b.partition_S(sK1)
                     tKsK0 = thr_store.partition_D(sK0)
                     tKsK1 = thr_store.partition_D(sK1)
-                    db_tile_page_ok = Int32(0)
-                    db_tile_page = Int32(0)
-                    db_tile_page_offset = Int64(0)
-                    if cutlass.const_expr(self.paged and block == 0):
-                        if block_size > 0 and block_size % KEYS == 0:
-                            db_tile_page_ok = Int32(1)
-                            db_tile_page = issue_s32(block_table + (Int64(request) * Int64(block_table_stride) + Int64(((tile_begin) * KEYS) // block_size)) * 4)
-                            db_tile_page_offset = Int64(((tile_begin) * KEYS) % block_size)
-                    if cutlass.const_expr(block > 0):
-                        if hoist_ok == 1:
-                            for db_m in cutlass.range_constexpr(KEYS // 16):
-                                db_key = (tile_begin) * KEYS + tid // 16 + 16 * db_m
-                                db_cand_idx = ((tile_begin) * KEYS + (tid // 32) * 2 + 16 * db_m) // block
-                                db_listed = Int32(0)
-                                if lane == 0:
-                                    db_listed = Int32(-1)
-                                    if db_cand_idx * block < length:
-                                        db_listed = issue_s32(candidates + (Int64(row) * Int64(candidate_stride) + Int64(db_cand_idx)) * 4)
-                                db_shfl_v = Int32(0)
-                                if lane == 0:
-                                    db_shfl_v = db_listed
-                                db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=1)
-                                db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=2)
-                                db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=4)
-                                db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=8)
-                                db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=16)
-                                db_listed = db_shfl_v
-                                db_page = Int32(0)
-                                if lane == 0:
-                                    db_page = Int32(-1)
-                                    if db_listed >= 0 and db_listed * block < positions:
-                                        db_page = issue_s32(block_table + (Int64(request) * Int64(block_table_stride) + Int64((db_listed * block) // block_size)) * 4)
-                                db_shfl_v = Int32(0)
-                                if lane == 0:
-                                    db_shfl_v = db_page
-                                db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=1)
-                                db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=2)
-                                db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=4)
-                                db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=8)
-                                db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=16)
-                                db_page = db_shfl_v
-                                db_position = db_listed * block + db_key % block
-                                present_buf[db_m] = Int32(0)
-                                if db_key < length and db_listed >= 0 and db_position < positions:
-                                    present_buf[db_m] = Int32(1)
-                                listed_buf[db_m] = db_listed
-                                pos_buf[db_m] = (db_listed * block) % block_size + db_key % block
-                                page_buf[db_m] = db_page
+                    # >>> MQA_LOGITS_V092_PATCH:mqa_kernel_db_guard v1 BEGIN
+                    if tile_begin < tile_end:
+                        db_tile_page_ok = Int32(0)
+                        db_tile_page = Int32(0)
+                        db_tile_page_offset = Int64(0)
+                        if cutlass.const_expr(self.paged and block == 0):
+                            if block_size > 0 and block_size % KEYS == 0:
+                                db_tile_page_ok = Int32(1)
+                                db_tile_page = issue_s32(block_table + (Int64(request) * Int64(block_table_stride) + Int64(((tile_begin) * KEYS) // block_size)) * 4)
+                                db_tile_page_offset = Int64(((tile_begin) * KEYS) % block_size)
+                        if cutlass.const_expr(block > 0):
+                            if hoist_ok == 1:
+                                for db_m in cutlass.range_constexpr(KEYS // 16):
+                                    db_key = (tile_begin) * KEYS + tid // 16 + 16 * db_m
+                                    db_cand_idx = ((tile_begin) * KEYS + (tid // 32) * 2 + 16 * db_m) // block
+                                    db_listed = Int32(0)
+                                    if lane == 0:
+                                        db_listed = Int32(-1)
+                                        if db_cand_idx * block < length:
+                                            db_listed = issue_s32(candidates + (Int64(row) * Int64(candidate_stride) + Int64(db_cand_idx)) * 4)
+                                    db_shfl_v = Int32(0)
+                                    if lane == 0:
+                                        db_shfl_v = db_listed
+                                    db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=1)
+                                    db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=2)
+                                    db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=4)
+                                    db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=8)
+                                    db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=16)
+                                    db_listed = db_shfl_v
+                                    db_page = Int32(0)
+                                    if lane == 0:
+                                        db_page = Int32(-1)
+                                        if db_listed >= 0 and db_listed * block < positions:
+                                            db_page = issue_s32(block_table + (Int64(request) * Int64(block_table_stride) + Int64((db_listed * block) // block_size)) * 4)
+                                    db_shfl_v = Int32(0)
+                                    if lane == 0:
+                                        db_shfl_v = db_page
+                                    db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=1)
+                                    db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=2)
+                                    db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=4)
+                                    db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=8)
+                                    db_shfl_v = db_shfl_v + cute.arch.shuffle_sync_bfly(db_shfl_v, offset=16)
+                                    db_page = db_shfl_v
+                                    db_position = db_listed * block + db_key % block
+                                    present_buf[db_m] = Int32(0)
+                                    if db_key < length and db_listed >= 0 and db_position < positions:
+                                        present_buf[db_m] = Int32(1)
+                                    listed_buf[db_m] = db_listed
+                                    pos_buf[db_m] = (db_listed * block) % block_size + db_key % block
+                                    page_buf[db_m] = db_page
+                            else:
+                                for db_m in cutlass.range_constexpr(KEYS // 16):
+                                    db_key = (tile_begin) * KEYS + tid // 16 + 16 * db_m
+                                    present_buf[db_m] = Int32(0)
+                                    listed_buf[db_m] = Int32(-1)
+                                    pos_buf[db_m] = db_key
+                                    if db_key < length:
+                                        present_buf[db_m] = Int32(1)
+                                    if present_buf[db_m] == 1:
+                                        listed_buf[db_m] = issue_s32(candidates + (Int64(row) * Int64(candidate_stride) + Int64(db_key // block)) * 4)
+                                for db_m in cutlass.range_constexpr(KEYS // 16):
+                                    db_key = (tile_begin) * KEYS + tid // 16 + 16 * db_m
+                                    if present_buf[db_m] == 1:
+                                        db_position = listed_buf[db_m] * block + db_key % block
+                                        pos_buf[db_m] = db_position
+                                        if listed_buf[db_m] < 0 or db_position >= positions:
+                                            present_buf[db_m] = Int32(0)
+                                    if cutlass.const_expr(self.paged):
+                                        if present_buf[db_m] == 1:
+                                            page_buf[db_m] = issue_s32(block_table + (Int64(request) * Int64(block_table_stride) + Int64(pos_buf[db_m] // block_size)) * 4)
                         else:
                             for db_m in cutlass.range_constexpr(KEYS // 16):
                                 db_key = (tile_begin) * KEYS + tid // 16 + 16 * db_m
@@ -1751,75 +1944,56 @@ class MqaLogits:
                                 pos_buf[db_m] = db_key
                                 if db_key < length:
                                     present_buf[db_m] = Int32(1)
-                                if present_buf[db_m] == 1:
-                                    listed_buf[db_m] = issue_s32(candidates + (Int64(row) * Int64(candidate_stride) + Int64(db_key // block)) * 4)
-                            for db_m in cutlass.range_constexpr(KEYS // 16):
-                                db_key = (tile_begin) * KEYS + tid // 16 + 16 * db_m
-                                if present_buf[db_m] == 1:
-                                    db_position = listed_buf[db_m] * block + db_key % block
-                                    pos_buf[db_m] = db_position
-                                    if listed_buf[db_m] < 0 or db_position >= positions:
-                                        present_buf[db_m] = Int32(0)
-                                if cutlass.const_expr(self.paged):
+                            if cutlass.const_expr(self.paged):
+                                for db_m in cutlass.range_constexpr(KEYS // 16):
+                                    db_key = (tile_begin) * KEYS + tid // 16 + 16 * db_m
                                     if present_buf[db_m] == 1:
-                                        page_buf[db_m] = issue_s32(block_table + (Int64(request) * Int64(block_table_stride) + Int64(pos_buf[db_m] // block_size)) * 4)
-                    else:
+                                        if db_tile_page_ok == 0:
+                                            page_buf[db_m] = issue_s32(block_table + (Int64(request) * Int64(block_table_stride) + Int64(pos_buf[db_m] // block_size)) * 4)
                         for db_m in cutlass.range_constexpr(KEYS // 16):
                             db_key = (tile_begin) * KEYS + tid // 16 + 16 * db_m
-                            present_buf[db_m] = Int32(0)
-                            listed_buf[db_m] = Int32(-1)
-                            pos_buf[db_m] = db_key
-                            if db_key < length:
-                                present_buf[db_m] = Int32(1)
-                        if cutlass.const_expr(self.paged):
-                            for db_m in cutlass.range_constexpr(KEYS // 16):
-                                db_key = (tile_begin) * KEYS + tid // 16 + 16 * db_m
-                                if present_buf[db_m] == 1:
-                                    if db_tile_page_ok == 0:
-                                        page_buf[db_m] = issue_s32(block_table + (Int64(request) * Int64(block_table_stride) + Int64(pos_buf[db_m] // block_size)) * 4)
-                    for db_m in cutlass.range_constexpr(KEYS // 16):
-                        db_key = (tile_begin) * KEYS + tid // 16 + 16 * db_m
-                        if present_buf[db_m] == 1:
-                            db_values = Int64(0)
-                            db_scales = Int64(0)
-                            if cutlass.const_expr(self.paged):
-                                db_base = Int64(0)
-                                db_offset = Int64(0)
-                                if cutlass.const_expr(block == 0):
-                                    if db_tile_page_ok == 1:
-                                        db_base = k_values + Int64(db_tile_page) * block_bytes
-                                        db_offset = db_tile_page_offset + Int64(db_key % KEYS)
+                            if present_buf[db_m] == 1:
+                                db_values = Int64(0)
+                                db_scales = Int64(0)
+                                if cutlass.const_expr(self.paged):
+                                    db_base = Int64(0)
+                                    db_offset = Int64(0)
+                                    if cutlass.const_expr(block == 0):
+                                        if db_tile_page_ok == 1:
+                                            db_base = k_values + Int64(db_tile_page) * block_bytes
+                                            db_offset = db_tile_page_offset + Int64(db_key % KEYS)
+                                        else:
+                                            db_base = k_values + Int64(page_buf[db_m]) * block_bytes
+                                            db_offset = Int64(pos_buf[db_m] % block_size)
                                     else:
                                         db_base = k_values + Int64(page_buf[db_m]) * block_bytes
                                         db_offset = Int64(pos_buf[db_m] % block_size)
+                                    db_values = db_base + db_offset * 64
+                                    db_scales = db_base + Int64(block_size) * 64 + db_offset * 4
                                 else:
-                                    db_base = k_values + Int64(page_buf[db_m]) * block_bytes
-                                    db_offset = Int64(pos_buf[db_m] % block_size)
-                                db_values = db_base + db_offset * 64
-                                db_scales = db_base + Int64(block_size) * 64 + db_offset * 4
+                                    db_index = Int64(start + db_key)
+                                    db_values = k_values + db_index * 64
+                                    db_scales = k_scales + db_index * 4
+                                codes_buf[db_m] = issue_u32(db_values + chunk * 4)
+                                scales_buf[db_m] = issue_u32(db_scales)
                             else:
-                                db_index = Int64(start + db_key)
-                                db_values = k_values + db_index * 64
-                                db_scales = k_scales + db_index * 4
-                            codes_buf[db_m] = issue_u32(db_values + chunk * 4)
-                            scales_buf[db_m] = issue_u32(db_scales)
-                        else:
-                            codes_buf[db_m] = Uint32(0)
-                            scales_buf[db_m] = Uint32(0)
-                        if cutlass.const_expr(block > 0):
-                            if chunk == 0:
-                                if present_buf[db_m] == 1:
-                                    sScale0[tid // 16 + 16 * db_m] = Float32(1.0)
-                                else:
-                                    sScale0[tid // 16 + 16 * db_m] = Float32(0.0)
-                    for db_m in cutlass.range_constexpr(KEYS // 16):
-                        db_keys = rK[None, db_m, None]
-                        if present_buf[db_m] == 1:
-                            _decode_mxfp4_words(codes_buf[db_m], scales_buf[db_m], chunk, db_keys)
-                        else:
-                            db_keys.fill(0)
-                    cute.copy(store, rK, tKsK0)
-                    cute.arch.barrier()
+                                codes_buf[db_m] = Uint32(0)
+                                scales_buf[db_m] = Uint32(0)
+                            if cutlass.const_expr(block > 0):
+                                if chunk == 0:
+                                    if present_buf[db_m] == 1:
+                                        sScale0[tid // 16 + 16 * db_m] = Float32(1.0)
+                                    else:
+                                        sScale0[tid // 16 + 16 * db_m] = Float32(0.0)
+                        for db_m in cutlass.range_constexpr(KEYS // 16):
+                            db_keys = rK[None, db_m, None]
+                            if present_buf[db_m] == 1:
+                                _decode_mxfp4_words(codes_buf[db_m], scales_buf[db_m], chunk, db_keys)
+                            else:
+                                db_keys.fill(0)
+                        cute.copy(store, rK, tKsK0)
+                        cute.arch.barrier()
+                    # <<< MQA_LOGITS_V092_PATCH:mqa_kernel_db_guard v1 END
                     for db_tile in cutlass.range(tile_begin, tile_end, unroll=1):
                         stage = (db_tile - tile_begin) & 1
                         has_next = Int32(0)
@@ -1949,59 +2123,118 @@ class MqaLogits:
                                                 sScale0[tid // 16 + 16 * db_m] = Float32(1.0)
                                             else:
                                                 sScale0[tid // 16 + 16 * db_m] = Float32(0.0)
-                        db_acc = cute.make_rmem_tensor(
-                            thr_mma.partition_shape_C((group * heads, KEYS)), Float32
-                        )
-                        db_acc.fill(0.0)
-                        for db_k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
-                            cute.copy(copy_a, tSsQ[None, None, db_k], tSrQ_view[None, None, db_k])
-                            if stage == 0:
-                                cute.copy(copy_b, tSsK0[None, None, db_k], tSrK_view[None, None, db_k])
-                            else:
-                                cute.copy(copy_b, tSsK1[None, None, db_k], tSrK_view[None, None, db_k])
-                            cute.gemm(tiled_mma, db_acc, tSrQ[None, None, db_k], tSrK[None, None, db_k], db_acc)
-                        db_sums = cute.make_rmem_tensor(cute.make_layout(2 * group), Float32)
-                        db_sums.fill(0.0)
-                        for db_i in cutlass.range_constexpr(cute.size(db_acc)):
-                            db_head, db_column = tScS[db_i]
-                            db_r = (db_i // 4) * 16 // heads
-                            db_score = cute.arch.fmax(db_acc[db_i], Float32(0.0)) * sW[db_head]
-                            db_sums[2 * db_r + db_column % 2] = db_sums[2 * db_r + db_column % 2] + db_score
-                        for db_r in cutlass.range_constexpr(group):
-                            db_mval = Float32(float("-inf"))
-                            for db_j in cutlass.range_constexpr(2):
-                                db_total = db_sums[2 * db_r + db_j]
-                                for db_off in cutlass.range_constexpr(3):
-                                    db_total = db_total + cute.arch.shuffle_sync_bfly(
-                                        db_total, offset=4 << db_off
-                                    )
-                                db_key = db_tile * KEYS + (tid // 32) * 8 + (lane % 4) * 2 + db_j
-                                if lane < 4 and db_key < row_lengths[db_r]:
-                                    if cutlass.const_expr(block > 0):
-                                        db_scale = Float32(1.0)
-                                        if stage == 0:
-                                            db_scale = sScale0[db_key - db_tile * KEYS]
-                                        else:
-                                            db_scale = sScale1[db_key - db_tile * KEYS]
-                                        db_total = db_total * db_scale
-                                        if db_scale == Float32(0.0):
-                                            db_total = Float32(float("-inf"))
-                                    gOut[db_r, db_key] = db_total
+                        # >>> MQA_LOGITS_V092_PATCH:mqa_kernel_db_mma v1 BEGIN
+                        if cutlass.const_expr(self.mma_4x2):
+                            acc = cute.make_rmem_tensor(
+                                thr_mma.partition_shape_C((group * heads, KEYS)), Float32
+                            )
+                            acc.fill(0.0)
+                            for k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
+                                cute.copy(copy_a, tSsQ[None, None, k], tSrQ_view[None, None, k])
+                                if stage == 0:
+                                    cute.copy(copy_b, tSsK0[None, None, k], tSrK_view[None, None, k])
+                                else:
+                                    cute.copy(copy_b, tSsK1[None, None, k], tSrK_view[None, None, k])
+                                cute.gemm(tiled_mma, acc, tSrQ[None, None, k], tSrK[None, None, k], acc)
+                            sums = cute.make_rmem_tensor(cute.make_layout(16), Float32)
+                            sums.fill(0.0)
+                            for i in cutlass.range_constexpr(cute.size(acc)):
+                                m_iter = (i // 4) % 4
+                                n_iter = i // 16
+                                h_sub = (i % 4) // 2
+                                j = i % 2
+                                local_r = m_iter // 2
+                                w_idx = m_iter * 2 + h_sub
+                                s_idx = local_r * 8 + n_iter * 2 + j
+                                score = cute.arch.fmax(acc[i], Float32(0.0)) * w_reg[w_idx]
+                                sums[s_idx] = sums[s_idx] + score
+                            for local_r in cutlass.range_constexpr(2):
+                                real_r = local_r * 4 + warp_m
+                                r_len = my_len0
+                                if cutlass.const_expr(local_r == 1):
+                                    r_len = my_len1
+                                for n_iter in cutlass.range_constexpr(4):
+                                    n_blk = n_iter * 2 + warp_n
+                                    mval = Float32(float("-inf"))
+                                    for j in cutlass.range_constexpr(2):
+                                        total = sums[local_r * 8 + n_iter * 2 + j]
+                                        for offset in cutlass.range_constexpr(3):
+                                            total = total + cute.arch.shuffle_sync_bfly(
+                                                total, offset=4 << offset
+                                            )
+                                        key = db_tile * KEYS + n_blk * 8 + (lane % 4) * 2 + j
+                                        if lane < 4 and key < r_len:
+                                            gOut[real_r, key] = total
+                                            if cutlass.const_expr(self.emit_block_max):
+                                                mval = cute.arch.fmax(mval, total)
                                     if cutlass.const_expr(self.emit_block_max):
-                                        db_mval = cute.arch.fmax(db_mval, db_total)
-                            if cutlass.const_expr(self.emit_block_max):
-                                db_mval = cute.arch.fmax(
-                                    db_mval, cute.arch.shuffle_sync_bfly(db_mval, offset=1)
-                                )
-                                db_mval = cute.arch.fmax(
-                                    db_mval, cute.arch.shuffle_sync_bfly(db_mval, offset=2)
-                                )
-                                db_blk = db_tile * 8 + tid // 32
-                                db_num_blks = (row_lengths[db_r] + 7) // 8
-                                if lane == 0 and db_blk < db_num_blks:
-                                    if db_blk == db_num_blks - 1:
-                                        db_mval = Float32(float("inf"))
-                                    gBlockMax[db_r, db_blk] = db_mval
+                                        mval = cute.arch.fmax(
+                                            mval, cute.arch.shuffle_sync_bfly(mval, offset=1)
+                                        )
+                                        mval = cute.arch.fmax(
+                                            mval, cute.arch.shuffle_sync_bfly(mval, offset=2)
+                                        )
+                                        blk = db_tile * 8 + n_blk
+                                        num_blks = (r_len + 7) // 8
+                                        if lane == 0 and blk < num_blks:
+                                            if blk == num_blks - 1:
+                                                mval = Float32(float("inf"))
+                                            gBlockMax[real_r, blk] = mval
+                        else:
+                            db_acc = cute.make_rmem_tensor(
+                                thr_mma.partition_shape_C((group * heads, KEYS)), Float32
+                            )
+                            db_acc.fill(0.0)
+                            for db_k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
+                                cute.copy(copy_a, tSsQ[None, None, db_k], tSrQ_view[None, None, db_k])
+                                if stage == 0:
+                                    cute.copy(copy_b, tSsK0[None, None, db_k], tSrK_view[None, None, db_k])
+                                else:
+                                    cute.copy(copy_b, tSsK1[None, None, db_k], tSrK_view[None, None, db_k])
+                                cute.gemm(tiled_mma, db_acc, tSrQ[None, None, db_k], tSrK[None, None, db_k], db_acc)
+                            db_sums = cute.make_rmem_tensor(cute.make_layout(2 * group), Float32)
+                            db_sums.fill(0.0)
+                            for db_i in cutlass.range_constexpr(cute.size(db_acc)):
+                                db_head, db_column = tScS[db_i]
+                                db_r = (db_i // 4) * 16 // heads
+                                db_score = cute.arch.fmax(db_acc[db_i], Float32(0.0)) * sW[db_head]
+                                db_sums[2 * db_r + db_column % 2] = db_sums[2 * db_r + db_column % 2] + db_score
+                            for db_r in cutlass.range_constexpr(group):
+                                db_mval = Float32(float("-inf"))
+                                for db_j in cutlass.range_constexpr(2):
+                                    db_total = db_sums[2 * db_r + db_j]
+                                    for db_off in cutlass.range_constexpr(3):
+                                        db_total = db_total + cute.arch.shuffle_sync_bfly(
+                                            db_total, offset=4 << db_off
+                                        )
+                                    db_key = db_tile * KEYS + (tid // 32) * 8 + (lane % 4) * 2 + db_j
+                                    if lane < 4 and db_key < row_lengths[db_r]:
+                                        if cutlass.const_expr(block > 0):
+                                            db_scale = Float32(1.0)
+                                            if stage == 0:
+                                                db_scale = sScale0[db_key - db_tile * KEYS]
+                                            else:
+                                                db_scale = sScale1[db_key - db_tile * KEYS]
+                                            db_total = db_total * db_scale
+                                            if db_scale == Float32(0.0):
+                                                db_total = Float32(float("-inf"))
+                                        gOut[db_r, db_key] = db_total
+                                        if cutlass.const_expr(self.emit_block_max):
+                                            db_mval = cute.arch.fmax(db_mval, db_total)
+                                if cutlass.const_expr(self.emit_block_max):
+                                    db_mval = cute.arch.fmax(
+                                        db_mval, cute.arch.shuffle_sync_bfly(db_mval, offset=1)
+                                    )
+                                    db_mval = cute.arch.fmax(
+                                        db_mval, cute.arch.shuffle_sync_bfly(db_mval, offset=2)
+                                    )
+                                    db_blk = db_tile * 8 + tid // 32
+                                    db_num_blks = (row_lengths[db_r] + 7) // 8
+                                    if lane == 0 and db_blk < db_num_blks:
+                                        if db_blk == db_num_blks - 1:
+                                            db_mval = Float32(float("inf"))
+                                        gBlockMax[db_r, db_blk] = db_mval
+                        # <<< MQA_LOGITS_V092_PATCH:mqa_kernel_db_mma v1 END
                         if has_next == 1:
                             for db_m in cutlass.range_constexpr(KEYS // 16):
                                 db_keys = rK[None, db_m, None]
@@ -2226,62 +2459,118 @@ class MqaLogits:
                     cute.arch.barrier()
 
                     # ---- S = Q K^T, then sum_h w_h relu(S) ----
-                    acc = cute.make_rmem_tensor(
-                        thr_mma.partition_shape_C((group * heads, KEYS)), Float32
-                    )
-                    acc.fill(0.0)
-                    for k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
-                        cute.copy(copy_a, tSsQ[None, None, k], tSrQ_view[None, None, k])
-                        cute.copy(copy_b, tSsK[None, None, k], tSrK_view[None, None, k])
-                        cute.gemm(
-                            tiled_mma,
-                            acc,
-                            tSrQ[None, None, k],
-                            tSrK[None, None, k],
-                            acc,
+                    # >>> MQA_LOGITS_V092_PATCH:mqa_kernel_single_mma v1 BEGIN
+                    if cutlass.const_expr(self.mma_4x2):
+                        acc = cute.make_rmem_tensor(
+                            thr_mma.partition_shape_C((group * heads, KEYS)), Float32
                         )
-                    # A thread holds rows g, g + 8 of each 16-head block and columns
-                    # 2t, 2t + 1 of its warp's 8 keys (g = lane / 4, t = lane % 4).
-                    # Value i is in the 16-head block i // 4 of row
-                    # (i // 4) * 16 // heads.
-                    sums = cute.make_rmem_tensor(cute.make_layout(2 * group), Float32)
-                    sums.fill(0.0)
-                    for i in cutlass.range_constexpr(cute.size(acc)):
-                        head, column = tScS[i]
-                        r = (i // 4) * 16 // heads
-                        score = cute.arch.fmax(acc[i], Float32(0.0)) * sW[head]
-                        sums[2 * r + column % 2] = sums[2 * r + column % 2] + score
-                    for r in cutlass.range_constexpr(group):
-                        mval = Float32(float("-inf"))
-                        for j in cutlass.range_constexpr(2):
-                            total = sums[2 * r + j]
-                            for offset in cutlass.range_constexpr(3):
-                                total = total + cute.arch.shuffle_sync_bfly(
-                                    total, offset=4 << offset
-                                )
-                            key = tile * KEYS + (tid // 32) * 8 + (lane % 4) * 2 + j
-                            if lane < 4 and key < row_lengths[r]:
-                                if cutlass.const_expr(block > 0):
-                                    scale = sScale[key - tile * KEYS]
-                                    total = total * scale
-                                    if scale == Float32(0.0):
-                                        total = Float32(float("-inf"))
-                                gOut[r, key] = total
+                        acc.fill(0.0)
+                        for k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
+                            cute.copy(copy_a, tSsQ[None, None, k], tSrQ_view[None, None, k])
+                            cute.copy(copy_b, tSsK[None, None, k], tSrK_view[None, None, k])
+                            cute.gemm(tiled_mma, acc, tSrQ[None, None, k], tSrK[None, None, k], acc)
+                        sums = cute.make_rmem_tensor(cute.make_layout(16), Float32)
+                        sums.fill(0.0)
+                        for i in cutlass.range_constexpr(cute.size(acc)):
+                            m_iter = (i // 4) % 4
+                            n_iter = i // 16
+                            h_sub = (i % 4) // 2
+                            j = i % 2
+                            local_r = m_iter // 2
+                            w_idx = m_iter * 2 + h_sub
+                            s_idx = local_r * 8 + n_iter * 2 + j
+                            score = cute.arch.fmax(acc[i], Float32(0.0)) * w_reg[w_idx]
+                            sums[s_idx] = sums[s_idx] + score
+                        for local_r in cutlass.range_constexpr(2):
+                            real_r = local_r * 4 + warp_m
+                            r_len = my_len0
+                            if cutlass.const_expr(local_r == 1):
+                                r_len = my_len1
+                            for n_iter in cutlass.range_constexpr(4):
+                                n_blk = n_iter * 2 + warp_n
+                                mval = Float32(float("-inf"))
+                                for j in cutlass.range_constexpr(2):
+                                    total = sums[local_r * 8 + n_iter * 2 + j]
+                                    for offset in cutlass.range_constexpr(3):
+                                        total = total + cute.arch.shuffle_sync_bfly(
+                                            total, offset=4 << offset
+                                        )
+                                    key = tile * KEYS + n_blk * 8 + (lane % 4) * 2 + j
+                                    if lane < 4 and key < r_len:
+                                        gOut[real_r, key] = total
+                                        if cutlass.const_expr(self.emit_block_max):
+                                            mval = cute.arch.fmax(mval, total)
                                 if cutlass.const_expr(self.emit_block_max):
-                                    mval = cute.arch.fmax(mval, total)
-                        if cutlass.const_expr(self.emit_block_max):
-                            mval = cute.arch.fmax(
-                                mval, cute.arch.shuffle_sync_bfly(mval, offset=1)
+                                    mval = cute.arch.fmax(
+                                        mval, cute.arch.shuffle_sync_bfly(mval, offset=1)
+                                    )
+                                    mval = cute.arch.fmax(
+                                        mval, cute.arch.shuffle_sync_bfly(mval, offset=2)
+                                    )
+                                    blk = tile * 8 + n_blk
+                                    num_blks = (r_len + 7) // 8
+                                    if lane == 0 and blk < num_blks:
+                                        if blk == num_blks - 1:
+                                            mval = Float32(float("inf"))
+                                        gBlockMax[real_r, blk] = mval
+                    else:
+                        acc = cute.make_rmem_tensor(
+                            thr_mma.partition_shape_C((group * heads, KEYS)), Float32
+                        )
+                        acc.fill(0.0)
+                        for k in cutlass.range_constexpr(cute.size(tSsQ.shape[2])):
+                            cute.copy(copy_a, tSsQ[None, None, k], tSrQ_view[None, None, k])
+                            cute.copy(copy_b, tSsK[None, None, k], tSrK_view[None, None, k])
+                            cute.gemm(
+                                tiled_mma,
+                                acc,
+                                tSrQ[None, None, k],
+                                tSrK[None, None, k],
+                                acc,
                             )
-                            mval = cute.arch.fmax(
-                                mval, cute.arch.shuffle_sync_bfly(mval, offset=2)
-                            )
-                            blk = tile * 8 + tid // 32
-                            num_blks = (row_lengths[r] + 7) // 8
-                            if lane == 0 and blk < num_blks:
-                                if blk == num_blks - 1:
-                                    mval = Float32(float("inf"))
-                                gBlockMax[r, blk] = mval
+                        # A thread holds rows g, g + 8 of each 16-head block and columns
+                        # 2t, 2t + 1 of its warp's 8 keys (g = lane / 4, t = lane % 4).
+                        # Value i is in the 16-head block i // 4 of row
+                        # (i // 4) * 16 // heads.
+                        sums = cute.make_rmem_tensor(cute.make_layout(2 * group), Float32)
+                        sums.fill(0.0)
+                        for i in cutlass.range_constexpr(cute.size(acc)):
+                            head, column = tScS[i]
+                            r = (i // 4) * 16 // heads
+                            score = cute.arch.fmax(acc[i], Float32(0.0)) * sW[head]
+                            sums[2 * r + column % 2] = sums[2 * r + column % 2] + score
+                        for r in cutlass.range_constexpr(group):
+                            mval = Float32(float("-inf"))
+                            for j in cutlass.range_constexpr(2):
+                                total = sums[2 * r + j]
+                                for offset in cutlass.range_constexpr(3):
+                                    total = total + cute.arch.shuffle_sync_bfly(
+                                        total, offset=4 << offset
+                                    )
+                                key = tile * KEYS + (tid // 32) * 8 + (lane % 4) * 2 + j
+                                if lane < 4 and key < row_lengths[r]:
+                                    if cutlass.const_expr(block > 0):
+                                        scale = sScale[key - tile * KEYS]
+                                        total = total * scale
+                                        if scale == Float32(0.0):
+                                            total = Float32(float("-inf"))
+                                    gOut[r, key] = total
+                                    if cutlass.const_expr(self.emit_block_max):
+                                        mval = cute.arch.fmax(mval, total)
+                            if cutlass.const_expr(self.emit_block_max):
+                                mval = cute.arch.fmax(
+                                    mval, cute.arch.shuffle_sync_bfly(mval, offset=1)
+                                )
+                                mval = cute.arch.fmax(
+                                    mval, cute.arch.shuffle_sync_bfly(mval, offset=2)
+                                )
+                                blk = tile * 8 + tid // 32
+                                num_blks = (row_lengths[r] + 7) // 8
+                                if lane == 0 and blk < num_blks:
+                                    if blk == num_blks - 1:
+                                        mval = Float32(float("inf"))
+                                    gBlockMax[r, blk] = mval
+                    # <<< MQA_LOGITS_V092_PATCH:mqa_kernel_single_mma v1 END
                     cute.arch.barrier()
 # <<< MQA_LOGITS_V070_PATCH:mqa_kernel v1 END
 
@@ -2311,9 +2600,12 @@ def _kernel(
     has_row_req_ids: bool = False,
     fast_decode: bool = True,
     emit_block_max: bool = False,
+    # >>> MQA_LOGITS_V092_PATCH:mqa_launcher_sig v1 BEGIN
     double_buf: bool = True,
     cand_hoist: bool = True,
+    mma_4x2: bool = False,
 ):
+    # <<< MQA_LOGITS_V092_PATCH:mqa_launcher_sig v1 END
     """`MqaLogits` compiled for a device, key source, head count, candidate
     block size (0: dense rows), row group, key format, fast BF16x2 decode,
     fused block-max output, double-buffered sK and warp candidate hoist."""
@@ -2328,9 +2620,12 @@ def _kernel(
                 has_row_req_ids,
                 fast_decode,
                 emit_block_max,
+                # >>> MQA_LOGITS_V092_PATCH:mqa_launcher_call v1 BEGIN
                 double_buf,
                 cand_hoist,
+                mma_4x2,
             ),
+                # <<< MQA_LOGITS_V092_PATCH:mqa_launcher_call v1 END
             Int64(0),
             Int64(0),
             _fake(Float32, 4),
@@ -2428,10 +2723,21 @@ def mqa_logits(
     bm_ptr = _pointer(Float32, block_max_out if emit_block_max else out, 4)
     bm_stride = Int32(block_max_out.stride(0) if emit_block_max else 0)
     group = _ragged_prefill_group(heads, rows)
+    # >>> MQA_LOGITS_V092_PATCH:mqa_ragged_gate v1 BEGIN
     aligned = (rows // group) * group if group > 1 and rows >= group else 0
+    mma_4x2 = bool(
+        aligned > 0
+        and _prefill_mma_4x2_enabled()
+        and group == 8
+        and heads == 32
+        and fast_decode
+    )
     if aligned > 0:
+    # <<< MQA_LOGITS_V092_PATCH:mqa_ragged_gate v1 END
+        # >>> MQA_LOGITS_V092_PATCH:mqa_ragged_aligned_call v1 BEGIN
         groups = aligned // group
         splits = _ragged_prefill_splits(max_len, groups)
+        prefill_db = _prefill_double_buf_enabled() if mma_4x2 else double_buf
         _kernel(
             q_values.device.index,
             False,
@@ -2442,9 +2748,11 @@ def mqa_logits(
             False,
             fast_decode,
             emit_block_max,
-            double_buf,
+            prefill_db,
             cand_hoist,
+            mma_4x2,
         )(
+        # <<< MQA_LOGITS_V092_PATCH:mqa_ragged_aligned_call v1 END
             Int64(q_values.data_ptr()),
             Int64(q_scales.data_ptr()),
             _pointer(Float32, weights, 4),
@@ -2470,6 +2778,7 @@ def mqa_logits(
             current_cu_stream(),
         )
     if aligned < rows:
+        # >>> MQA_LOGITS_V092_PATCH:mqa_ragged_tail_call v1 BEGIN
         tail = rows - aligned
         splits = _ragged_prefill_splits(max_len, tail)
         out_tail = out[aligned:]
@@ -2486,7 +2795,9 @@ def mqa_logits(
             emit_block_max,
             double_buf,
             cand_hoist,
+            False,
         )(
+        # <<< MQA_LOGITS_V092_PATCH:mqa_ragged_tail_call v1 END
             Int64(
                 q_values.data_ptr()
                 + aligned * heads * 64

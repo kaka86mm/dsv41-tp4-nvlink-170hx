@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/dsv41/hero-banner.svg" alt="dsv41-tp4-nvlink-170hx v0.9.0 — DeepSeek-V4.1-Flash-1214 双 NV12 TP=4 on 4x CMP 170HX 80GB" width="100%"/>
+  <img src="assets/dsv41/hero-banner.svg" alt="dsv41-tp4-nvlink-170hx v0.9.2 — DeepSeek-V4.1-Flash-1214 双 NV12 TP=4 on 4x CMP 170HX 80GB" width="100%"/>
 </p>
 
 <p align="center">
@@ -14,13 +14,44 @@
 </p>
 
 <p align="center">
-  面向四张 <b>NVIDIA CMP 170HX 80GB</b>（<b>270 W</b> 功限）的生产级 <b>Dual-NV12 TP=4</b> 部署栈、<b>77/77 全零局部溢出 SM80 定制算子栈（55 个启用 + 22 个环境变量关闭；73/77 STACK:0,LOCAL:0 + 4/77 coal_v2 STACK:16,LOCAL:0；另含 10 个独立验证核 = 87/87）</b>与 24 个只读 Overlay 套件，运行官方未魔改 <b>DeepSeek-V4.1-Flash-1214</b>（<code>MXFP4/FP8 · 1M 上下文 · DSpark k=5 · 原生视觉</code>）。<br/>
-  基于 <a href="https://github.com/canoziia/vllm-sm80">canoziia/vllm-sm80</a> 零镜像重建 —— <b>冷预填四档全线破纪录达 15.80K</b>（<code>32K–256K</code> 实测 <b>15,800 / 15,206 / 14,613 / 13,272 tok/s</b>，较 <code>v0.8.1</code> 再涨 <b>+1.53%–+3.00%</b>）；<b>生产短上下文 <code>C=32</code>（<code>T=1.0, p=0.95</code>）历史性破 5,150 且进 36 ms</b>（<b>5,151.8 tok/s @ 35.86 ms/步</b>，<b>+2.96% / -1.07 ms</b>；三档 counting 全破 5,030）；<b>120K <code>C=1</code> 热 TTFT 压至 0.503–0.526 s</b>（<b>-4.2% ~ -15.7%</b>）、<b><code>C=8</code> 热 TTFT 压至 1.524–1.637 s</b>（<b>-3.6% ~ -11.1%</b>），并刷新 <b>120K <code>C=32</code> prose 新高</b>（<b>1,818.0 / 1,749.4 tok/s</b>，<b>-0.72 / -1.60 ms</b>；<code>code</code> 中位步耗时 <b>38.02–38.63 ms</b>）；Dual-NV12 HostKV 提供 <b>3.20M–7.07M 活跃 KV</b>，启动空闲显存 <code>1,155–1,207 MiB/GPU</code>（333K+32×120K 重压静置余 <b><code>447–499 MiB/GPU</code></b>，较 <code>v0.8.1</code> <b>+134 MiB</b>），全程 <code>0</code> 抢占、<code>0</code> OOM、<code>0</code> Xid。
+  面向四张 <b>NVIDIA CMP 170HX 80GB</b>（<b>270 W</b> 功限）的生产级 <b>Dual-NV12 TP=4</b> 部署栈、<b>77/77 全零局部溢出 SM80 定制算子栈（55 个启用 + 22 个环境变量关闭；73/77 STACK:0,LOCAL:0 + 4/77 coal_v2 STACK:16,LOCAL:0；另含 10 个独立验证核 = 87/87）</b>与 <b>25 个只读 Overlay</b> 套件，运行官方未魔改 <b>DeepSeek-V4.1-Flash-1214</b>（<code>MXFP4/FP8 · 1M 上下文 · DSpark k=5 · 原生视觉</code>）。<br/>
+  基于 <a href="https://github.com/canoziia/vllm-sm80">canoziia/vllm-sm80</a> 零镜像重建 —— <b><code>1M</code> 冷预填历史性破百秒、破万 tok/s</b>（<b>96.50 s / 10,345 tok/s</b>，较 <code>v0.9.0</code> 提速 <b>+17.1% / -16.47 s</b>；<code>512K</code> <b>41.67 s / 12,436 tok/s</b>；<code>64K–256K</code> <b>15.59K / 14.97K / 14.01K tok/s</b>）；位级精确 <b>13.87× 并行 BPE 分词器</b>将 <b><code>1M</code> 热缓存 TTFT 压低 7.97× 至 0.631 s</b>（<code>512K</code> <b>0.307 s</b>、<code>147K</code> <b>0.33 s</b>）；<b><code>1M</code> 深度解码达 193.1 tok/s</b>（单流 <code>C1</code> Think OFF <b>302.3 tok/s</b>、6 轮 Agent 续轮均 TTFT <b>395.9 ms</b>、生产短上下文 <code>C=32</code> <b>5,151.8 tok/s @ 35.86 ms</b>），通过 <b>8/8 线上门禁 + 32×120K 并发压测（32/32 Passkey 命中，3.61M 总 prompt）</b>，提供 <b>3.07M–6.78M 活跃 KV</b>，重压满载余 <code>353–423 MiB/GPU</code>，全程 <code>0</code> 抢占、<code>0</code> OOM、<code>0</code> Xid。
 </p>
 
 ---
 
-## `v0.9.0` 核心升级（六赛道全栈跃升 —— `15.80K` 冷预填、`5,152 tok/s` 36 ms 内生产 `C=32` 与 500 ms 级 120K `C=1` 热 TTFT）
+## `v0.9.2` 核心升级（`1M` 冷预填破百秒破万速、`0.63s` `1M` 热 TTFT 与位级精确并行 BPE 分词）
+
+`v0.9.2`（整合 `v0.9.1`、`v0.9.2` 及 `v0.9.2.1` 深度审计加固）直击 `512K–1M` 二次方预填墙与超长上下文热 TTFT，在保持 `270.00 W` 功限与解码路径零改动（`INDEXER_DOUBLE_BUF=0 / FUSED_BLKMAX=0 / L20_SUBCAND_TOPK=0`）的前提下实现全链 **100% 比特精确**提速：
+
+### `v0.9.2` 实测胜出特性（4× CMP 170HX @ `270 W` 全栈验证）
+- **`(4, 2, 1)` Warp-Tiled MQA 预填 + 仅预填双缓冲 + `TARGET_CTAS=976`**（`VLLM_DSV41_INDEXER_PREFILL_MMA_4X2=1`、`PREFILL_DOUBLE_BUF=1`、`TARGET_CTAS=976`，[`overlays/mqa_logits.py`](overlays/mqa_logits.py)、[`verification/verify_v092_mqa_prefill.py`](verification/verify_v092_mqa_prefill.py)）：
+  - `ldmatrix` 减 `2.13×`、`sQ` SMEM 流量降 `4×`、权重驻留 8 个循环不变寄存器、采用编译期静态 `tScS` 归约索引，并对 `same_start == 0` 多请求组双缓冲序言加 `if tile_begin < tile_end:` 守卫。
+  - GPU-0 验证（[`tp4-270w-1214-v0921-mqa-gpu0.json`](benchmarks/results/tp4-270w-1214-v0921-mqa-gpu0.json)）：**`390` 组 / `8.82` 亿元素 `max_abs_diff = 0.0`**；冷 L2 `4x2+T976+db1` 在 `512K` 提速 **`1.589×`**（`31.09 ms`）、`1M` 提速 **`1.583×`**（`62.55 ms`）。
+- **Compact Indexer Reader 块合并 + 仅预填 L20 Subcand Top-K + `256 MiB` 工作区**（`READER_MIN_N=53248`、`READER_COALESCE=1`、`PREFILL_L20_SUBCAND_TOPK=1`、`MAX_LOGITS_MB=256`、`PREFILL_FUSED_BLKMAX=0`，[`overlays/ampere_indexer.py`](overlays/ampere_indexer.py)、[`verification/verify_v092_prefill_indexer.py`](verification/verify_v092_prefill_indexer.py)）：
+  - GPU-0 验证（[`tp4-270w-1214-v0921-indexer-gpu0.json`](benchmarks/results/tp4-270w-1214-v0921-indexer-gpu0.json)）：Reader 块合并 `1M @ 96 MiB` 提速 **`3.763×`**、`256 MiB` 提速 **`1.409×`**（`bitwise_equal=True`）；L20 `subcand=1 & fused=0` 生产组合 `64K..1,048,576` 全程 **`max_score_diff = 0.0`**。
+- **位级精确并行 BPE 分词器（`VLLM_DSV41_FAST_TOKENIZE=1`, `32` 分块）**（[`overlays/deepseek_v41_tokenizer.py`](overlays/deepseek_v41_tokenizer.py)、[`verification/verify_v091_fast_tokenizer.py`](verification/verify_v091_fast_tokenizer.py)）：
+  - 真实 `DeepSeek-V4.1-Flash-1214` 容器实测 **`96/96` 全过**（`131K: 10.85×`、`524K: 12.20×`、**`1M: 13.87×` [`2.815 → 0.203 s`]**，全部截断与特殊 token 边界 `exact=True`），将 `1M` 热缓存 TTFT 由 `5.028 s` 压缩至 **`0.631 s`（`7.97×`）**。
+- **HostKV `96 MiB` NV12 预填缓冲 + 动态显存预留 + 对端 IPC 校验**（`VLLM_DSV41_HOST_KV_NV12_STAGING_MB=96`，[`overlays/host_kv_offload.py`](overlays/host_kv_offload.py)）：
+  - 零同步 NV12 预填唯一行容量翻倍（`174K → 349K`），动态按环境变量预留显存，并对 NV12 对端 `staging_rows` 做 fail-closed 一致性握手校验。
+
+### 跨设备标准基准 `4K → 1M` 演进总表（`v0.9.0` → `v0.9.1` → `v0.9.2`, `270 W`）
+
+完整四方对比报告（含 `4× DGX Spark` 参考基准、单流/并发/6 轮 Agent/Hard-20/结构化/Logprobs KL）：[`benchmarks/results/spark-vs-170hx-v090-v091-v092-comparison.md`](benchmarks/results/spark-vs-170hx-v090-v091-v092-comparison.md)。
+
+| 上下文深度 | 冷预填 `v0.9.0` | 冷预填 `v0.9.1` | **冷预填 `v0.9.2`** | 热缓存 TTFT `v0.9.0` → **`v0.9.2`** | 深度解码 **`v0.9.2`** |
+|---|---:|---:|---:|---:|---:|
+| **64K**（`65,101`） | `4.505 s`（`14,450`） | `4.198 s`（`15,509`） | **`4.176 s`（`15,591 tok/s`）** | `0.428 s` → **`0.172 s`** | `187.3 tok/s` |
+| **128K**（`129,635`） | `9.216 s`（`14,066`） | `8.778 s`（`14,769`） | **`8.659 s`（`14,971 tok/s`）** | `0.723 s` → **`0.231 s`** | `205.7 tok/s` |
+| **256K**（`258,901`） | `20.023 s`（`12,930`） | `18.947 s`（`13,665`） | **`18.475 s`（`14,014 tok/s`）** | `1.329 s` → **`0.300 s`** | `221.2 tok/s` |
+| **512K**（`518,196`） | `45.867 s`（`11,298`） | `43.870 s`（`11,812`） | **`41.668 s`（`12,436 tok/s`）** | `2.603 s` → **`0.307 s`** | `200.6 tok/s` |
+| **1M**（`998,252`） | `112.967 s`（`8,837`） | `108.651 s`（`9,188`） | **`96.500 s`（`10,345 tok/s`）** | `5.028 s` → **`0.631 s`（`7.97×`）** | **`193.1 tok/s`（`5.18 ms`）** |
+
+*质量与极限压测（`v0.9.2`）：Hard-20 **`20/20` OFF & `20/20` ON**、结构化输出 **`100%`（1K & 64K）**、长输出防退化 **`0/3`**、相对 Pure-FP8 Spark Forward KL **`0.01315`**（`JSD 0.00307`, `PPL 1.100`）；**`8/8` 线上门禁全过**；**`32×120K` 并发压测 `32/32` Passkey 命中（`3.61M` 总 prompt、`0` 抢占、`0` OOM、满载余 `353–423 MiB/GPU`）**。*
+
+---
+
+## 完整继承 `v0.9.0` 六赛道全栈底座（`15.80K` 冷预填、`5,152 tok/s` 36 ms 内生产 `C=32` 与 500 ms 级 120K `C=1` 热 TTFT）
 
 `v0.9.0` 在保持 `270.00 W` 功限不变的前提下系统性验证了 6 条正交优化赛道（`W1–W6`），将全部 **7 项实测胜出特性** 推入线上生产，对每一条负向/显存受限赛道如实保持默认关闭，并将重压后空闲显存余量提升 **`+134 MiB/GPU`**：
 

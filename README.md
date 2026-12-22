@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/dsv41/hero-banner.svg" alt="dsv41-tp4-nvlink-170hx v0.9.0 — DeepSeek-V4.1-Flash-1214 Dual-NV12 TP=4 on 4x CMP 170HX 80GB" width="100%"/>
+  <img src="assets/dsv41/hero-banner.svg" alt="dsv41-tp4-nvlink-170hx v0.9.2 — DeepSeek-V4.1-Flash-1214 Dual-NV12 TP=4 on 4x CMP 170HX 80GB" width="100%"/>
 </p>
 
 <p align="center">
@@ -14,13 +14,44 @@
 </p>
 
 <p align="center">
-  Production <b>Dual-NV12 TP=4</b> deployment stack, <b>77/77 custom SM80 stack kernels at 0 B local spill (55 active + 22 env-gated off; 73/77 STACK:0,LOCAL:0 + 4/77 coal_v2 STACK:16,LOCAL:0; +10 standalone verified = 87/87)</b>, and 24 read-only overlays for official unmodified <b>DeepSeek-V4.1-Flash-1214</b> (<code>MXFP4/FP8 · 1M context · DSpark k=5 · native vision</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
-  Built on top of <a href="https://github.com/canoziia/vllm-sm80">canoziia/vllm-sm80</a> with zero image rebuilds — smashing <b>15.8K cold prefill</b> across <b>4/4 all-time records</b> (<b>15,800 / 15,206 / 14,613 / 13,272 tok/s</b> @ <code>32K–256K</code>, <b>+1.53%–+3.00%</b> over <code>v0.8.1</code>), pushing <b>production short <code>C=32</code> (<code>T=1.0, p=0.95</code>) to 5,151.8 tok/s at 35.86 ms/step</b> (sub-36 ms &amp; &gt;5,150 tok/s, <b>+2.96% / -1.07 ms</b>; all three <code>C=32</code> counting modes &gt;5,030 tok/s), cutting <b>120K <code>C=1</code> warm TTFT to 0.503–0.526 s</b> (<b>-4.2% to -15.7%</b>) and <b><code>C=8</code> warm TTFT to 1.524–1.637 s</b> (<b>-3.6% to -11.1%</b>), and setting new <b>120K <code>C=32</code> prose records</b> (<b>1,818.0 / 1,749.4 tok/s</b>, <b>-0.72 / -1.60 ms</b>; <code>code</code> median step <b>38.02–38.63 ms</b>) — with <b>3.20M–7.07M active KV</b>, <code>1,155–1,207 MiB/GPU</code> post-boot free VRAM (<b><code>447–499 MiB/GPU</code></b> settled post-stress, <b>+134 MiB</b> over <code>v0.8.1</code>), <code>0</code> preemptions, <code>0</code> OOM, and <code>0</code> Xid.
+  Production <b>Dual-NV12 TP=4</b> deployment stack, <b>77/77 custom SM80 stack kernels at 0 B local spill (55 active + 22 env-gated off; 73/77 STACK:0,LOCAL:0 + 4/77 coal_v2 STACK:16,LOCAL:0; +10 standalone verified = 87/87)</b>, and <b>25 read-only overlays</b> for official unmodified <b>DeepSeek-V4.1-Flash-1214</b> (<code>MXFP4/FP8 · 1M context · DSpark k=5 · native vision</code>) on four <b>NVIDIA CMP 170HX 80GB</b> GPUs at <b>270 W</b>.<br/>
+  Built on top of <a href="https://github.com/canoziia/vllm-sm80">canoziia/vllm-sm80</a> with zero image rebuilds — breaking <b>sub-100 s &amp; &gt;10K tok/s on <code>1M</code> cold prefill</b> (<b>96.50 s / 10,345 tok/s</b>, <b>-16.47 s / +17.1%</b> vs <code>v0.9.0</code>; <code>512K</code> <b>41.67 s / 12,436 tok/s</b>; <code>64K–256K</code> <b>15.59K / 14.97K / 14.01K tok/s</b>), cutting <b><code>1M</code> warm cache TTFT by 7.97× to 0.631 s</b> (<code>512K</code> <b>0.307 s</b>, <code>147K</code> <b>0.33 s</b>) via bit-exact <b>13.87× parallel BPE tokenization</b>, pushing <b><code>1M</code> depth decode to 193.1 tok/s</b> (<code>C1</code> Think OFF <b>302.3 tok/s</b>, 6-turn Agent follow-up TTFT <b>395.9 ms</b>, prod short <code>C=32</code> <b>5,151.8 tok/s @ 35.86 ms</b>), and passing <b>8/8 live gates + 32×120K stress (32/32 passkeys, 3.61M prompt tokens)</b> with <b>3.07M–6.78M active KV</b>, <code>353–423 MiB/GPU</code> post-stress free VRAM, <code>0</code> preemptions, <code>0</code> OOM, and <code>0</code> Xid.
 </p>
 
 ---
 
-## What's New in `v0.9.0` (6-Track Full-Stack Release — `15.80K` Prefill, `5,152 tok/s` Sub-36 ms Prod `C=32` & `~500 ms` 120K `C=1` TTFT)
+## What's New in `v0.9.2` (Sub-100s `1M` Cold Prefill, `0.63s` `1M` Warm TTFT & Bit-Exact Parallel BPE Tokenizer)
+
+`v0.9.2` (combining `v0.9.1`, `v0.9.2`, and `v0.9.2.1` deep-audit hardening) attacks the `512K–1M` quadratic prefill wall and long-context warm TTFT with **100% bit-exact** prefill/tokenizer optimizations while keeping decode paths completely untouched (`INDEXER_DOUBLE_BUF=0 / FUSED_BLKMAX=0 / L20_SUBCAND_TOPK=0`) at `270.00 W` PL:
+
+### Active `v0.9.2` Wins (All Verified Live on 4× CMP 170HX @ `270 W`)
+- **`(4, 2, 1)` Warp-Tiled MQA Prefill + Prefill-Only Double-Buffering + `TARGET_CTAS=976`** (`VLLM_DSV41_INDEXER_PREFILL_MMA_4X2=1`, `PREFILL_DOUBLE_BUF=1`, `TARGET_CTAS=976`, [`overlays/mqa_logits.py`](overlays/mqa_logits.py), [`verification/verify_v092_mqa_prefill.py`](verification/verify_v092_mqa_prefill.py)):
+  - Cuts `ldmatrix` `2.13×`, cuts `sQ` SMEM traffic `4×`, holds weights in 8 loop-invariant registers, uses compile-time static `tScS` reduction indices, and guards the double-buffer tile-0 prologue with `if tile_begin < tile_end:` for `same_start == 0` multi-request groups.
+  - GPU-0 verified ([`tp4-270w-1214-v0921-mqa-gpu0.json`](benchmarks/results/tp4-270w-1214-v0921-mqa-gpu0.json)): **`390` configs / `881.8M` elements `max_abs_diff = 0.0`**; Cold-L2 `4x2+T976+db1` achieves **`1.589×`** @ 512K (`31.09 ms`) and **`1.583×`** @ 1M (`62.55 ms`).
+- **Coalesced Compact Indexer Reader + Prefill-Only L20 Subcand Top-K + `256 MiB` Workspace** (`READER_MIN_N=53248`, `READER_COALESCE=1`, `PREFILL_L20_SUBCAND_TOPK=1`, `MAX_LOGITS_MB=256`, `PREFILL_FUSED_BLKMAX=0`, [`overlays/ampere_indexer.py`](overlays/ampere_indexer.py), [`verification/verify_v092_prefill_indexer.py`](verification/verify_v092_prefill_indexer.py)):
+  - GPU-0 verified ([`tp4-270w-1214-v0921-indexer-gpu0.json`](benchmarks/results/tp4-270w-1214-v0921-indexer-gpu0.json)): **`3.763×`** @ 1M (`96 MiB`) & **`1.409×`** @ 1M (`256 MiB`) reader coalescing (`bitwise_equal=True`), and L20 `subcand=1 & fused=0` **`max_score_diff = 0.0`** through `1,048,576`.
+- **Bit-Exact Parallel BPE Tokenizer (`VLLM_DSV41_FAST_TOKENIZE=1`, `32` chunks)** ([`overlays/deepseek_v41_tokenizer.py`](overlays/deepseek_v41_tokenizer.py), [`verification/verify_v091_fast_tokenizer.py`](verification/verify_v091_fast_tokenizer.py)):
+  - Verified **`96/96` PASS** on real `DeepSeek-V4.1-Flash-1214` (`131K: 10.85×`, `524K: 12.20×`, **`1M: 13.87×` [`2.815 → 0.203 s`]**, `exact=True` including full truncation & special-token edge cases), cutting `1M` warm TTFT **`5.028 → 0.631 s` (`7.97×`)**.
+- **HostKV `96 MiB` NV12 Prefill Staging + Dynamic Reserve + Partner IPC Check** (`VLLM_DSV41_HOST_KV_NV12_STAGING_MB=96`, [`overlays/host_kv_offload.py`](overlays/host_kv_offload.py)):
+  - Doubles zero-sync NV12 prefill unique-row capacity (`174K → 349K`), dynamically reserves staging in `estimate_host_kv_offload_gpu_bytes()`, and validates partner `"staging_rows"` equality fail-closed.
+
+### Cross-Device `4K → 1M` Standard Benchmark Summary (`v0.9.0` → `v0.9.1` → `v0.9.2`, `270 W`)
+
+Full 4-way comparison report (including `4× DGX Spark` reference, C1/Concurrency/Agent/Hard-20/Structured/Logprobs KL): [`benchmarks/results/spark-vs-170hx-v090-v091-v092-comparison.md`](benchmarks/results/spark-vs-170hx-v090-v091-v092-comparison.md).
+
+| Context Depth | Cold Prefill `v0.9.0` | Cold Prefill `v0.9.1` | **Cold Prefill `v0.9.2`** | Warm TTFT `v0.9.0` → **`v0.9.2`** | Depth Decode **`v0.9.2`** |
+|---|---:|---:|---:|---:|---:|
+| **64K** (`65,101`) | `4.505 s` (`14,450`) | `4.198 s` (`15,509`) | **`4.176 s` (`15,591 tok/s`)** | `0.428 s` → **`0.172 s`** | `187.3 tok/s` |
+| **128K** (`129,635`) | `9.216 s` (`14,066`) | `8.778 s` (`14,769`) | **`8.659 s` (`14,971 tok/s`)** | `0.723 s` → **`0.231 s`** | `205.7 tok/s` |
+| **256K** (`258,901`) | `20.023 s` (`12,930`) | `18.947 s` (`13,665`) | **`18.475 s` (`14,014 tok/s`)** | `1.329 s` → **`0.300 s`** | `221.2 tok/s` |
+| **512K** (`518,196`) | `45.867 s` (`11,298`) | `43.870 s` (`11,812`) | **`41.668 s` (`12,436 tok/s`)** | `2.603 s` → **`0.307 s`** | `200.6 tok/s` |
+| **1M** (`998,252`) | `112.967 s` (`8,837`) | `108.651 s` (`9,188`) | **`96.500 s` (`10,345 tok/s`)** | `5.028 s` → **`0.631 s` (`7.97×`)** | **`193.1 tok/s` (`5.18 ms`)** |
+
+*Quality & stress gates (`v0.9.2`): Hard-20 **`20/20` OFF & `20/20` ON**, Structured **`100%` (1K & 64K)**, Long Degeneration **`0/3`**, Forward KL vs Pure-FP8 Spark **`0.01315`** (`JSD 0.00307`, `PPL 1.100`), **`8/8` live gates PASS**, **`32×120K` stress `32/32` passkeys (`3.61M` prompt tokens, `0` preemptions, `0` OOM, `353–423 MiB/GPU` free)**.*
+
+---
+
+## Retained `v0.9.0` Six-Track Full-Stack Base (`15.80K` Prefill, `5,152 tok/s` Sub-36 ms Prod `C=32` & `~500 ms` 120K `C=1` Warm TTFT)
 
 `v0.9.0` systematically evaluates 6 orthogonal optimization tracks (`W1–W6`) at `270.00 W` PL unchanged, ships all **7 empirically verified wins**, keeps every negative/VRAM-gated track cleanly OFF by default, and increases settled post-stress VRAM margin by **`+134 MiB/GPU`**:
 

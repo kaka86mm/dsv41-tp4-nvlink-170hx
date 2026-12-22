@@ -1,0 +1,516 @@
+{
+  "gpu": "NVIDIA CMP 170HX",
+  "max_seq_len": 1048576,
+  "rows": 1024,
+  "indexer_src": "/work/overlays-1214/ampere_indexer.py",
+  "mqa_src": "/work/overlays-1214/mqa_logits.py",
+  "mqa_src_patched": true,
+  "compact_reader_exactness": [
+    {
+      "case": "single_req",
+      "pattern": "43x24",
+      "seq_len": 1048576,
+      "rows": 1024,
+      "bitwise_equal": true,
+      "OOB": 0,
+      "minus1": 0
+    },
+    {
+      "case": "single_req",
+      "pattern": "22x48",
+      "seq_len": 524288,
+      "rows": 1024,
+      "bitwise_equal": true,
+      "OOB": 0,
+      "minus1": 0
+    },
+    {
+      "case": "4req_ragged",
+      "pattern": "43x24",
+      "seq_len": [
+        262144,
+        300000,
+        350000,
+        400000
+      ],
+      "rows": 1024,
+      "bitwise_equal": true,
+      "OOB": 0,
+      "minus1": 0
+    }
+  ],
+  "l20_prefill_exactness": [
+    {
+      "seq_len": 65536,
+      "rows": 32,
+      "max_score_diff": 0.0,
+      "cand_equal": true,
+      "topk_equal": true,
+      "OOB": 0,
+      "minus1": 0,
+      "newest_pinned": true,
+      "subcand_only_prod_combo": {
+        "prefill_l20_subcand_topk": 1,
+        "prefill_fused_blkmax": 0,
+        "max_score_diff": 0.0,
+        "cand_equal": true,
+        "topk_equal": true,
+        "OOB": 0,
+        "minus1": 0,
+        "newest_pinned": true
+      }
+    },
+    {
+      "seq_len": 131072,
+      "rows": 32,
+      "max_score_diff": 0.0,
+      "cand_equal": true,
+      "topk_equal": true,
+      "OOB": 0,
+      "minus1": 0,
+      "newest_pinned": true,
+      "subcand_only_prod_combo": {
+        "prefill_l20_subcand_topk": 1,
+        "prefill_fused_blkmax": 0,
+        "max_score_diff": 0.0,
+        "cand_equal": true,
+        "topk_equal": true,
+        "OOB": 0,
+        "minus1": 0,
+        "newest_pinned": true
+      }
+    },
+    {
+      "seq_len": 262144,
+      "rows": 32,
+      "max_score_diff": 0.0,
+      "cand_equal": true,
+      "topk_equal": true,
+      "OOB": 0,
+      "minus1": 0,
+      "newest_pinned": true,
+      "subcand_only_prod_combo": {
+        "prefill_l20_subcand_topk": 1,
+        "prefill_fused_blkmax": 0,
+        "max_score_diff": 0.0,
+        "cand_equal": true,
+        "topk_equal": true,
+        "OOB": 0,
+        "minus1": 0,
+        "newest_pinned": true
+      }
+    },
+    {
+      "seq_len": 524288,
+      "rows": 32,
+      "max_score_diff": 0.0,
+      "cand_equal": true,
+      "topk_equal": true,
+      "OOB": 0,
+      "minus1": 0,
+      "newest_pinned": true,
+      "subcand_only_prod_combo": {
+        "prefill_l20_subcand_topk": 1,
+        "prefill_fused_blkmax": 0,
+        "max_score_diff": 0.0,
+        "cand_equal": true,
+        "topk_equal": true,
+        "OOB": 0,
+        "minus1": 0,
+        "newest_pinned": true
+      }
+    },
+    {
+      "seq_len": 1048576,
+      "rows": 32,
+      "max_score_diff": 0.0,
+      "cand_equal": true,
+      "topk_equal": true,
+      "OOB": 0,
+      "minus1": 0,
+      "newest_pinned": true,
+      "subcand_only_prod_combo": {
+        "prefill_l20_subcand_topk": 1,
+        "prefill_fused_blkmax": 0,
+        "max_score_diff": 0.0,
+        "cand_equal": true,
+        "topk_equal": true,
+        "OOB": 0,
+        "minus1": 0,
+        "newest_pinned": true
+      }
+    }
+  ],
+  "benchmarks": [
+    {
+      "seq_len": 65536,
+      "rows": 1024,
+      "compact_reader": {
+        "max_logits_mb": 256,
+        "frag_step_rows": 512,
+        "coalesced_step_rows": 1024,
+        "fragmented_ms": 4.842495918273926,
+        "coalesced_ms": 4.166656017303467,
+        "speedup": 1.162201990796409,
+        "non_vacuous": true,
+        "workspace_reused": true,
+        "by_max_logits_mb": {
+          "96": {
+            "max_logits_mb": 96,
+            "frag_step_rows": 384,
+            "coalesced_step_rows": 1024,
+            "fragmented_ms": 4.779007911682129,
+            "coalesced_ms": 4.803584098815918,
+            "speedup": 0.9948837812291353,
+            "non_vacuous": true,
+            "workspace_reused": true
+          },
+          "256": {
+            "max_logits_mb": 256,
+            "frag_step_rows": 512,
+            "coalesced_step_rows": 1024,
+            "fragmented_ms": 4.842495918273926,
+            "coalesced_ms": 4.166656017303467,
+            "speedup": 1.162201990796409,
+            "non_vacuous": true,
+            "workspace_reused": true
+          }
+        }
+      },
+      "l20_writer": {
+        "96": {
+          "step_rows": 384,
+          "stock_ms": 6.636544227600098,
+          "fused_ms": 6.7491841316223145,
+          "subcand_ms": 6.627327919006348,
+          "both_ms": 6.9120001792907715,
+          "fused_speedup": 0.9833105895726776,
+          "subcand_speedup": 1.0013906522668539,
+          "both_speedup": 0.960148156171064
+        },
+        "256": {
+          "step_rows": 1024,
+          "stock_ms": 6.8526082038879395,
+          "fused_ms": 6.5279998779296875,
+          "subcand_ms": 6.1327362060546875,
+          "both_ms": 6.53926420211792,
+          "fused_speedup": 1.0497255410582513,
+          "subcand_speedup": 1.11738186245848,
+          "both_speedup": 1.0479173179252392
+        }
+      },
+      "dense_l2_8_14": {
+        "96": {
+          "step_rows": 384,
+          "ms": 6.441984176635742
+        },
+        "256": {
+          "step_rows": 1024,
+          "ms": 6.26585578918457
+        },
+        "speedup_256_vs_96": 1.0281092309457849
+      },
+      "combined": {
+        "note": "MQA_LOGITS_V092_PATCH detected; env knobs supplied to process apply to combined timing",
+        "both_ms_96mb": 6.9120001792907715,
+        "both_speedup_96mb": 0.960148156171064
+      }
+    },
+    {
+      "seq_len": 131072,
+      "rows": 1024,
+      "compact_reader": {
+        "max_logits_mb": 256,
+        "frag_step_rows": 512,
+        "coalesced_step_rows": 1024,
+        "fragmented_ms": 3.9086079597473145,
+        "coalesced_ms": 3.951616048812866,
+        "speedup": 0.9891163289817916,
+        "non_vacuous": true,
+        "workspace_reused": true,
+        "by_max_logits_mb": {
+          "96": {
+            "max_logits_mb": 96,
+            "frag_step_rows": 192,
+            "coalesced_step_rows": 1024,
+            "fragmented_ms": 3.7754878997802734,
+            "coalesced_ms": 3.911679983139038,
+            "speedup": 0.9651832246130029,
+            "non_vacuous": true,
+            "workspace_reused": true
+          },
+          "256": {
+            "max_logits_mb": 256,
+            "frag_step_rows": 512,
+            "coalesced_step_rows": 1024,
+            "fragmented_ms": 3.9086079597473145,
+            "coalesced_ms": 3.951616048812866,
+            "speedup": 0.9891163289817916,
+            "non_vacuous": true,
+            "workspace_reused": true
+          }
+        }
+      },
+      "l20_writer": {
+        "96": {
+          "step_rows": 192,
+          "stock_ms": 12.705792427062988,
+          "fused_ms": 15.798272132873535,
+          "subcand_ms": 11.628543853759766,
+          "both_ms": 14.043135643005371,
+          "fused_speedup": 0.8042520296016664,
+          "subcand_speedup": 1.0926383033723457,
+          "both_speedup": 0.9047689027622197
+        },
+        "256": {
+          "step_rows": 512,
+          "stock_ms": 12.737536430358887,
+          "fused_ms": 12.75494384765625,
+          "subcand_ms": 14.58995246887207,
+          "both_ms": 11.411456108093262,
+          "fused_speedup": 0.9986352415576834,
+          "subcand_speedup": 0.8730348133439538,
+          "both_speedup": 1.116206057290545
+        }
+      },
+      "dense_l2_8_14": {
+        "96": {
+          "step_rows": 192,
+          "ms": 14.386176109313965
+        },
+        "256": {
+          "step_rows": 512,
+          "ms": 12.02790355682373
+        },
+        "speedup_256_vs_96": 1.196066799284596
+      },
+      "combined": {
+        "note": "MQA_LOGITS_V092_PATCH detected; env knobs supplied to process apply to combined timing",
+        "both_ms_96mb": 14.043135643005371,
+        "both_speedup_96mb": 0.9047689027622197
+      }
+    },
+    {
+      "seq_len": 262144,
+      "rows": 1024,
+      "compact_reader": {
+        "max_logits_mb": 256,
+        "frag_step_rows": 256,
+        "coalesced_step_rows": 1024,
+        "fragmented_ms": 4.015103816986084,
+        "coalesced_ms": 3.9966719150543213,
+        "speedup": 1.0046118126089698,
+        "non_vacuous": true,
+        "workspace_reused": true,
+        "by_max_logits_mb": {
+          "96": {
+            "max_logits_mb": 96,
+            "frag_step_rows": 96,
+            "coalesced_step_rows": 1024,
+            "fragmented_ms": 4.133887767791748,
+            "coalesced_ms": 3.9290881156921387,
+            "speedup": 1.0521239651718863,
+            "non_vacuous": true,
+            "workspace_reused": true
+          },
+          "256": {
+            "max_logits_mb": 256,
+            "frag_step_rows": 256,
+            "coalesced_step_rows": 1024,
+            "fragmented_ms": 4.015103816986084,
+            "coalesced_ms": 3.9966719150543213,
+            "speedup": 1.0046118126089698,
+            "non_vacuous": true,
+            "workspace_reused": true
+          }
+        }
+      },
+      "l20_writer": {
+        "96": {
+          "step_rows": 96,
+          "stock_ms": 30.222335815429688,
+          "fused_ms": 27.796480178833008,
+          "subcand_ms": 23.811071395874023,
+          "both_ms": 24.524799346923828,
+          "fused_speedup": 1.0872720438339516,
+          "subcand_speedup": 1.2692556043768197,
+          "both_speedup": 1.2323173530559592
+        },
+        "256": {
+          "step_rows": 256,
+          "stock_ms": 25.961471557617188,
+          "fused_ms": 29.815807342529297,
+          "subcand_ms": 27.34079933166504,
+          "both_ms": 24.72960090637207,
+          "fused_speedup": 0.8707284447932999,
+          "subcand_speedup": 0.949550568828821,
+          "both_speedup": 1.0498136082304386
+        }
+      },
+      "dense_l2_8_14": {
+        "96": {
+          "step_rows": 96,
+          "ms": 23.805952072143555
+        },
+        "256": {
+          "step_rows": 256,
+          "ms": 24.72345542907715
+        },
+        "speedup_256_vs_96": 0.9628893558359758
+      },
+      "combined": {
+        "note": "MQA_LOGITS_V092_PATCH detected; env knobs supplied to process apply to combined timing",
+        "both_ms_96mb": 24.524799346923828,
+        "both_speedup_96mb": 1.2323173530559592
+      }
+    },
+    {
+      "seq_len": 524288,
+      "rows": 1024,
+      "compact_reader": {
+        "max_logits_mb": 256,
+        "frag_step_rows": 128,
+        "coalesced_step_rows": 1024,
+        "fragmented_ms": 4.1605119705200195,
+        "coalesced_ms": 4.024320125579834,
+        "speedup": 1.03384219959901,
+        "non_vacuous": true,
+        "workspace_reused": true,
+        "by_max_logits_mb": {
+          "96": {
+            "max_logits_mb": 96,
+            "frag_step_rows": 48,
+            "coalesced_step_rows": 1024,
+            "fragmented_ms": 7.7066240310668945,
+            "coalesced_ms": 3.9147520065307617,
+            "speedup": 1.9686110431032067,
+            "non_vacuous": true,
+            "workspace_reused": true
+          },
+          "256": {
+            "max_logits_mb": 256,
+            "frag_step_rows": 128,
+            "coalesced_step_rows": 1024,
+            "fragmented_ms": 4.1605119705200195,
+            "coalesced_ms": 4.024320125579834,
+            "speedup": 1.03384219959901,
+            "non_vacuous": true,
+            "workspace_reused": true
+          }
+        }
+      },
+      "l20_writer": {
+        "96": {
+          "step_rows": 48,
+          "stock_ms": 59.70943832397461,
+          "fused_ms": 57.190399169921875,
+          "subcand_ms": 52.77900695800781,
+          "both_ms": 53.11692810058594,
+          "fused_speedup": 1.0440465391152152,
+          "subcand_speedup": 1.1313103782244482,
+          "both_speedup": 1.1241131680451217
+        },
+        "256": {
+          "step_rows": 128,
+          "stock_ms": 57.055233001708984,
+          "fused_ms": 54.743038177490234,
+          "subcand_ms": 53.76921463012695,
+          "both_ms": 50.8037109375,
+          "fused_speedup": 1.0422372396782593,
+          "subcand_speedup": 1.0611133786161138,
+          "both_speedup": 1.1230524689800665
+        }
+      },
+      "dense_l2_8_14": {
+        "96": {
+          "step_rows": 48,
+          "ms": 52.93772888183594
+        },
+        "256": {
+          "step_rows": 128,
+          "ms": 54.347774505615234
+        },
+        "speedup_256_vs_96": 0.9740551358982765
+      },
+      "combined": {
+        "note": "MQA_LOGITS_V092_PATCH detected; env knobs supplied to process apply to combined timing",
+        "both_ms_96mb": 53.11692810058594,
+        "both_speedup_96mb": 1.1241131680451217
+      }
+    },
+    {
+      "seq_len": 1048576,
+      "rows": 1024,
+      "compact_reader": {
+        "max_logits_mb": 256,
+        "frag_step_rows": 64,
+        "coalesced_step_rows": 1024,
+        "fragmented_ms": 5.626880168914795,
+        "coalesced_ms": 3.9935998916625977,
+        "speedup": 1.4089744394930452,
+        "non_vacuous": true,
+        "workspace_reused": true,
+        "by_max_logits_mb": {
+          "96": {
+            "max_logits_mb": 96,
+            "frag_step_rows": 24,
+            "coalesced_step_rows": 1024,
+            "fragmented_ms": 14.889984130859375,
+            "coalesced_ms": 3.9567360877990723,
+            "speedup": 3.763198707332008,
+            "non_vacuous": true,
+            "workspace_reused": true
+          },
+          "256": {
+            "max_logits_mb": 256,
+            "frag_step_rows": 64,
+            "coalesced_step_rows": 1024,
+            "fragmented_ms": 5.626880168914795,
+            "coalesced_ms": 3.9935998916625977,
+            "speedup": 1.4089744394930452,
+            "non_vacuous": true,
+            "workspace_reused": true
+          }
+        }
+      },
+      "l20_writer": {
+        "96": {
+          "step_rows": 24,
+          "stock_ms": 112.45875549316406,
+          "fused_ms": 121.4044189453125,
+          "subcand_ms": 105.05522918701172,
+          "both_ms": 99.27884674072266,
+          "fused_speedup": 0.9263151742756738,
+          "subcand_speedup": 1.0704727062464747,
+          "both_speedup": 1.1327564650993796
+        },
+        "256": {
+          "step_rows": 64,
+          "stock_ms": 120.52889251708984,
+          "fused_ms": 104.90982055664062,
+          "subcand_ms": 105.88262176513672,
+          "both_ms": 113.01580810546875,
+          "fused_speedup": 1.1488809329534264,
+          "subcand_speedup": 1.1383255392413754,
+          "both_speedup": 1.0664781727226136
+        }
+      },
+      "dense_l2_8_14": {
+        "96": {
+          "step_rows": 24,
+          "ms": 109.4676513671875
+        },
+        "256": {
+          "step_rows": 64,
+          "ms": 99.58809661865234
+        },
+        "speedup_256_vs_96": 1.0992041728276667
+      },
+      "combined": {
+        "note": "MQA_LOGITS_V092_PATCH detected; env knobs supplied to process apply to combined timing",
+        "both_ms_96mb": 99.27884674072266,
+        "both_speedup_96mb": 1.1327564650993796
+      }
+    }
+  ]
+}
